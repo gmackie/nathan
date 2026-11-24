@@ -14,7 +14,9 @@ import { ACCOUNT_LINKING, buildSocialProviders } from "../shared/providers.mjs";
 import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
-import {isAdminPrincipal} from "./admin-service";
+import {isAdminPrincipal, audit} from "./admin-service";
+import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
+import { supersedeUnprovenAccount } from "./admission-policy.mjs";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
@@ -45,6 +47,15 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       ? { github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET } } : {})
   });
 
+  // NATH-51: the Nathan upstream ("Sign in with Nathan") is registered through genericOAuth, not as
+  // a Better Auth social provider. Only a trusted, discovered parent ever reaches this point.
+  const { nathan: upstream, ...social } = withInviteeSupersession(env, resolvedSocialProviders ?? socialProviders) as SocialCredentials;
+  const upstreamPlugins = upstream?.upstream === true ? [nathanUpstreamPlugin(upstream, {
+    onRefused: reason => audit(env, "system:nathan-upstream", "nathan_upstream_signin", "nathan", "refused_" + reason).catch(() => {}),
+    // NATH-16: like a verified social address, a verified parent address replaces a squatted provisional account.
+    onVerified: async address => { await supersedeUnprovenAccount(env.DB, address, "nathan"); }
+  })] : [];
+
   return betterAuth({
     // NATH-43: the name users see (TOTP issuer fallback, emails); "gmacko" at id.gmac.io.
     appName: instanceName(env),
@@ -69,6 +80,10 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     hooks: {
       // NATH-15: a client not marked agent may not have a user delegate nathan:api.
       before: createAuthMiddleware(async ctx => {
+        // NATH-9/NATH-51: sign-in and linking use the redirect flow only. A client-submitted ID token
+        // carries no state, PKCE or nonce bound to this browser, so it is refused for every provider.
+        if ((ctx.path === "/sign-in/social" || ctx.path === "/link-social") && ctx.body?.idToken)
+          throw new APIError("BAD_REQUEST", { code: "ID_TOKEN_SIGN_IN_DISABLED", message: "Sign in with the provider's redirect flow" });
         const operator = env[managementEmail];
         if (operator && (ctx.body?.oauth_query !== undefined ||
           (["/sign-in/email", "/sign-up/email", "/send-verification-email"].includes(ctx.path) &&
@@ -151,7 +166,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     },
     trustedOrigins: [issuer.origin],
     // NATH-16: a verified provider address supersedes a squatted provisional password account.
-    socialProviders: withInviteeSupersession(env, resolvedSocialProviders ?? socialProviders),
+    socialProviders: social,
     emailAndPassword: {
       enabled: env.ENABLE_PASSWORD === "true",
       requireEmailVerification: true,
@@ -241,7 +256,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         }] }
       },
       // Hardened SAML/OIDC enterprise SSO options: see src/auth/saml-policy.mjs.
-      ...(env.ENTERPRISE_SSO === "true" ? [sso(ssoPluginOptions())] : [])
+      ...(env.ENTERPRISE_SSO === "true" ? [sso(ssoPluginOptions())] : []),
+      ...upstreamPlugins
     ]
   });
 }
