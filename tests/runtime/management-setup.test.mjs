@@ -29,7 +29,7 @@ test("the directory recognizes a legacy allowlisted administrator without a gran
 
 test("an invited owner completes setup and manages people using only an authenticator app", async () => {
   const host = "id.school.test", origin = "https://" + host;
-  const email = "owner@example.test", password = randomKey();
+  const email = "owner@example.test", originalPassword = randomKey(), password = randomKey();
   const issuer = "https://team.cloudflareaccess.com", audience = "b".repeat(64);
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = { ...await exportJWK(publicKey), kid: "access", alg: "RS256" };
@@ -65,10 +65,39 @@ test("an invited owner completes setup and manages people using only an authenti
     await db.prepare("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','cli:install',?,'pending')").bind(email).run();
     await db.prepare("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES ('initial',?,'cli:install',unixepoch()+3600)").bind(email).run();
     await db.prepare("UPDATE nathan_bootstrap_status SET owner_invitation_id='initial' WHERE id='primary'").run();
-    const setup = "/security/setup-owner";
+    const setup = "/security/setup-owner", setupPassword = "/security/management-password";
     assert.equal((await visit("/studio/users")).headers.get("Location"), origin + setup);
-    assert.equal((await visit(setup, new URLSearchParams({ password }))).status, 303);
+    assert.equal((await visit(setup, new URLSearchParams({ password: originalPassword }))).status, 303);
+    assert.equal((await visit(setupPassword)).status, 404, "the invitation holder must verify the mailbox first");
     assert.equal((await visit(verification)).status, 302);
+    assert.equal((await visit("/api/auth/sign-in/email", { email, password })).status, 401);
+    assert.match(await (await visit("/sign-in")).text(), /Set or reset your management password/);
+    assert.match(await (await visit(setup)).text(), /Reset your Studio password/);
+    await db.prepare("UPDATE nathan_invitations SET revoked_at=unixepoch() WHERE id='initial'").run();
+    assert.equal((await visit(setupPassword)).status, 404, "an unclaimed owner needs the original unrevoked invitation");
+    await db.prepare("UPDATE nathan_invitations SET revoked_at=NULL WHERE id='initial'").run();
+    assert.equal((await visit(setupPassword, new URLSearchParams({ action: "request" }))).status, 200);
+    const ownerReset = new URL(verification);
+    assert.equal(ownerReset.origin + ownerReset.pathname, origin + setupPassword);
+    const resetOwner = new URLSearchParams({ action: "save", proof: ownerReset.hash.slice(1), password });
+    await db.prepare("UPDATE nathan_bootstrap_status SET owner_invitation_id=NULL WHERE id='primary'").run();
+    assert.equal((await visit(setupPassword, resetOwner)).status, 404);
+    await db.prepare("UPDATE nathan_bootstrap_status SET owner_invitation_id='initial' WHERE id='primary'").run();
+    assert.equal((await visit(setupPassword, resetOwner)).status, 303);
+    assert.equal((await visit(setupPassword, resetOwner)).status, 400, "the owner link can be used once");
+    assert.equal((await visit("/api/auth/sign-in/email", { email, password: originalPassword })).status, 401);
+    const ownerCredential = await db.prepare("SELECT id,password FROM account WHERE providerId='credential'").first();
+    // Model a reset that commits after password verification and before the new session is returned.
+    await db.prepare("CREATE TRIGGER fixture_owner_password_race AFTER INSERT ON session BEGIN UPDATE account SET password='changed-during-sign-in' WHERE userId=NEW.userId AND providerId='credential'; END").run();
+    try {
+      const racingSignIn = await visit("/api/auth/sign-in/email", { email, password });
+      assert.equal(racingSignIn.status, 401);
+      assert.match((await racingSignIn.json()).message, /password changed/i);
+      assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM session").first("n"), 0);
+    } finally {
+      await db.prepare("DROP TRIGGER fixture_owner_password_race").run();
+      await db.prepare("UPDATE account SET password=? WHERE id=?").bind(ownerCredential.password, ownerCredential.id).run();
+    }
     const claimForm = () => new URLSearchParams({ action: "claim" });
     assert.equal((await visit(setup, claimForm())).status, 403);
     assert.equal((await visit("/api/auth/sign-in/email", { email, password })).status, 200);
@@ -83,6 +112,7 @@ test("an invited owner completes setup and manages people using only an authenti
     assert.equal(claim.headers.get("Location"), origin + "/security?setup=admin");
     assert.equal((await visit(setup, claimForm())).headers.get("Location"), origin + "/security?setup=admin");
     assert.equal(await db.prepare("SELECT state FROM nathan_bootstrap_status").first("state"), "identity_verified");
+    assert.equal((await visit(setupPassword)).status, 404, "initial owner recovery stops after claiming the invitation");
     assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM nathan_security_audit WHERE action='admin_bootstrap' AND outcome='succeeded'").first("n"), 1);
     assert.equal((await visit("/studio/api/users")).status, 403);
     const start = await visit("/api/auth/two-factor/enable", { password, method: "totp" });
@@ -142,7 +172,6 @@ test("an invited owner completes setup and manages people using only an authenti
     assert.match(await (await visit("/studio/users?q=design")).text(), /data-operation="revoke-admin"/);
     const staffAccess = await accessFor(selected.email), staffJar = new Map();
     const asStaff = (path, body) => visit(path, body, staffAccess, staffJar);
-    const setupPassword = "/security/management-password";
     assert.equal((await asStaff("/studio/users")).headers.get("Location"), origin + "/sign-in");
     assert.equal((await asStaff(setupPassword)).status, 200);
     assert.equal((await asStaff(setupPassword, new URLSearchParams({ action: "request" }))).status, 200);

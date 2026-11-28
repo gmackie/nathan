@@ -16,7 +16,7 @@ import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp"
 import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
 import {isAdminPrincipal} from "./admin-service";
 import { managementAllowsTotp } from "./security-policy";
-import { mailManagementPassword } from "./management-password";
+import { mailManagementPassword, ownerPasswordSnapshot } from "./management-password";
 import { managementPasskeyEndpoint } from "./management-passkey";
 import { managementTotpEndpoint } from "./management-totp";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
@@ -85,6 +85,10 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        if (operator && ctx.path === "/sign-in/email") {
+          const original = await ownerPasswordSnapshot(env);
+          if (original) return { context: { ownerPasswordAtStart: original } };
+        }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {

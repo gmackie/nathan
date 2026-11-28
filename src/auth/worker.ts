@@ -11,7 +11,7 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { managementIngress } from "./management-ingress";
-import { managementPassword, managementPasswordPath, passwordGrant } from "./management-password";
+import { managementPassword, managementPasswordPath, passwordTarget } from "./management-password";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
 import { providerTestResultPage } from "./provider-ui.mjs";
@@ -129,7 +129,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
       { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, managementAccount: env[managementEmail],
         passkeySetup: Boolean(env[managementEmail]) && !query && url.searchParams.get("setup") === "passkey",
-        managementPasswordHref:await passwordGrant(env) ? managementPasswordPath : undefined });
+        managementPasswordHref:await passwordTarget(env) ? managementPasswordPath : undefined });
   }
   if (url.pathname === "/consent" && request.method === "GET") {
     const { secret } = await auth.$context;

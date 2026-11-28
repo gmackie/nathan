@@ -11,11 +11,13 @@ import { readBoundedText } from "./bounded-body.mjs";
 import { managementEmail, ownerInvitation, type AuthEnv } from "./env";
 import { createAuth } from "./instance";
 import { liveAdminSession } from "./email-sign-in-policy";
+import { managementPasswordPath, passwordTarget } from "./management-password";
+import { originalOwnerPasswordClaim } from "./owner-verification";
 
 const path = "/security/setup-owner";
 type Owner = { id: string | null; verified: number | null; invitation: string | null;
   installerClaim: number; banned: number | null; banExpires: string | number | null };
-function form(email: string, owner: Owner, error?: string, status = 200, signedIn = false) {
+function form(email: string, owner: Owner, error?: string, status = 200, signedIn = false, canReset = false) {
   const title = owner.verified ? "Management email verified" : owner.id ? "Verify your management email" : "Set up your administrator account";
   return renderPage(<AuthLayout title={title}>
     {owner.verified ? <>
@@ -25,6 +27,7 @@ function form(email: string, owner: Owner, error?: string, status = 200, signedI
       {owner.installerClaim && signedIn ? <form method="post" action={path}>
         <Button type="submit" name="action" value="claim" variant="primary">Continue to account security</Button>
       </form> : <Link href="/sign-in">Continue to sign-in</Link>}
+      {canReset && <Link href={managementPasswordPath}>Reset your Studio password</Link>}
     </> : <form method="post" action={path} className="nathan-stack">
       <p>{owner.id
         ? <>Open the verification link sent to {email}. To send it again, enter the password you chose.</>
@@ -38,12 +41,6 @@ function form(email: string, owner: Owner, error?: string, status = 200, signedI
   </AuthLayout>, { title, status });
 }
 
-// The original installer must have invited this exact subject. A matching address alone
-// does not transfer ownership to a pre-existing user or to a newly reissued invitation.
-const installerClaim = `EXISTS(SELECT 1 FROM nathan_invitations used WHERE used.id=b.owner_invitation_id AND used.created_by=b.cloudflare_user_id
-  AND used.email=b.admin_email AND used.used_by_user=u.id AND used.uses=1 AND used.used_method='password'
-  AND used.revoked_at IS NULL)`;
-
 async function claimOwner(env: AuthEnv, email: string, owner: Owner, sessionId: string) {
   // Recheck the live session, account and approved invitation inside the same write as the binding.
   // A losing concurrent request cannot repeat the grant or its audit.
@@ -52,7 +49,7 @@ async function claimOwner(env: AuthEnv, email: string, owner: Owner, sessionId: 
       WHERE b.id='primary' AND b.state='pending' AND b.admin_user_id IS NULL AND b.admin_email=?2
       AND EXISTS(SELECT 1 FROM "user" u JOIN "session" s ON s.userId=u.id
         WHERE s.id=?3 AND unixepoch(s.expiresAt)>unixepoch() AND u.id=?1 AND u.email=?2 AND u.emailVerified=1
-        AND u.banned IS ?4 AND u.banExpires IS ?5 AND ${installerClaim}
+        AND u.banned IS ?4 AND u.banExpires IS ?5 AND ${originalOwnerPasswordClaim}
         AND (SELECT count(*) FROM "user" WHERE lower(email)=?2)=1
         AND NOT EXISTS(SELECT 1 FROM nathan_email_otp_sessions WHERE session_id=s.id)
         AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL))`)
@@ -74,7 +71,7 @@ export async function ownerSetup(request: Request, env: AuthEnv): Promise<Respon
   const allowed = env.ENABLE_PASSWORD === "true" && env.NATHAN_INSTALL_ACTIVE !== "false" && email &&
     env.NATHAN_ADMIN_EMAILS?.split(",").map(normalizeEmail).includes(email);
   const owner = allowed && await env.DB.prepare(
-    'SELECT u.id,u.emailVerified AS verified,u.banned,u.banExpires,i.id AS invitation,' + installerClaim + ' AS installerClaim FROM nathan_bootstrap_status b LEFT JOIN "user" u ON lower(u.email)=b.admin_email ' +
+    'SELECT u.id,u.emailVerified AS verified,u.banned,u.banExpires,i.id AS invitation,' + originalOwnerPasswordClaim + ' AS installerClaim FROM nathan_bootstrap_status b LEFT JOIN "user" u ON lower(u.email)=b.admin_email ' +
     "LEFT JOIN nathan_invitations i ON i.email=b.admin_email AND i.uses=0 AND i.revoked_at IS NULL AND i.expires_at>unixepoch() " +
     "WHERE b.id='primary' AND b.state='pending' AND b.admin_user_id IS NULL AND b.admin_email=? " +
     "AND (u.emailVerified=1 OR i.id IS NOT NULL)"
@@ -91,7 +88,10 @@ export async function ownerSetup(request: Request, env: AuthEnv): Promise<Respon
   const session = owner.verified && owner.installerClaim ? await createAuth(env).api.getSession({headers:request.headers}) : null;
   const signedIn = Boolean(session && session.user.id===owner.id && session.user.email===email && session.user.emailVerified &&
     await liveAdminSession(env.DB, session.user.id, session.session.id));
-  if (request.method === "GET") return form(email, owner, undefined, 200, signedIn);
+  if (request.method === "GET") {
+    const target = owner.installerClaim && !signedIn ? await passwordTarget(env) : null;
+    return form(email, owner, undefined, 200, signedIn, Boolean(target && target.id === owner.id));
+  }
   if (request.headers.get("Content-Type")?.split(";")[0] !== "application/x-www-form-urlencoded") return new Response("Form required", { status: 415 });
   const data = await readBoundedText(request, 4096);
   if (data === null) return new Response("Request too large", { status: 413 });
