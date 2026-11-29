@@ -1,11 +1,12 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
 import { COMPAT, bundle, cookiesOf, enrollAdmin, insertSession, migrate, randomKey, start, studioPost, studioShell } from "./helpers.mjs";
 
 const origin = "https://library.example.test";
+const adminOrigin = "https://admin.library.example.test";
 const secret = randomKey() + randomKey();
 const bindings = {
   NATHAN_ISSUER: origin, NATHAN_ADMIN_EMAILS: "admin@example.test",
@@ -28,6 +29,9 @@ before(async () => {
   mf = await start({ workers: [
     // The Node-to-workerd proxy also checks Origin against its test routes.
     { ...identity("library", mounted, { ENABLE_PASSWORD: "true" }), routes: [origin + "/*", "https://alias.example.test/*"] },
+    identity("shared", mounted, {
+      NATHAN_ADMIN_ORIGIN: adminOrigin, NATHAN_ACCESS_TEAM_DOMAIN: "test.cloudflareaccess.com", NATHAN_ACCESS_AUD: "1".repeat(64)
+    }),
     peer("library"), identity("inactive", mounted, { NATHAN_INSTALL_ACTIVE: "false" }),
     identity("standalone", bundle("auth"), { NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_STEPUP_REQUIRED: "true" }), peer("standalone"),
     identity("dedicated", bundle("auth"), {
@@ -40,9 +44,9 @@ before(async () => {
   app = await mf.getWorker("library");
   rpc = await mf.getWorker("library-peer");
   db = await mf.getD1Database("DB", "library");
-  for (const name of ["library", "standalone"]) {
+  for (const name of ["library", "shared", "standalone"]) {
     const database = await mf.getD1Database("DB", name);
-    const directory = name === "library" ? ".nathan/build-embedded/migrations" : "migrations";
+    const directory = name === "standalone" ? "migrations" : ".nathan/build-embedded/migrations";
     for (const file of readdirSync(directory).filter(f => f.endsWith(".sql")).sort()) await migrate(database, directory + "/" + file);
   }
   admin = await enrollAdmin(db, secret);
@@ -68,6 +72,30 @@ test("the host owns its home and business routes, including names adjacent to Na
     headers: { Cookie: cookies }
   })).text(), "library /");
   assert.equal((await (await app.fetch(origin + "/__nathan/healthz")).json()).system, "nathan");
+});
+
+test("shared Access reserves the administrator host and resumes sign-in on the public issuer", async () => {
+  const shared = await mf.getWorker("shared");
+  for (const path of ["/", "/healthz", "/api/books", "/studio"]) {
+    const response = await shared.fetch(adminOrigin + path);
+    assert.equal(response.status, 403, path);
+    assert.equal((await response.json()).error, "Cloudflare Access required", path);
+  }
+  assert.equal((await shared.fetch("https://alias.example.test/api/books")).status, 421);
+  assert.equal((await shared.fetch(origin + "/studio")).status, 403);
+  assert.equal(await (await shared.fetch(origin + "/")).text(), "library /");
+
+  const local = await enrollAdmin(await mf.getD1Database("DB", "shared"), secret);
+  const handle = randomKey();
+  const signature = createHmac("sha256", secret).update("nathan:saml-idp:resume:v1:" + handle).digest("base64url");
+  for (const [cookie, target] of [
+    ["__Host-nathan-mcp-return=" + Buffer.from("/connections").toString("base64url"), "/connections"],
+    ["__Host-nathan-saml-idp=" + handle + signature, "/saml/idp/continue"]
+  ]) {
+    const response = await shared.fetch(origin + "/", { headers: { Cookie: local.cookie + "; " + cookie }, redirect: "manual" });
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), origin + target);
+  }
 });
 
 test("the host reads an allowed principal only at its canonical origin", async () => {
