@@ -45,8 +45,11 @@ export class EducateOSRegistration extends WorkflowEntrypoint {
     } catch {
       throw new NonRetryableError("Configuration does not match the approved staging target");
     }
-    const agent = this.env.LLAVERO_NATHAN_CLI_TOKEN;
-    if (!agent) throw new NonRetryableError("Hosted nathan-cli identity is not enrolled");
+    const {LLAVERO_NATHAN_CLI_TOKEN:token, LLAVERO_ACCESS_CLIENT_ID:accessClientId,
+      LLAVERO_ACCESS_CLIENT_SECRET:accessClientSecret} = this.env;
+    if (!token) throw new NonRetryableError("Hosted nathan-cli identity is not enrolled");
+    if (!accessClientId || !accessClientSecret) throw new NonRetryableError("Hosted Llavero Access identity is not enrolled");
+    const agent = {token, accessClientId, accessClientSecret};
     return completeRegistration(step,originalClient,{
       version:() => issuedVersion(agent),
       apply:() => withIssuedCredential(agent,async value => {

@@ -137,6 +137,20 @@ test("the hosted helper waits for Llavero's exact issuance and refuses a differe
   await assert.rejects(hosted.issuedVersion("fixture-client", list));
 });
 
+test("the hosted helper sends its Access service token with the bearer, and refuses half a pair", async () => {
+  const agent = { token: "fixture-client", accessClientId: "fixture.access", accessClientSecret: "fixture-secret" };
+  let seen;
+  assert.equal(await hosted.issuedVersion(agent, async (_url, init) => {
+    seen = init.headers;
+    return Response.json({ credentials: [entry()] });
+  }), null);
+  assert.deepEqual(seen, { Authorization: "Bearer fixture-client",
+    "CF-Access-Client-Id": "fixture.access", "CF-Access-Client-Secret": "fixture-secret" });
+  const never = async () => { throw Error("must not be called"); };
+  await assert.rejects(hosted.issuedVersion({ ...agent, accessClientSecret: "" }, never), /Access identity is incomplete/);
+  await assert.rejects(hosted.issuedVersion({ ...agent, token: "" }, never), /not enrolled/);
+});
+
 test("the hosted helper releases only the selected rotation version to the staging operation", async () => {
   const item = { ...entry(), latestVersion: version };
   const released = { version, value: "fixture-only", extra: "unrelated" };

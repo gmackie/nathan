@@ -21,9 +21,23 @@ async function readJson(response, service) {
   }
 }
 
-async function llavero(token, path, versionId, request) {
+// Llavero's agent API sits behind a Cloudflare Access Service Auth policy
+// (LLAV-18). The agent is its nathan-cli bearer plus, in the hosted Worker,
+// its own dedicated Access service token; both go only to the agent API.
+function agentHeaders(agent) {
+  const { token, accessClientId, accessClientSecret } = typeof agent === "string" ? { token: agent } : agent ?? {};
   if (!token) throw Error("Hosted nathan-cli identity is not enrolled");
-  const init = {method:"GET", headers:{Authorization:"Bearer " + token}, redirect:"manual", signal:AbortSignal.timeout(15000)};
+  const headers = { Authorization: "Bearer " + token };
+  if (accessClientId || accessClientSecret) {
+    if (!accessClientId || !accessClientSecret) throw Error("Hosted Llavero Access identity is incomplete");
+    headers["CF-Access-Client-Id"] = accessClientId;
+    headers["CF-Access-Client-Secret"] = accessClientSecret;
+  }
+  return headers;
+}
+
+async function llavero(agent, path, versionId, request) {
+  const init = {method:"GET", headers:agentHeaders(agent), redirect:"manual", signal:AbortSignal.timeout(15000)};
   if (versionId) {
     init.method = "POST";
     init.headers["Content-Type"] = "application/json";
