@@ -238,6 +238,19 @@ export async function rawHttp(mf, host, { method = "GET", path = "/", headers = 
   });
 }
 
+/** Follow the first hop of a browser's top-level OIDC navigation. Node fetch sets
+ * Sec-Fetch-Mode to cors even when a test supplies navigate, which asks Better Auth for JSON. */
+export async function browserRedirect(mf, url, cookie = "") {
+  const target = new URL(url);
+  const { status, text } = await rawHttp(mf, target.host, {
+    path: target.pathname + target.search,
+    headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "cross-site", ...(cookie ? { Cookie: cookie } : {}) }
+  });
+  const location = /^Location: ([^\r\n]+)/im.exec(text.split("\r\n\r\n", 1)[0])?.[1];
+  if (status !== 302 || !location) throw Error("Expected a browser redirect from " + target.pathname + " (HTTP " + status + ")");
+  return new URL(location, target.origin);
+}
+
 /**
  * A request body streamed without Content-Length (chunked) that never ends: `bytes` of filler in
  * 64 KiB pieces, then the stream stays open. A server that reads with a byte limit answers once it

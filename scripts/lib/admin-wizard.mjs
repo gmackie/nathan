@@ -15,6 +15,17 @@ function deploymentSeed(accountId, forgegraphSeed) {
   return forgegraphSeed ?? "cli:" + accountId;
 }
 
+export async function initializeBootstrapOwner(api, dbId, accountId, email) {
+  const actor = "cli:" + accountId;
+  await api.queryDatabase(dbId,
+    "INSERT OR IGNORE INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')",
+    [actor, email]);
+  const [owner] = await api.queryDatabase(dbId,
+    "SELECT cloudflare_user_id,admin_email FROM nathan_bootstrap_status WHERE id='primary'");
+  if (owner?.cloudflare_user_id !== actor || owner.admin_email !== email)
+    throw Error("Admin bootstrap ownership mismatch");
+}
+
 // The database trigger validates ownership and applies the grant and audit as one SQL statement.
 export async function promoteBootstrapOwner(api, dbId, accountId, email, userId, forgegraphSeed) {
   const seed = deploymentSeed(accountId, forgegraphSeed);
@@ -25,8 +36,25 @@ export async function promoteBootstrapOwner(api, dbId, accountId, email, userId,
 
 export async function adminCommand(args, file, apply) {
   const cfg = await loadConfig(file);
+  if (args[0] === "init") {
+    if (args.length !== 1) throw Error("Usage: admin init [--apply]");
+    if (!cfg.accountId) throw Error("accountId required");
+    const email = validateAdminPromotion(cfg.adminEmails?.[0], cfg);
+    if (!apply) {
+      console.log("Reserve " + email + " as the first administrator for " + cfg.hostname + " in " + cfg.database.name + ". Use --apply to reserve.");
+      return;
+    }
+    const api = new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, cfg.accountId);
+    const database = await api.databaseNamed(cfg.database.name);
+    if (!database) throw Error("Nathan D1 database not found");
+    if (!await yesNo("Reserve " + email + " as the first administrator for " + cfg.hostname + " in " + cfg.database.name + "?"))
+      throw Error("Cancelled");
+    await initializeBootstrapOwner(api, database.uuid || database.id, cfg.accountId, email);
+    console.log("Owner reserved. Sign in with the verified email, then run admin promote.");
+    return;
+  }
   if (args[0] !== "promote") {
-    console.log("Usage: node scripts/nathan.mjs admin promote [--seed forgegraph:<app>:<stage>] --apply");
+    console.log("Usage: admin init [--apply] | admin promote [--seed forgegraph:<app>:<stage>] --apply");
     return;
   }
   if (!apply) throw Error("Admin role promotion requires explicit --apply");

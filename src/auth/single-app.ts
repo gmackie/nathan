@@ -66,7 +66,7 @@ function hostedRequest(env: AuthEnv, action: "request" | "verify", body: object,
 
 /** Same generic answer as the hosted page: it does not say whether a code was mailed. */
 export async function beginEmailSignIn(env: AuthEnv, input: { email?: unknown; ip?: unknown }, ctx: ExecutionContext): Promise<SingleAppBegin> {
-  if (!singleAppMode(env) || !emailEnabled(env)) return unavailable();
+  if (env.NATHAN_INSTALL_ACTIVE === "false" || !singleAppMode(env) || !emailEnabled(env)) return unavailable();
   const email = normalizeEmail(input?.email);
   if (!email) return invalid();
   try {
@@ -83,7 +83,7 @@ export async function beginEmailSignIn(env: AuthEnv, input: { email?: unknown; i
  * code creates stays on the identity worker; the app makes its own session.
  */
 export async function finishEmailSignIn(env: AuthEnv, input: { email?: unknown; code?: unknown; ip?: unknown }, ctx: ExecutionContext): Promise<SingleAppFinish> {
-  if (!singleAppMode(env) || !emailEnabled(env)) return unavailable();
+  if (env.NATHAN_INSTALL_ACTIVE === "false" || !singleAppMode(env) || !emailEnabled(env)) return unavailable();
   const email = normalizeEmail(input?.email);
   const code = typeof input?.code === "string" ? input.code.replace(/\s/g, "") : "";
   if (!email || !/^\d{6}$/.test(code)) return invalid();
