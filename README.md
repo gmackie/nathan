@@ -34,6 +34,16 @@ flowchart TB
 
 **One identity provider at \`login.example.com\` can provide SSO for the apex \`example.com\` and every approved subdomain** (including nested subdomains), as well as external applications. Each relying application keeps its own exact callback and host-only session; a user can move across apps via Nathan's existing login session without sharing a risky \`.example.com\` cookie. Applications can consume Nathan via Worker bindings, standard OIDC, or an HTTP gateway. A gateway is **not** proof of security unless every other origin route and preview is closed.
 
+## Connect an application
+
+| What the app needs | Integration |
+| --- | --- |
+| Share sign-in across apps or platforms | Register each app with a [shared OIDC issuer](docs/oidc.md). Give each environment its own client, exact callback and app session. |
+| Keep identity and Studio inside the app Worker | [Install the Nathan Worker package](docs/embedded-worker.md). Give the installation an identity D1, canonical HTTPS origin and owner. |
+| Keep a dedicated identity Worker and app-facing sign-in | Use the [private binding deployment](deploy/classcheck-id/README.md), with app-scoped RPC and Access-protected management. |
+
+Record the app ID, stage, issuer, exact callbacks, token audiences and role definitions in the application's deployment configuration. Store credentials in the stage's secret manager. Use [Nathan's application registry and RBAC](docs/quickstart-rbac.md) for current access decisions. Verify sign-in, access and logout in staging before enabling the client for users.
+
 ## What's implemented in the development branch?
 
 | Area | Status |

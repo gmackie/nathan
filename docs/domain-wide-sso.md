@@ -2,7 +2,7 @@
 
 Nathan can operate as one OpenID Connect Provider (OP) at \`login.example.com\` for applications hosted at \`example.com\`, \`www.example.com\`, \`app.example.com\`, \`admin.example.com\`, and any other **explicitly registered** subdomain. External domains and non-Worker applications can still register ordinary OIDC clients.
 
-The central issuer is \`https://login.example.com/api/auth\`. The OIDC discovery URL is \`https://login.example.com/.well-known/openid-configuration\`. Social OAuth provider callbacks remain on the issuer hostname (for example \`https://login.example.com/api/auth/callback/google\`).
+The central issuer is \`https://login.example.com/api/auth\`. The OIDC discovery URL is \`https://login.example.com/api/auth/.well-known/openid-configuration\`. Social OAuth provider callbacks remain on the issuer hostname (for example \`https://login.example.com/api/auth/callback/google\`).
 
 **SSO scope is not application authorization.** A user who signs into one application gets an IdP session on \`login.example.com\`, but each application must still implement OIDC or be protected by a correctly isolated Nathan gateway, validate the token's exact audience, and enforce its own authorization rules.
 
@@ -84,6 +84,10 @@ At \`https://login.example.com/studio\`, select **Domain-wide SSO**:
 New clients require consent by default. Domain ownership by itself does **not** make a client trustworthy enough to bypass consent. Explicit first-party/trusted consent settings would need stronger review before being added.
 
 These operations never proxy HTTP traffic, remove existing route protection, or share browser cookies. Legacy HTTP apps without native OIDC need a Nathan gateway; the upstream must be inaccessible through any public Worker or origin route.
+
+### Upgrade an existing realm
+
+Apply identity migration 0031 before deploying the new Worker. It enforces the disabled status of linked realm clients. If a legacy registration stopped before its client ID was saved, check the `realm_client_review_required` audit entries, confirm the client and exact callback, and resolve the reservation before enabling it. The migration leaves ambiguous client status decisions to the operator. Pause new realm registrations until all Workers serving the issuer run the upgraded code.
 
 ### A new subdomain later
 
