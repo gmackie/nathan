@@ -1,10 +1,11 @@
 /** Pack the mounted Worker, Kumo assets and identity migrations for installation in another app. */
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import ts from "typescript";
 import { runCli } from "./lib/wrangler.mjs";
+import { identityMigrationNames } from "./lib/identity-migrations.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const { version, engines } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
@@ -42,10 +43,8 @@ try {
   }
 
   await mkdir(join(pkg, "migrations"));
-  for (const file of await readdir(join(root, "migrations"), { withFileTypes: true })) {
-    if (file.isFile() && file.name.endsWith(".sql")) {
-      await copyFile(join(root, "migrations", file.name), join(pkg, "migrations", file.name));
-    }
+  for (const name of await identityMigrationNames(join(root, "migrations"))) {
+    await copyFile(join(root, "migrations", name), join(pkg, "migrations", name));
   }
   const admin = join(pkg, "bin/nathan-worker-admin.mjs");
   await build({

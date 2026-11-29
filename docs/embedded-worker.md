@@ -11,7 +11,7 @@ npm install ./vendor/nathan-worker-0.1.0.tgz
 npm install --save-dev wrangler typescript @cloudflare/workers-types
 ```
 
-The tarball contains the Worker runtime, the Kumo assets, TypeScript declarations, identity migrations, and the owner bootstrap command. Pin the tarball and lockfile in your application's deployment process.
+The tarball contains the Worker runtime, the Kumo assets, TypeScript declarations, identity migrations, and the owner bootstrap command. Pin the Nathan revision, tarball integrity and application lockfile in your build. Build a new archive from the chosen revision for each upgrade.
 
 ## Mount the runtime
 
@@ -76,11 +76,13 @@ Create a dedicated database with `npx wrangler d1 create library-identity`. Merg
 }
 ```
 
-Keep existing Durable Object migration history when adding the SCIM class. The cron runs Nathan's cleanup and the host's scheduled handler. Choose a cadence that suits both. Use an identity install per origin. Code on that origin and code with its Worker bindings belong to the same trust boundary.
+Keep existing Durable Object migration history when adding the SCIM class. The cron runs Nathan's cleanup and the host's scheduled handler. Choose a cadence that suits both. Use an identity installation and separate secrets per stage. Set `NATHAN_ISSUER` to the exact HTTPS origin without a path or trailing slash. Code on that origin and code with its Worker bindings belong to the same trust boundary.
+
+For a Worker serving a single-page app with Workers Static Assets, set `assets.run_worker_first` to `true` and pass unmatched requests from the app's fetch handler to its assets binding. This gives Nathan the sign-in, callback and Studio routes and lets it resume pending sign-ins at `/` before the app serves its shell. [Cloudflare SPA routing](https://developers.cloudflare.com/workers/static-assets/routing/single-page-application/)
 
 1. Apply the identity schema with `npx wrangler d1 migrations apply library-identity --remote`. Use the matching tarball's migrations before deploying each upgrade.
 2. For a new Worker, deploy privately with the inactive configuration above before attaching a public route. Use `npx wrangler secret put` to set `BETTER_AUTH_SECRET` (a fresh high-entropy secret of at least 32 characters) and `NATHAN_CONFIG_KEY` (32 random bytes encoded as base64url). Keep the values in your secret manager.
-3. Configure the first verified sign-in method. For Google, register `https://library.example.com/api/auth/callback/google` as the exact callback and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` as Worker secrets. Studio can manage further providers after bootstrap. Configuration also supports password sign-in with verified email delivery, enterprise SSO, instance naming, and the existing admission and admin assurance policies. [Provider setup](https://git.forgegraf.com/gmackie/nathan/src/branch/main/docs/providers.md)
+3. Configure a social provider that returns a verified email for the first owner. For Google, register `https://library.example.com/api/auth/callback/google` as the exact callback and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` as Worker secrets. A fresh invitation-only installation admits the reserved owner through that verified provider. Once Studio is available, configure invitations, verified email delivery or enterprise connections for the other sign-in methods your app needs. [Provider setup](https://git.forgegraf.com/gmackie/nathan/src/branch/main/docs/providers.md)
 4. Create `nathan.config.json` in the app repository for the owner command, using the same **account, database, host, and owner** as Wrangler.
 
 ```json
@@ -92,13 +94,13 @@ Keep existing Durable Object migration history when adding the SCIM class. The c
 }
 ```
 
-5. Supply a D1 Edit token for this account via `CLOUDFLARE_API_TOKEN` in your shell's secret environment. Run `npx nathan-worker-admin init` to see the target, then `npx nathan-worker-admin init --apply`. This reserves the owner email. New users are invitation-only by default.
+5. Supply a D1 Edit token for this account via `CLOUDFLARE_API_TOKEN` in your shell's secret environment. Run `npx nathan-worker-admin init` to see the target, then `npx nathan-worker-admin init --apply`. This reserves the first allowlisted owner email and audits the reservation. Repeating the same reservation is safe. New users are invitation-only by default.
 6. Set `NATHAN_INSTALL_ACTIVE` to `"true"`, attach your exact application domain, and deploy the app Worker. Sign in at `/sign-in` as the reserved owner through the configured provider. Run `npx nathan-worker-admin promote --apply`, enroll a passkey and TOTP at `/security`, complete initial setup, and sign in with the passkey. Open `/studio`. Owner promotion checks the verified identity and records the change in the same database operation.
 7. In Studio, register the protected application with the ID from `APPLICATION_ID`, configure role grants or the desired access mode, and explicitly enable it. Sign in and open `/me` to verify the application sees the expected principal.
 
 ## HTTP routes and service-binding RPC
 
-Nathan handles `/api/auth`, `/sign-in`, `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/mcp`, `/mcp-oauth`, `/connections`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
+Nathan handles `/api/auth`, `/sign-in` (including hosted email sign-in when enabled), `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/mcp`, `/mcp-oauth`, `/connections`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
 
 To call Nathan from another Worker in the account, bind the named entrypoint on the Worker that owns the identity installation.
 
@@ -121,3 +123,9 @@ async function discovery(env: PeerEnv) {
 `NathanService.handle(request)` accepts the full HTTP request and returns the original response, including status, redirect location, and cookies. It serves Nathan's protocol and management routes in both deployment modes. Use the canonical HTTPS origin. Forward the original credentials and browser origin for user actions. Studio writes require a verified administrator, the configured passkey assurance, a same-origin JSON request, and the route's normal validation and confirmation. The audit actor is the signed-in administrator. For read-only app authorization, bind `NathanVerifier` with deployment props `{ "applicationId": "library" }` and call `getPrincipal(cookie)`. [Studio API](https://git.forgegraf.com/gmackie/nathan/src/branch/main/docs/studio-api.md)
 
 Bind the full service to trusted peer code that may carry users' credentials. RPC has no edge-verified client IP. Nathan discards IP forwarding headers supplied by a peer, so its calls share the unknown-address rate limit. Public HTTPS requests retain Cloudflare's edge IP attribution.
+
+## Verify the installation
+
+- From the app origin, verify discovery, successful sign-in, and `/me` with an allowed user. Sign out and verify access is denied. Repeat with an ungranted or disabled app and with a request to an alternate hostname.
+- Open Studio with the enrolled owner and fresh step-up. Verify a Studio write creates the expected audit record. Verify a session without recent assurance and a cross-origin write receive a refusal.
+- Confirm the host Worker handles its own routes and scheduled events, the D1 migration inventory matches the package, and public preview ingress is disabled. If a peer needs only app access decisions, give it the scoped verifier binding.

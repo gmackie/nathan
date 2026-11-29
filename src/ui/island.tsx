@@ -5,14 +5,16 @@
  * renderPage refuses a page whose markup and `islands` option disagree.
  *
  * NATH-40: the component is rendered in its own React root, exactly as hydrateIslands() hydrates
- * it. React uses the position in the tree to assign the ids for controls and labels, so both
- * sides use the same root and keep Base UI's accessibility attributes in sync. Both roots disable Base UI's
- * inline stylesheet in favor of the scroll area rule in layout.css. renderPage validates the
- * content of this island along with the rest of the page.
+ * it (hydrateRoot(container, <Component {...props} />)). React's useId values depend on the
+ * position in the tree, so rendering it inside the page tree gave ids (Base UI's label/control,
+ * aria-* wiring) that the browser-side root never reproduces. The inner markup is React's own
+ * escaped output; renderPage still moves its style attributes to nonce'd classes and runs its
+ * CSP checks over the whole document. The inner root has no CSPProvider nonce, so a component
+ * that would emit a <style> element fails renderPage's check (closed) instead of shipping it.
  */
 import type { ComponentType } from "react";
-import { renderToString } from "react-dom/server";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
+import { renderToString } from "react-dom/server";
 import type { IslandId } from "./island-ids.ts";
 
 export interface IslandProps<P extends object> {

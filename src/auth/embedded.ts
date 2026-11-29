@@ -1,11 +1,10 @@
 import type { AuthEnv } from "./env";
-import { handleNathanRequest, runNathanMaintenance, NathanService as StandaloneService } from "./runtime";
-import { isMcpOAuthPath, MCP_RETURN_COOKIE } from "./mcp-oauth";
-import { SAML_RESUME_COOKIE } from "./saml-idp";
-import { parseCookie } from "../shared/security.mjs";
+import { hasManagementIngress } from "./management-ingress";
+import { isMcpOAuthPath } from "./mcp-oauth";
+import { handleNathanRequest, resumeNathanSignIn, runNathanMaintenance, NathanService as StandaloneService } from "./worker";
 
-export { getAppPrincipal, NathanVerifier, NathanScimDirectory } from "./runtime";
-export type { AppPrincipal } from "./runtime";
+export { getAppPrincipal, NathanVerifier, NathanScimDirectory } from "./worker";
+export type { AppPrincipal } from "./worker";
 export type { AuthEnv } from "./env";
 
 const namespaces = [
@@ -37,8 +36,8 @@ export class NathanService extends StandaloneService {
 }
 
 export default {
-  fetch: (request: Request, env: AuthEnv) => handleNathanRequest(request, mountedEnv(env)),
-  scheduled: (_: ScheduledController, env: AuthEnv) => runNathanMaintenance(env)
+  fetch: (request: Request, env: AuthEnv, ctx: ExecutionContext) => handleNathanRequest(request, mountedEnv(env), ctx),
+  scheduled: runNathanMaintenance
 };
 
 type AppWorker<E, Q, Cf, Props> = ExportedHandler<E, Q, Cf, Props> & Required<Pick<ExportedHandler<E, Q, Cf, Props>, "fetch">>;
@@ -49,19 +48,18 @@ export function withNathan<E extends AuthEnv, Q = unknown, Cf = unknown, Props =
 ): AppWorker<E, Q, Cf, Props> {
   return {
     ...app,
-    fetch(request, env, ctx) {
-      const path = new URL(request.url).pathname;
-      if (ownsPath(path)) return handleNathanRequest(request, mountedEnv(env));
-      if (path === "/" && request.method === "GET") {
-        const cookie = request.headers.get("Cookie");
-        if (parseCookie(cookie, MCP_RETURN_COOKIE) || parseCookie(cookie, SAML_RESUME_COOKIE)) {
-          return handleNathanRequest(request, mountedEnv(env), () => app.fetch(request, env, ctx));
-        }
+    async fetch(request, env, ctx) {
+      const { pathname, origin } = new URL(request.url);
+      if (ownsPath(pathname)) return handleNathanRequest(request, mountedEnv(env), ctx);
+      if (pathname === "/" && request.method === "GET" && origin === env.NATHAN_ISSUER &&
+          env.NATHAN_INSTALL_ACTIVE !== "false" && !hasManagementIngress(env)) {
+        const pending = await resumeNathanSignIn(request, mountedEnv(env));
+        if (pending) return pending;
       }
       return app.fetch(request, env, ctx);
     },
     scheduled(controller, env, ctx) {
-      ctx.waitUntil(runNathanMaintenance(env));
+      ctx.waitUntil(runNathanMaintenance(controller, env));
       return app.scheduled?.(controller, env, ctx);
     }
   };

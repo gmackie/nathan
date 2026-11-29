@@ -49,11 +49,10 @@ test("v1 refuses anonymous, non-admin and unstepped sessions with stable codes",
 test("v1 reads return the legacy payloads inside the ok envelope", async () => {
   for (const path of ["/users", "/admins", "/security-policy", "/status", "/apps", "/clients"]) {
     const legacy = await get("/studio/api" + path, admin.cookie);
-    assert.equal(legacy.status, 200, path);
-    const expected = await legacy.json();
     const v1 = await get("/studio/api/v1" + path, admin.cookie);
+    assert.equal(legacy.status, 200, path);
     assert.equal(v1.status, 200, path);
-    assert.deepEqual(await v1.json(), { ok: true, data: expected }, path);
+    assert.deepEqual(await v1.json(), { ok: true, data: await legacy.json() }, path);
   }
 });
 

@@ -69,7 +69,7 @@ async function init() {
      await yesNo("Use this as shared OIDC login for the root and authorized subdomains?",false)){
     realm=realmForLoginHostname(hostname);
   }
-  const profile = await ask("Security profile (standard/business/high)", existing?.securityProfile || "business");
+  const profile = await ask("Security profile (standard/business/high)", existing?.securityProfile || "standard");
   const adminEmail = await ask("Admin allowlist email (requires verified account + admin role)", existing?.adminEmails?.[0] || "");
   const appName = await ask("Worker to protect (blank to skip)", existing?.applications?.[0]?.workerName || detected?.name || availableWorkers[0] || "");
   const cfg = {
@@ -134,10 +134,8 @@ async function provision(forceApply=false) {
   // A scoped Cloudflare token and an exact administrator allowlist establish
   // ownership for CLI bootstraps. The verified Better Auth user must still
   // sign in and enroll authenticators before privileged UI access is enabled.
-  if(cfg.adminEmails?.length){
-    const email=cfg.adminEmails[0].trim().toLowerCase();
-    await initializeBootstrapOwner(client,dbId,cfg.accountId,email);
-  }
+  if(cfg.adminEmails?.length)
+    await initializeBootstrapOwner(client,dbId,cfg.accountId,cfg.adminEmails[0].trim().toLowerCase());
 
   if (cfg.realm) {
     if (!snapshot.zone?.id) throw Error("Cannot verify realm's Cloudflare zone");
@@ -255,5 +253,5 @@ async function wizard(){
   if (command === "rbac") return rbacCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "admin") return adminCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "domains") return domainCommand(args.filter(a=>!a.endsWith(".json")),file);
-  console.log("Nathan CLI\n  wizard               guided end-to-end installer\n  init                 guided local config\n  plan                 read-only plan + optional Cloudflare discovery\n  doctor [--live]      validate config and optionally OIDC discovery\n  deploy --apply       provision D1 and deploy Worker (requires Cloudflare token)\n  providers guide <id> console link, exact callback and steps (google, github, apple, discord, twitch, twitter)\n  providers add <id> --apply  store provider credentials as an encrypted Worker secret\n  rbac plan <app>          diff permissions/roles in nathan.config.json against Nathan\n  rbac sync <app> --apply  apply them (grants stay in Identity Studio; --prune removes undeclared)\n  protect <app>        plan a gateway for a private upstream\n  protect <app> --apply   deploy only after public-origin isolation\n  admin promote --apply     elevate a verified allowlisted user\n  domains discover         Cloudflare DNS/Worker host inventory and exact OIDC callbacks\n  domains callback <host>  Exact root/subdomain OIDC callback\n  domains routes           Wildcard proxy routing preview (not applied)\n\nNo password or OAuth client secret is accepted as a CLI flag.");
+  console.log("Nathan CLI\n  wizard               guided end-to-end installer\n  init                 guided local config\n  plan                 read-only plan + optional Cloudflare discovery\n  doctor [--live]      validate config and optionally OIDC discovery\n  deploy --apply       provision D1 and deploy Worker (requires Cloudflare token)\n  providers guide <id> console link, exact callback and steps (google, github, apple, discord, twitch, twitter)\n  providers add <id> --apply  store provider credentials as an encrypted Worker secret\n  rbac plan <app>          diff permissions/roles in nathan.config.json against Nathan\n  rbac sync <app> --apply  apply them (grants stay in Identity Studio; --prune removes undeclared)\n  protect <app>        plan a gateway for a private upstream\n  protect <app> --apply   deploy only after public-origin isolation\n  admin init [--apply]      reserve the first owner for an existing D1 install\n  admin promote --apply     elevate a verified allowlisted user\n  domains discover         Cloudflare DNS/Worker host inventory and exact OIDC callbacks\n  domains callback <host>  Exact root/subdomain OIDC callback\n  domains routes           Wildcard proxy routing preview (not applied)\n\nNo password or OAuth client secret is accepted as a CLI flag.");
 })().catch(e => { console.error("Nathan error:",e.message); process.exitCode=1; });

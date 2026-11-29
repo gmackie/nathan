@@ -1,3 +1,4 @@
+import { allowedCustomerSubject } from "./app-operator";
 /**
  * NATH-13: roles and minimal RBAC in the identity Worker. Reads go through the one evaluator in
  * src/shared/policy.mjs; every Identity Studio write is admin-only (checked by the caller), audited
@@ -6,7 +7,7 @@
 import type { AuthEnv } from "./env";
 import { audit } from "./admin-service";
 import { ACCESS_MODES, isAppId, isGroupId, isPermissionKey, isRoleKey, isSubjectId } from "../shared/policy.mjs";
-import { accessQueries, decideFromRows, directoryQueries, directoryView, changeQueries, changePage,
+import { accessQueries, decideFromRows, directoryQueries, directoryView, changeQueries, changePage, INACTIVE_PROVISIONS, revokedMembership,
   changeStatement, auditStatement, pruneChangeStatements, parseQualifiedSubject } from "../shared/rbac-store.mjs";
 import { validateManifest, currentStateQueries, currentState, planSync, syncStatements, permissionUpsert,
   permissionDelete, roleUpsert, roleDelete, accessModeUpdate, isDescription, MAX_APP_PERMISSIONS, MAX_APP_ROLES } from "../shared/rbac-manifest.mjs";
@@ -29,7 +30,14 @@ export async function resolveAccess(env: AuthEnv, applicationId: unknown, subjec
   const observedAt = new Date().toISOString();
   if (!isAppId(applicationId) || !isSubjectId(subject))
     return { allowed: false, reason: "invalid_input", roles: [], permissions: [], email: null, observedAt };
-  const rows = await read(env, accessQueries(applicationId as string, subject as string));
+  if (env.NATHAN_APP_ORIGIN && env.NATHAN_APP_ID === applicationId && !await allowedCustomerSubject(env,subject as string))
+    return { allowed: false, reason: "application_denied", roles: [], permissions: [], email: null, observedAt };
+  const rows = await read(env, [...accessQueries(applicationId as string, subject as string), {
+    sql: INACTIVE_PROVISIONS + " AND p.app_id=?",
+    params: [subject, applicationId]
+  }]);
+  if (rows.pop()?.length)
+    return { ...revokedMembership(), email: null, observedAt };
   const decision = decideFromRows(rows as any);
   return { ...decision, email: decision.allowed ? rows[1][0]?.email ?? null : null, observedAt };
 }
@@ -283,9 +291,10 @@ async function applyOperation(env: AuthEnv, body: any, actor: string): Promise<R
     if (typeof body.id !== "string" || body.id.length > 200) throw Error("Invalid grant id");
     const grant = await env.DB.prepare("SELECT id, app_id AS app, role_key AS role, principal_type AS principalType, principal_id AS principalId FROM nathan_rbac_grants WHERE id=?")
       .bind(body.id).first<{ id: string; app: string; role: string; principalType: "user" | "group"; principalId: string }>();
-    if (!grant) throw Error("Unknown grant");
+    // Studio v1 requires the selected app. The legacy endpoint also accepts a grant ID alone.
+    if (!grant || (body.app !== undefined && body.app !== grant.app)) throw Error("Unknown grant");
     await commit(env, actor, "rbac_grant_revoke", grant.app + ":" + grant.role + ":" + grant.principalType + ":" + grant.principalId, [{
-      sql: "DELETE FROM nathan_rbac_grants WHERE id=?", params: [grant.id]
+      sql: "DELETE FROM nathan_rbac_grants WHERE id=? AND app_id=?", params: [grant.id, grant.app]
     }], { kind: "grant.revoked", appId: grant.app, principalType: grant.principalType, principalId: grant.principalId, detail: { role: grant.role } });
     return { ...grant, revoked: true, note: "Nathan gateways stop honoring the grant within their access cache window (at most 60 s)" };
   }

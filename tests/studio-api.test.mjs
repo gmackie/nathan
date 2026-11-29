@@ -36,6 +36,8 @@ function setup({ bootstrapState = "complete" } = {}) {
   const user = (u, verified = 1) => run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,?,0,0,?)',
     u.id, u.name, u.email, verified, u.role);
   user(ADMIN); user(PLAIN);
+  for (const { session, user: owner } of Object.values(SESSIONS))
+    run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (?,?,?,unixepoch()+3600,unixepoch(),unixepoch())', session.id, session.id, owner.id);
   user({ id: "u-bob", email: "bob@example.test", name: "Bob", role: "user" });
   run("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf-1',?,?,?)", ADMIN.email, ADMIN.id, bootstrapState);
   run('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp") VALUES (\'pk1\',\'k\',?,\'cred\',0,\'singleDevice\',0)', ADMIN.id);
@@ -85,7 +87,7 @@ async function call(t, path, options) {
 // ---- Route table ----------------------------------------------------------------------------------
 
 test("every legacy /studio/api/* route has a v1 route with the same path and method", () => {
-  const sources = ["src/auth/runtime.ts", "src/auth/saml-routes.ts", "src/auth/saml-idp.ts"].map(f => readFileSync(f, "utf8")).join("\n");
+  const sources = ["src/auth/worker.ts", "src/auth/saml-routes.ts", "src/auth/saml-idp.ts"].map(f => readFileSync(f, "utf8")).join("\n");
   const legacy = new Set([...sources.matchAll(/"\/studio\/api\/(?!v1)([a-z0-9/_-]+)"/g)].map(m => "/" + m[1]));
   const v1 = new Set(STUDIO_API_V1_ROUTES.map(r => r.path));
   const missing = [...legacy].filter(p => !v1.has(p));
@@ -158,6 +160,103 @@ test("an administrator whose bootstrap is incomplete gets enrollment_incomplete"
   const g = await call(granted, "/users", { session: "admin" });
   assert.equal(g.status, 403);
   assert.equal(g.json.error.code, "enrollment_incomplete");
+});
+
+test("the Studio API requires a current non-email administrator session", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_email_otp_sessions(session_id,user_id) VALUES (?,?)", "s-admin", ADMIN.id);
+  assert.equal((await call(t, "/users", { session: "admin" })).json.error.code, "not_admin");
+  t.run('DELETE FROM "session" WHERE id=?', "s-admin");
+  assert.equal((await call(t, "/users", { session: "admin" })).json.error.code, "not_admin");
+});
+
+test("Studio registers a public native client with its exact callback", async () => {
+  const t = setup();
+  const redirectUri = "io.example.mobile:/oauth";
+  const result = await call(t, "/clients", {
+    method: "POST", session: "admin", body: { name: "Mobile", kind: "native", publicClient: true, redirectUri }
+  });
+  assert.equal(result.status, 200);
+  assert.equal(t.created[0].application_type, "native");
+  assert.equal(t.created[0].token_endpoint_auth_method, "none");
+  assert.equal(t.created[0].require_pkce, true);
+  assert.deepEqual(t.created[0].redirect_uris, [redirectUri]);
+});
+
+test("only opted-in Standard accepts authenticator-app proof and only for its live factor and non-email session", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_admin_totp_assurance(factor_id,code_tag,user_id,session_id) VALUES('tf1',X'01',?,'s-nostep')", ADMIN.id);
+  const status = async () => (await call(t, "/clients", { session: "nostep" })).status;
+  t.env.NATHAN_ADMIN_STEPUP_METHOD = "passkey-or-totp";
+  assert.equal(await status(), 403, "Business");
+  t.env.NATHAN_SECURITY_PROFILE = "standard";
+  delete t.env.NATHAN_ADMIN_STEPUP_METHOD;
+  assert.equal(await status(), 403, "existing passkey-only deployment");
+  t.env.NATHAN_ADMIN_STEPUP_METHOD = "passkey-or-totp";
+  assert.equal(await status(), 200);
+  t.run("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted) VALUES('s-nostep',?,1)", ADMIN.id);
+  assert.equal(await status(), 403, "email-origin session");
+  t.run("DELETE FROM nathan_email_otp_sessions");
+  t.run("DELETE FROM twoFactor WHERE id='tf1'");
+  assert.equal(await status(), 403, "removed authenticator");
+});
+
+test("passkey-only tightening and subsequent grants require passkeys for all enabled administrators", async () => {
+  const t = setup();
+  Object.assign(t.env, { NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp" });
+  const grant = () => grantAdmin(t.env, { email: "bob@example.test", confirm: "CONFIRM GRANT ADMIN bob@example.test" }, ADMIN.id);
+  const tighten = () => call(t, "/security-policy/tighten", { method: "POST", session: "admin",
+    body: { setting: "recent-passkey", confirm: "CONFIRM REQUIRE recent-passkey" } });
+  await grant();
+  assert.equal((await tighten()).status, 409);
+  assert.equal(t.db.prepare("SELECT * FROM nathan_security_overrides").get(), undefined);
+  t.run("UPDATE nathan_admin_grants SET enabled=0 WHERE user_id='u-bob'");
+  t.run("UPDATE user SET role='user' WHERE id='u-bob'");
+  assert.equal((await tighten()).status, 200);
+  await assert.rejects(grant(), /required passkey/);
+  assert.equal(t.db.prepare("SELECT enabled FROM nathan_admin_grants WHERE user_id='u-bob'").get().enabled, 0);
+  assert.equal(t.db.prepare("SELECT role FROM user WHERE id='u-bob'").get().role, "user");
+  t.run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES('pk-b','k','u-bob','cred-b',0,'singleDevice',0)");
+  // A pre-0029 strict override starts with its last-key guard unarmed.
+  t.run("UPDATE nathan_security_overrides SET protect_last_passkey=0");
+  await grant();
+  assert.equal(t.db.prepare("SELECT protect_last_passkey FROM nathan_security_overrides").get().protect_last_passkey, 1);
+  assert.equal(t.db.prepare("SELECT role FROM user WHERE id='u-bob'").get().role, "admin");
+  assert.throws(() => t.run("DELETE FROM passkey WHERE id='pk-b'"), /last administrator passkey/);
+});
+
+test("dedicated Access hosts can grant and enroll a new administrator under the passkey override", async () => {
+  const t = setup();
+  Object.assign(t.env, { NATHAN_APP_ID: "customer", NATHAN_APP_ORIGIN: "https://customer.example.test" });
+  const { mayEnrollManagementFactor, adminAssurance } = await import("../src/auth/bootstrap.ts");
+  const { allowsAdminTotp } = await import("../src/auth/env.ts");
+  t.run("INSERT INTO nathan_security_overrides(id,require_recent_admin_passkey,modified_by) VALUES('primary',1,?)", ADMIN.id);
+  const result = await grantAdmin(t.env, { email: "bob@example.test", confirm: "CONFIRM GRANT ADMIN bob@example.test" }, ADMIN.id);
+  assert.equal(result.enabled, true);
+  const sid = "dedicated-first-session";
+  t.run("INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt) VALUES(?,?,'u-bob',unixepoch()+3600,0,0)", sid, sid);
+  assert.equal(await mayEnrollManagementFactor(t.env, "u-bob", sid, "/passkey/generate-register-options"), true);
+  assert.equal(await mayEnrollManagementFactor(t.env, "u-bob", sid, "/passkey/verify-registration"), true);
+  assert.equal((await adminAssurance(t.env, "u-bob", sid)).ok, false);
+  Object.assign(t.env, { NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp" });
+  assert.equal(allowsAdminTotp(t.env), false, "the alternative is only offered on a shared issuer");
+});
+
+test("reverifying a changed or reset TOTP row cannot restore an earlier session's proof", async () => {
+  const t = setup();
+  Object.assign(t.env, { NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp" });
+  const status = async () => (await call(t, "/clients", { session: "nostep" })).status;
+  const proof = tag => t.run("INSERT INTO nathan_admin_totp_assurance(factor_id,code_tag,user_id,session_id) VALUES('tf1',?,?,'s-nostep')", Buffer.from(tag), ADMIN.id);
+  proof("first");
+  assert.equal(await status(), 200);
+  t.run("UPDATE twoFactor SET secret='replacement' WHERE id='tf1'");
+  assert.equal(await status(), 403);
+  proof("second");
+  assert.equal(await status(), 200);
+  t.run("UPDATE twoFactor SET verified=0 WHERE id='tf1'");
+  t.run("UPDATE twoFactor SET verified=1 WHERE id='tf1'");
+  assert.equal(await status(), 403);
+  assert.throws(() => proof("second"), /UNIQUE constraint/, "the code remains consumed");
 });
 
 test("a stepped-up administrator reads every GET route with the ok envelope", async () => {
@@ -267,6 +366,28 @@ test("audit parity: OAuth client create", async () => {
     { actor: ADMIN.id, action: "client_create", target: "external:https://billing.example.test", outcome: "succeeded" }
   ]);
   assert.deepEqual(rowsB, rowsA);
+});
+
+test("Studio revokes grants only in the selected application", async () => {
+  const t = setup();
+  const post = body => call(t, "/rbac", { method: "POST", session: "admin", body });
+  const grant = async app => {
+    t.run("INSERT INTO nathan_applications(id,hostname) VALUES (?,?)", app, app + ".example.test");
+    assert.equal((await post({ op: "role.upsert", app, key: "viewer", permissions: [] })).status, 200);
+    const result = await post({ op: "grant.create", app, role: "viewer", principalType: "user", email: "bob@example.test" });
+    assert.equal(result.status, 200);
+    return result.json.data.id;
+  };
+  const billing = await grant("billing");
+  const support = await grant("support");
+  const remaining = () => t.db.prepare("SELECT id FROM nathan_rbac_grants ORDER BY app_id").all().map(row => row.id);
+  assert.equal((await post({ op: "grant.revoke", app: "billing", id: support })).status, 409);
+  assert.equal((await post({ op: "grant.revoke", id: support })).status, 400);
+  assert.deepEqual(remaining(), [billing, support]);
+  assert.equal((await post({ op: "grant.revoke", app: "billing", id: billing })).status, 200);
+  assert.deepEqual(remaining(), [support]);
+  assert.deepEqual(t.auditRows().filter(r => r.action === "rbac_grant_revoke" && r.outcome === "succeeded")
+    .map(r => r.target), ["billing:viewer:user:u-bob"]);
 });
 
 test("audit parity: RBAC role grant, and a refused RBAC operation", async () => {

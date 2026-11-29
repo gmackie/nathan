@@ -1,10 +1,11 @@
 /** NATH-11: migration 0016 constraints that keep SCIM identity links and group mappings safe. */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { identityMigrationNames } from "../scripts/lib/identity-migrations.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
-const migrations = readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort();
+const migrations = await identityMigrationNames("migrations");
 function database() {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
@@ -17,11 +18,9 @@ const link = (db, connection, scimId, externalId, userId) => db.prepare(
   "INSERT INTO nathan_scim_users(connection_id,scim_id,external_id,user_name,active,user_id,link_state) VALUES (?,?,?,?,1,?,'linked')"
 ).run(connection, scimId, externalId, "u1@acme.example", userId);
 
-test("0016 is the only 0016 migration and is packaged with the release", () => {
+test("0016 is the only 0016 migration and is included in the identity migration inventory", () => {
   assert.equal(migrations.filter(f => f.startsWith("0016")).length, 1);
   assert.ok(migrations.includes("0016_scim_lifecycle.sql"));
-  for (const script of ["scripts/pack-release.mjs", "scripts/verify-release.mjs"])
-    assert.match(readFileSync(script, "utf8"), /0016_scim_lifecycle\.sql/, script + " lists migration 0016");
 });
 
 test("new connections keep linking and just-in-time creation off", () => {
