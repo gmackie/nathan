@@ -269,3 +269,19 @@ test("malformed codes and a TOTP-shaped review code are refused before any looku
   for (const value of [code + "A", code.slice(1), " " + code]) await refusedLike(await submit(flow, value));
   await refusedLike(await post("/sign-in/email/verify", { flowId: flow.flowId, totp: code }, flow.browser));
 });
+
+test("the hosted code field lets a reviewer type a 43-character review code", async () => {
+  const html = await (await mf.dispatchFetch(ORIGIN + "/sign-in/email")).text();
+  const input = html.match(/<input[^>]*id="email-code"[^>]*>/)?.[0] ?? "";
+  assert.ok(input, "code input is rendered");
+  assert.match(input, /maxlength="43"/i);
+  assert.match(input, /pattern="\[0-9\]\{6\}\|\[A-Za-z0-9_\\-\]\{43\}"/);
+  // iOS would otherwise capitalize or correct a typed code.
+  assert.match(input, /autocapitalize="off"/i);
+  assert.match(input, /autocorrect="off"/i);
+  assert.match(input, /spellcheck="false"/i);
+  // The numeric keypad can't enter letters, so the page offers a full keyboard for review codes.
+  assert.match(html, /id="review-code-toggle"[^>]*type="button"|type="button"[^>]*id="review-code-toggle"/);
+  // The page pattern must compile under the v flag browsers use for pattern attributes.
+  new RegExp("^(?:[0-9]{6}|[A-Za-z0-9_\\-]{43})$", "v");
+});

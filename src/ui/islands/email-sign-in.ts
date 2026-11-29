@@ -5,6 +5,7 @@ const verifyForm = document.querySelector<HTMLFormElement>("#verify-email")!;
 const email = document.querySelector<HTMLInputElement>("#email-address")!;
 const code = document.querySelector<HTMLInputElement>("#email-code")!;
 const message = document.querySelector<HTMLElement>("#email-status")!;
+const reviewToggle = document.querySelector<HTMLButtonElement>("#review-code-toggle")!;
 let secondFactor = false;
 let flowId: string | undefined;
 
@@ -24,6 +25,8 @@ async function submit(form: HTMLFormElement, action: string, body: object, fromL
     verifyForm.hidden = false;
     code.value = "";
     document.querySelector("#code-label")!.textContent = secondFactor ? "Authenticator code" : "Email code";
+    reviewToggle.hidden = secondFactor;
+    code.inputMode = "numeric";
     message.textContent = result.message || "Enter the code from your authenticator.";
     code.focus();
   } catch (e) {
@@ -33,6 +36,14 @@ async function submit(form: HTMLFormElement, action: string, body: object, fromL
 requestForm.addEventListener("submit", event => {
   event.preventDefault();
   void submit(requestForm, "request", { email: email.value, oauth_query: signedOAuthQuery(location.search) });
+});
+// An App Review code is 43 base64url characters, so switch to a full keyboard for it.
+reviewToggle.addEventListener("click", () => {
+  code.inputMode = "text";
+  code.autocomplete = "off";
+  document.querySelector("#code-label")!.textContent = "App Review code";
+  reviewToggle.hidden = true;
+  code.focus();
 });
 verifyForm.addEventListener("submit", event => {
   event.preventDefault();
