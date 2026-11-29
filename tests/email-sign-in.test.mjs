@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
+import { identityMigrationNames } from "../scripts/lib/identity-migrations.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { consumeAddressLimit, reserveProofAttempt, releaseProofAttempt, auditRefusedProof, pruneEmailOtpLimits, FAILURE_BUDGET } from "../src/auth/email-otp-policy.mjs";
 import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
@@ -56,8 +57,13 @@ test("email evidence is bound to a session and cannot assert admin assurance", (
   assert.deepEqual(evidenceClaims(row, { userId: "member", sessionId: "session-1" }), { nathan_amr: ["email"] });
   assert.deepEqual(evidenceClaims(row, { userId: "another", sessionId: "session-1" }), {});
   assert.deepEqual(evidenceClaims(row, { userId: "member", sessionId: "old-session" }), {});
-  for (const script of ["pack-release", "verify-release"])
-    assert.match(readFileSync("scripts/" + script + ".mjs", "utf8"), /0019_email_otp\.sql","0020_hosted_email_sign_in\.sql","0021_email_delivery_order\.sql/);
+});
+
+test("the identity migration inventory keeps hosted email schema in upgrade order", async () => {
+  const migrations = await identityMigrationNames("migrations");
+  assert.deepEqual(migrations.slice(18, 21), [
+    "0019_email_otp.sql", "0020_hosted_email_sign_in.sql", "0021_email_delivery_order.sql"
+  ]);
 });
 
 test("the invitation and new user roll back together and an active directory subject can be admitted", async () => {

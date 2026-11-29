@@ -17,6 +17,15 @@ Client secrets are displayed once. Callback URIs must be exact, HTTPS except exp
 
 **Logout:** Gateway code verifies signed OIDC back-channel Logout Tokens and deletes sessions by `sid` or subject. Client registration must enable `backchannel_logout_uri` for the gateway to receive them.
 
+## Register each application
+
+1. Discover the shared issuer at `https://login.example.com/api/auth/.well-known/openid-configuration`. Keep the issuer, discovery endpoints and client configuration together per stage.
+2. Register a separate client in Identity Studio for each app and environment. Use its exact callback and store any client secret in that environment's secret manager. A realm client starts disabled. Register API token audiences and MCP resources through their respective Studio catalogs. [Access controls](quickstart-rbac.md) · [Remote MCP](remote-mcp.md)
+3. Start authorization with S256 PKCE, state and nonce. Verify state before exchanging the code. Check the ID token signature, issuer, audience, expiry and nonce before creating the application's host-only session. Keep current permissions scoped to the app ID.
+4. In staging, verify that the existing issuer session can sign in to a second registered app, each app accepts its own callback and token, and logout removes the expected sessions. Exercise a refused callback, a disabled client and revoked access before wider rollout.
+
+To keep the identity installation inside the application Worker, [mount Nathan in the Worker](embedded-worker.md). For a dedicated Nathan installation with an Access-protected management host, keep the app on its pinned protocol binding. [Dedicated deployment](../deploy/classcheck-id/README.md)
+
 ## Domain-wide relying parties
 
 Use one issuer `https://login.example.com/api/auth` for `example.com` and all approved subdomains. Each client must register its own **exact HTTPS callback**, and its authorization is not inherited from the domain or from another RP. See [domain-wide-sso.md](domain-wide-sso.md) and the Identity Studio realm tab. Never use wildcard redirect URLs or a shared `.example.com` session cookie.

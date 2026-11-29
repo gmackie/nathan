@@ -125,11 +125,13 @@ async function sealManagementResponse(response: Response, principal: string, key
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+export function hasManagementIngress(env: AuthEnv) {
+  return env.NATHAN_APP_ID !== undefined || env.NATHAN_APP_ORIGIN !== undefined ||
+    env.NATHAN_ACCESS_TEAM_DOMAIN !== undefined || env.NATHAN_ACCESS_AUD !== undefined;
+}
+
 export async function managementIngress(request: Request, env: AuthEnv, ctx: ExecutionContext, handle: Handler) {
-  if (env.NATHAN_APP_ID === undefined && env.NATHAN_APP_ORIGIN === undefined &&
-      env.NATHAN_ACCESS_TEAM_DOMAIN === undefined && env.NATHAN_ACCESS_AUD === undefined) {
-    return handle(request, env, ctx);
-  }
+  if (!hasManagementIngress(env)) return handle(request, env, ctx);
   const origins = standaloneOrigins(env);
   if (!origins) return denied(503, "Management configuration incomplete");
   const url = new URL(request.url);
