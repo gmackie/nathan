@@ -7,7 +7,7 @@ import { rejected } from "../studio-api/http";
 import type { StudioRoute } from "../studio-api/router";
 import { noInput } from "../studio-api/schemas";
 
-function localIssuer(env: AuthEnv) {
+export function fleetIssuer(env: AuthEnv) {
   return (env.NATHAN_APP_ORIGIN ?? new URL(env.NATHAN_ISSUER).origin) + "/api/auth";
 }
 
@@ -26,16 +26,20 @@ export async function expireFleetInvitations(env: AuthEnv) {
   await env.DB.prepare(retire + "WHERE expires_at<=unixepoch() AND closed_at IS NULL").run();
 }
 
+export async function invitationDigest(code: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code));
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 async function issue(env: AuthEnv, actor: string, input: string) {
-  const parent = localIssuer(env);
+  const parent = fleetIssuer(env);
   let child: string;
   try { child = childIssuer(input, parent); }
   catch (error) { await audit(env, actor, "fleet_invitation_issue", "invalid", "rejected"); throw error; }
   if (!env.NATHAN_CONFIG_KEY) throw rejected("Configure the instance encryption key before issuing an enrollment invitation.");
   const id = crypto.randomUUID();
   const code = generateConfigKey();
-  const rawDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code));
-  const digest = [...new Uint8Array(rawDigest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  const digest = await invitationDigest(code);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const jwk = { ...await exportJWK(publicKey), alg: "ES256", use: "sig", kid: id };
   const fingerprint = await calculateJwkThumbprint(jwk);
@@ -58,7 +62,7 @@ async function issue(env: AuthEnv, actor: string, input: string) {
 async function cancel(env: AuthEnv, actor: string, id: string, child: string) {
   const [updated] = await env.DB.batch([
     env.DB.prepare(retire + "WHERE id=? AND parent_issuer=? AND child_issuer=? AND closed_at IS NULL RETURNING id")
-      .bind(id, localIssuer(env), child),
+      .bind(id, fleetIssuer(env), child),
     env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
       VALUES (?,?,'fleet_invitation_cancel',?,CASE changes() WHEN 1 THEN 'succeeded' ELSE 'not_pending' END)`).bind(crypto.randomUUID(), actor, id),
   ]);
@@ -70,7 +74,7 @@ const issuerInput = z.string().min(1).max(512);
 export const routes: StudioRoute[] = [
   { method: "GET", path: "/fleet/invitations", action: "fleet.invitations.read", input: noInput,
     run: async ({ env }) => {
-      const parentIssuer = localIssuer(env);
+      const parentIssuer = fleetIssuer(env);
       const { results } = await env.DB.prepare(`SELECT id,child_issuer AS childIssuer,fingerprint,expires_at AS expiresAt,
         CASE WHEN closed_at IS NOT NULL THEN 'closed' WHEN expires_at<=unixepoch() THEN 'expired' ELSE 'pending' END AS state
         FROM nathan_fleet_invitations WHERE parent_issuer=? ORDER BY created_at DESC,rowid DESC LIMIT 200`).bind(parentIssuer).all();

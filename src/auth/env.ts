@@ -2,10 +2,16 @@
 export const managementEmail = Symbol("managementEmail");
 export const ownerInvitation = Symbol("ownerInvitation");
 
+export type ParentProof = { publicKey: { kty: "EC"; crv: "P-256"; x: string; y: string }; assertion: string };
+
 export interface AuthEnv {
   [managementEmail]?: string;
   [ownerInvitation]?: string;
   NATHAN_FLEET_PARENT?: string;
+  NATHAN_FLEET_PARENT_ISSUER?: string;
+  NATHAN_FLEET_PARENT_SERVICE?: {
+    proveInvitation(input: unknown): Promise<ParentProof | null>;
+  };
   DB: D1Database;
   SCIM_DIRECTORY?: DurableObjectNamespace;
   /** NATH-11: SCIM requests per minute per connection (default 600). */

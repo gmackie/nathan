@@ -498,3 +498,19 @@ test("fleet enrollment confines pending invitations to the verified parent and s
   assert.equal(t.db.prepare("SELECT count(*) AS n FROM oauthClient").get().n, 0);
   assert.equal(t.auditRows().filter(r => r.action === "fleet_invitation_issue" && r.outcome === "succeeded").length, 3);
 });
+
+test("parent consent requires the enrolled local owner and fresh verification even on an ordinary-session deployment", async () => {
+  const t = setup();
+  const path = "/fleet/child/consents";
+  assert.equal((await call(t, path, { session: "admin" })).status, 200);
+  t.env.NATHAN_ADMIN_STEPUP_REQUIRED = "false";
+  t.run("DELETE FROM nathan_admin_assurance");
+  assert.equal((await call(t, path, { session: "admin" })).status, 403);
+  t.run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('s-admin',?,'passkey')", ADMIN.id);
+  t.run("UPDATE nathan_bootstrap_status SET admin_user_id='someone-else'");
+  t.run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES (?,?,'root')", ADMIN.id, ADMIN.email);
+  assert.equal((await call(t, "/users", { session: "admin" })).status, 200);
+  assert.equal((await call(t, path, { session: "admin" })).status, 403);
+  t.env.NATHAN_BOOTSTRAP_REQUIRED = "false";
+  assert.equal((await call(t, path, { session: "admin" })).status, 403);
+});

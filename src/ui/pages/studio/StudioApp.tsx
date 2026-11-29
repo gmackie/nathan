@@ -32,6 +32,7 @@ import { apiGet } from "./api.ts";
 import { ConfirmProvider } from "./kit.tsx";
 import { Admins } from "./panels/Admins.tsx";
 import { Applications } from "./panels/Applications.tsx";
+import { ChildConsent } from "./panels/ChildConsent.tsx";
 import { Fleet } from "./panels/Fleet.tsx";
 import { Domains } from "./panels/Domains.tsx";
 import { Mcp } from "./panels/Mcp.tsx";
@@ -48,6 +49,7 @@ export interface StudioAppProps {
   email: string;
   issuerOrigin: string;
   fleet?: boolean;
+  fleetChild?: boolean;
 }
 
 type IconType = ComponentType<{ className?: string }>;
@@ -58,6 +60,7 @@ interface PanelDef { id: string; label: string; icon: IconType; render: (p: Stud
 export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
   { group: "Instance", panels: [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} origin={p.issuerOrigin} /> },
+    { id: "parent-link", label: "Parent connection", icon: ic(Buildings), render: () => <ChildConsent /> },
     { id: "fleet", label: "Fleet enrollment", icon: ic(Buildings), render: () => <Fleet /> },
     { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: () => <Admins /> },
     { id: "audit", label: "Audit log", icon: ic(ClipboardText), render: () => <Audit /> }
@@ -91,7 +94,7 @@ export function panelFromHash(hash: string): string | null {
   return m && PANELS.has(m[1]) ? m[1] : null;
 }
 
-export function StudioApp({ email, issuerOrigin, fleet = false }: StudioAppProps) {
+export function StudioApp({ email, issuerOrigin, fleet = false, fleetChild = false }: StudioAppProps) {
   const [panel, setPanel] = useState(DEFAULT_PANEL);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -105,8 +108,9 @@ export function StudioApp({ email, issuerOrigin, fleet = false }: StudioAppProps
     apiGet("/admission").then((v: any) => setNotice(typeof v?.upgradeNotice === "string" ? v.upgradeNotice : null)).catch(() => setNotice(null));
   };
   useEffect(refreshNotice, []);
-  const visible = (p: PanelDef) => p.id !== "fleet" || fleet;
-  const current = PANELS.get(panel === "fleet" && !fleet ? DEFAULT_PANEL : panel) ?? PANELS.get(DEFAULT_PANEL)!;
+  const visible = (p: PanelDef) => (p.id !== "fleet" || fleet) && (p.id !== "parent-link" || fleetChild);
+  const selected = PANELS.get(panel);
+  const current = selected && visible(selected) ? selected : PANELS.get(DEFAULT_PANEL)!;
   return (
     <ConfirmProvider>
       <Sidebar.Provider defaultOpen collapsible="offcanvas" mobileBreakpoint={768}>
