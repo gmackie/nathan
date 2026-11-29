@@ -453,3 +453,29 @@ test("schema-refused input never reaches the service (array redirectUri), and wi
   for (const redirectUri of [["https://ok.example.test/a"], "https://*.example.test/cb", "https://a_b.example.test/cb"])
     await assert.rejects(createOAuthClient({ api: {} }, env, new Headers(), { name: "x", kind: "external", redirectUri }, "a"), /redirect/i, String(redirectUri));
 });
+
+test("Kanbanger import previews eligibility, confines the target and preserves admission history across retries", async () => {
+  const t = setup();
+  const payload = { source: "kanbanger", database: "4a2c6b1c-2d40-439a-b2b5-8a79676da560",
+    issuer: ISSUER + "/api/auth", emails: [PLAIN.email, "pilot@example.test", "closed@example.test"] };
+  t.run("INSERT INTO nathan_invitations(id,email,created_by,expires_at,revoked_at) VALUES (?,?,?,unixepoch()+1000,unixepoch())",
+    crypto.randomUUID(), "closed@example.test", ADMIN.id);
+  const send = body => call(t, "/admission/kanbanger", { method: "POST", session: "admin", body });
+  assert.equal((await send({ ...payload, issuer: "https://elsewhere.test/api/auth" })).status, 409);
+  const preview = await send(payload);
+  assert.equal(preview.status, 200);
+  assert.equal(preview.json.data.eligible, 1);
+  assert.equal(preview.json.data.accounts, 1);
+  assert.equal(preview.json.data.invitationHistory, 1);
+  const body = { ...payload, preview: preview.json.data.preview };
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_invitations").get().n, 1);
+  assert.equal((await send({ ...body, emails: ["other@example.test"] })).status, 409);
+  const applied = await Promise.all([send(body), send(body)]);
+  assert.equal(applied.reduce((n, r) => n + (r.json.data?.created ?? 0), 0), 1);
+  const rerun = await send(payload);
+  assert.equal(rerun.json.data.eligible, 0);
+  assert.equal(rerun.json.data.invitationHistory, 2);
+  assert.equal(t.auditRows().filter(r => r.action === "invitation_import" && r.outcome === "succeeded").length, 1);
+  t.run("INSERT OR REPLACE INTO nathan_admission_settings(id,mode,updated_by) VALUES ('primary','self-service',?)", ADMIN.id);
+  assert.equal((await send(payload)).status, 409);
+});

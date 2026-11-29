@@ -156,3 +156,9 @@ The Identity Studio SPA (NATH-39, `src/ui/pages/studio/`) uses only this API.
 - RBAC `grant.revoke` requires the selected application ID in `app` and the grant ID in `id`. The grant must belong to that application.
 - Body limits count bytes and are enforced while reading (`readBoundedText`). Legacy routes count
   characters after reading.
+
+### Kanbanger pilot invitations
+
+Run `node scripts/kanbanger-invitations.mjs --help` in the Nathan checkout. Select the source Kanbanger database and the exact destination issuer for the same stage. The default run reports the number of distinct verified addresses. With `--output`, the tool writes them to a new owner-only file on the operator’s machine. Remove it after use.
+
+In the destination Studio, open **Account admission and invitations** and choose the export. The preview counts existing accounts and addresses with any prior invitation, including revoked or expired invitations. Confirm the displayed destination and eligible count to create seven-day, single-use invitations. If the import is interrupted, preview the same file again. Each batch commits its invitations with their audit entries. Handle renewals individually in Studio.

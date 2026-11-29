@@ -1,4 +1,5 @@
 /** NATH-39 Studio: the read-only user directory, account admission and invitations (NATH-16), and the audit log. */
+import { KanbangerInvitations } from "./KanbangerInvitations.tsx";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
@@ -59,6 +60,7 @@ export function Admission({ onNoticeChange }: { onNoticeChange?: () => void }) {
           <Row><Button type="submit" variant="primary">Change admission mode</Button></Row>
         </Form>
       </Section>
+      <KanbangerInvitations onApplied={() => void view.reload()} />
       <Section title="Invite someone" description={<Prose>
         The invitation is bound to this exact email address, works once and expires. The person signs in with any enabled method using that address;
         a provider that does not verify the address cannot use it.</Prose>}>
