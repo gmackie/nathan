@@ -16,7 +16,7 @@ export function emailSignInPage(loginHint: string | null) {
     <form id="verify-email" hidden method="post">
       <div className="nathan-stack">
         <Label htmlFor="email-code"><span id="code-label">Email code</span></Label>
-        <Input id="email-code" aria-labelledby="code-label" type="text" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required />
+        <Input id="email-code" aria-labelledby="code-label" type="text" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}|[A-Za-z0-9_\-]{43}" maxLength={43} required />
         <Button type="submit" variant="primary">Continue</Button>
       </div>
     </form>

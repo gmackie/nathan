@@ -24,7 +24,7 @@ Through the supported oauth-provider `extensions[].claims.accessToken` hook (`sr
 | --- | --- | --- |
 | `principal_kind` | every JWT access token | `user`, `machine` or `agent`, see below |
 | `roles` | user and agent-for-user tokens whose requested audiences are **all** registered and bound to the **same** app, when the evaluator allows the user and they hold roles | sorted role keys from NATH-13's evaluator for that app. A **hint** for simple apps; omitted otherwise |
-| `nathan_amr` | verified primary method for this live session | `["pop"]` for a passkey, `["email"]` for hosted email sign-in |
+| `nathan_amr` | verified primary method for this live session | `["pop"]` for a passkey, `["email"]` for hosted email sign-in, `["review_code"]` for an [App Review code](app-auth.md#app-review-codes) |
 | `nathan_acr` | live session with verified passkey evidence | `urn:nathan:acr:passkey` |
 | `nathan_auth_time` | live session with verified passkey evidence | when the passkey assertion was verified (seconds since epoch) |
 

@@ -36,7 +36,7 @@ requestForm.addEventListener("submit", event => {
 });
 verifyForm.addEventListener("submit", event => {
   event.preventDefault();
-  void submit(verifyForm, "verify", secondFactor ? { flowId, totp: code.value } : { flowId, code: code.value });
+  void submit(verifyForm, "verify", secondFactor ? { flowId, totp: code.value.trim() } : { flowId, code: code.value.trim() });
 });
 
 // A mail scanner's GET has no credential. A browser must have initiated this particular request.

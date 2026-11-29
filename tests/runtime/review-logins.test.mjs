@@ -1,0 +1,271 @@
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { createHash, randomBytes } from "node:crypto";
+import { createLocalJWKSet, jwtVerify } from "jose";
+import { authWorker, cookiesOf, enrollAdmin, randomKey } from "./helpers.mjs";
+import { reviewCodeHash } from "../../src/shared/review-login.mjs";
+
+const HOST = "id.review.test", ORIGIN = "https://" + HOST, ISSUER = ORIGIN + "/api/auth";
+const RESOURCE = "https://classcheck.review.test/api";
+const PARENT = "io.classcheck.parent:/oauth", DRIVER = "io.classcheck.driver:/oauth", WEB = "https://classcheck.review.test/auth/callback";
+const secret = randomKey() + randomKey();
+const messages = [], inbox = new EventEmitter();
+let mf, db, admin, parent, driver, web, sequence = 0;
+const sql = (s, ...p) => db.prepare(s).bind(...p).run();
+const one = (s, ...p) => db.prepare(s).bind(...p).first();
+const all = async (s, ...p) => (await db.prepare(s).bind(...p).all()).results;
+const cookie = (r, name) => { const entry = cookiesOf(r)[name]; return entry ? name + "=" + entry.value : ""; };
+const post = (path, body, cookies = "", ip = "198.51.100." + (++sequence % 250)) =>
+  mf.dispatchFetch(ORIGIN + path, { method: "POST", redirect: "manual", body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: cookies, "CF-Connecting-IP": ip } });
+const newCode = () => randomBytes(32).toString("base64url");
+
+const mailed = email => messages.filter(m => m.to.includes(email));
+async function mailCount(email, count) {
+  const timeout = AbortSignal.timeout(5000);
+  while (mailed(email).length < count) await once(inbox, email, { signal: timeout });
+  return mailed(email)[count - 1].text.match(/\b[0-9]{6}\b/)[0];
+}
+const delivered = async email => (await one("SELECT delivered FROM nathan_email_delivery_order WHERE email=?", email))?.delivered ?? 0;
+async function published(email, count) {
+  const deadline = Date.now() + 10_000;
+  while (await delivered(email) < count) {
+    if (Date.now() > deadline) throw Error("Nathan did not publish the challenge for " + email);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+/** An app-provisioned, verified ClassCheck account with an active membership. */
+async function reviewer(email, { role = "user", provisioned = true, banned = 0 } = {}) {
+  const id = "u-" + crypto.randomUUID(), now = new Date().toISOString();
+  await sql('INSERT INTO "user"(id,name,email,emailVerified,createdAt,updatedAt,role,banned) VALUES (?,?,?,1,?,?,?,?)', id, "Reviewer", email, now, now, role, banned);
+  if (provisioned) {
+    await sql("INSERT INTO nathan_app_provisions(app_id,external_id_hash,subject_hash,user_id,email) VALUES ('classcheck',?,?,?,?)", "x-" + id, "s-" + id, id, email);
+    await sql("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES (?,'classcheck','member','user',?,'test')", "g-" + id, id);
+  }
+  return id;
+}
+async function reviewLogin(clientId, email, code, { expires = "+86400", revoked = null } = {}) {
+  await sql("INSERT INTO nathan_review_logins(client_id,email,code_hash,created_by,created_at,expires_at,revoked_at) " +
+    "VALUES (?,?,?,'test',unixepoch()-10,unixepoch()" + expires + ",?)", clientId, email, await reviewCodeHash(clientId, email, code), revoked);
+}
+
+function authorization(client, redirect) {
+  const verifier = randomKey(), state = randomKey(), nonce = randomKey();
+  const params = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirect,
+    scope: "openid email", state, nonce, resource: RESOURCE,
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+  return { params, verifier, state, nonce };
+}
+/** Start a hosted OIDC sign-in for the client and request the email code; returns the flow.
+ * An ineligible address gets the same neutral reply and a published challenge but no mail. */
+async function begin(client, redirect, email, { expectMail = true } = {}) {
+  const flow = authorization(client, redirect);
+  const start = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + flow.params, { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
+  const login = new URL(start.headers.get("location") ?? (await start.json()).url, ORIGIN);
+  const hosted = await (await mf.dispatchFetch(login.href)).text();
+  const href = hosted.match(/href="([^"]*\/sign-in\/email[^"]*)"/)?.[1];
+  assert.ok(href, "hosted sign-in offers email");
+  const query = new URL(href.replaceAll("&amp;", "&"), ORIGIN).search.slice(1);
+  const sent = mailed(email).length, published0 = await delivered(email);
+  const requested = await post("/sign-in/email/request", { email, oauth_query: query });
+  assert.equal(requested.status, 202);
+  const browser = cookie(requested, "__Host-nathan-email");
+  const { flowId } = await requested.json();
+  await published(email, published0 + 1);
+  const emailed = expectMail ? await mailCount(email, sent + 1) : null;
+  if (!expectMail) assert.equal(mailed(email).length, sent);
+  return { ...flow, client, redirect, browser, flowId, emailed };
+}
+const submit = (flow, code) => post("/sign-in/email/verify", { flowId: flow.flowId, code }, flow.browser);
+async function refusedLike(response) {
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { error: "This code or link is invalid or expired. Request a new email." });
+}
+/** Continue a completed hosted sign-in through consent, the native callback and token exchange. */
+async function tokensFor(flow, response) {
+  assert.equal(response.status, 200, await response.clone().text());
+  const session = cookie(response, "__Secure-nathan.session_token");
+  assert.ok(session);
+  let next = new URL((await response.json()).url, ORIGIN);
+  if (next.pathname === "/consent") {
+    const consent = await post("/api/auth/oauth2/consent", { accept: true, oauth_query: next.search.slice(1) }, session);
+    assert.equal(consent.status, 200, await consent.clone().text());
+    next = new URL((await consent.json()).url);
+  }
+  assert.equal(next.href.split("?")[0], flow.redirect);
+  assert.equal(next.searchParams.get("state"), flow.state);
+  const exchanged = await mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", client_id: flow.client.client_id, redirect_uri: flow.redirect,
+      code: next.searchParams.get("code"), code_verifier: flow.verifier, resource: RESOURCE }) });
+  assert.equal(exchanged.status, 200, await exchanged.clone().text());
+  const tokens = await exchanged.json();
+  const keys = createLocalJWKSet(await (await mf.dispatchFetch(ISSUER + "/jwks")).json());
+  return { session, id: (await jwtVerify(tokens.id_token, keys, { issuer: ISSUER, audience: flow.client.client_id })).payload,
+    access: (await jwtVerify(tokens.access_token, keys, { issuer: ISSUER, audience: RESOURCE })).payload };
+}
+const audits = (action, outcome) => all("SELECT actor,target,outcome FROM nathan_security_audit WHERE action=? AND outcome=?", action, outcome);
+
+before(async () => {
+  mf = await authWorker(HOST, { BETTER_AUTH_SECRET: secret, ENABLE_EMAIL_OTP: "true", RESEND_API_KEY: "test-sender", EMAIL_FROM: "nathan@review.test",
+    NATHAN_ADMIN_EMAILS: "admin@example.test,listed@review.test" }, {
+    outboundService: async req => {
+      assert.equal(req.url, "https://api.resend.com/emails");
+      const mail = await req.json();
+      messages.push(mail);
+      inbox.emit(mail.to[0]);
+      return Response.json({ id: crypto.randomUUID() });
+    }
+  });
+  db = await mf.getD1Database("DB");
+  admin = await enrollAdmin(db, secret);
+  const register = async body => {
+    const r = await post("/studio/api/clients", body, admin.cookie);
+    assert.equal(r.status, 200, await r.clone().text());
+    return r.json();
+  };
+  parent = await register({ name: "ClassCheck Parent", kind: "native", redirectUri: PARENT });
+  driver = await register({ name: "ClassCheck Driver", kind: "native", redirectUri: DRIVER });
+  web = await register({ name: "ClassCheck", kind: "external", redirectUri: WEB });
+  for (const operation of [{ op: "audience.register" }, ...[parent, driver, web].map(c => ({ op: "audience.link", clientId: c.client_id }))]) {
+    const r = await post("/studio/api/tokens", { ...operation, identifier: RESOURCE }, admin.cookie);
+    assert.equal(r.status, 200, await r.clone().text());
+  }
+  await sql("INSERT INTO nathan_applications(id,hostname,roles,enabled,access_mode) VALUES ('classcheck','classcheck.review.test','[]',1,'approved')");
+  await sql("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('classcheck','member')");
+  await sql("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('classcheck','profile:read')");
+  await sql("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('classcheck','member','profile:read')");
+});
+after(() => mf?.dispose());
+
+test("a review code completes the native client's hosted sign-in and resumes OIDC, repeatedly, as review_code evidence", async () => {
+  const email = "appreview@review.test", code = newCode();
+  const subject = await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  for (const use of [1, 2]) {
+    const flow = await begin(parent, PARENT, email);
+    const { session, id, access } = await tokensFor(flow, await submit(flow, code));
+    assert.equal(id.sub, subject);
+    assert.equal(id.nonce, flow.nonce);
+    assert.deepEqual(access.nathan_amr, ["review_code"]);
+    assert.equal(access.nathan_acr, undefined);
+    assert.equal(access.nathan_auth_time, undefined);
+    const sid = (await one("SELECT session_id, method, review_client_id FROM nathan_email_otp_sessions WHERE user_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", subject));
+    assert.equal(sid.method, "review_code");
+    assert.equal(sid.review_client_id, parent.client_id);
+    // No step-up or administrator evidence, and Studio stays closed to this session.
+    assert.equal(await one("SELECT 1 FROM nathan_admin_assurance WHERE user_id=?", subject), null);
+    assert.notEqual((await mf.dispatchFetch(ORIGIN + "/studio/api/clients", { headers: { Cookie: session } })).status, 200);
+    const row = await one("SELECT use_count, last_used_at FROM nathan_review_logins WHERE client_id=? AND email=?", parent.client_id, email);
+    assert.equal(row.use_count, use);
+    assert.ok(row.last_used_at > 0);
+    // The flow and its mailed proof are consumed; neither the emailed digits nor a replay reopen it.
+    await refusedLike(await submit(flow, flow.emailed));
+    await refusedLike(await submit(flow, code));
+  }
+  const succeeded = await audits("review_code_sign_in", "succeeded");
+  assert.equal(succeeded.filter(a => a.actor === subject && a.target === parent.client_id).length, 2);
+  assert.equal((await audits("email_otp_sign_in", "succeeded")).filter(a => a.actor === subject).length, 0);
+  for (const row of await all("SELECT actor,target,outcome FROM nathan_security_audit WHERE action LIKE 'review%'")) {
+    assert.ok(!JSON.stringify(row).includes(code));
+    assert.ok(!JSON.stringify(row).includes(email));
+  }
+});
+
+test("a review code is bound to its exact client: the driver and web flows refuse it like a wrong emailed code", async () => {
+  const email = "bound@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  // A copied digest is useless on another client, too.
+  await sql("INSERT INTO nathan_review_logins(client_id,email,code_hash,created_by,expires_at) SELECT ?,email,code_hash,'test',expires_at " +
+    "FROM nathan_review_logins WHERE client_id=? AND email=?", driver.client_id, parent.client_id, email);
+  const before = (await audits("review_code_sign_in", "rejected")).length;
+  for (const [client, redirect] of [[driver, DRIVER], [web, WEB]]) {
+    const flow = await begin(client, redirect, email);
+    const wrongEmailed = await submit(flow, flow.emailed === "000000" ? "111111" : "000000");
+    const review = await submit(flow, code);
+    await refusedLike(wrongEmailed);
+    await refusedLike(review);
+  }
+  assert.equal((await audits("review_code_sign_in", "rejected")).length, before + 2);
+  assert.equal((await one("SELECT use_count FROM nathan_review_logins WHERE client_id=? AND email=?", parent.client_id, email)).use_count, 0);
+});
+
+test("a review code for one address never signs in another address on the same client", async () => {
+  const code = newCode();
+  await reviewer("first@review.test");
+  await reviewer("second@review.test");
+  await reviewLogin(parent.client_id, "first@review.test", code);
+  const flow = await begin(parent, PARENT, "second@review.test");
+  await refusedLike(await submit(flow, code));
+  await refusedLike(await submit(flow, newCode()));
+  // The emailed code on the same flow still works once.
+  const { access } = await tokensFor(flow, await submit(flow, flow.emailed));
+  assert.deepEqual(access.nathan_amr, ["email"]);
+  await refusedLike(await submit(flow, flow.emailed));
+});
+
+test("owner, operator, administrator, banned and unprovisioned accounts are refused even with a review row", async () => {
+  const owner = await one("SELECT admin_email, admin_user_id FROM nathan_bootstrap_status WHERE id='primary'");
+  // [address, account options, extra setup, whether the emailed-code path itself would mail this address]
+  const cases = [
+    ["owner@review.test", {}, (email, id) => sql("UPDATE nathan_bootstrap_status SET admin_email=?, admin_user_id=? WHERE id='primary'", email, id), false],
+    ["listed@review.test", {}, null, true],
+    ["role@review.test", { role: "admin" }, null, false],
+    ["granted@review.test", {}, (email, id) => sql("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES (?,?,'test')", id, email), false],
+    ["banned@review.test", { banned: 1 }, null, false],
+    ["unprovisioned@review.test", { provisioned: false }, null, true]
+  ];
+  const before = (await audits("review_code_sign_in", "refused_ineligible")).length;
+  try {
+    for (const [email, options, setup, expectMail] of cases) {
+      const code = newCode(), id = await reviewer(email, options);
+      await reviewLogin(parent.client_id, email, code);
+      await setup?.(email, id);
+      const flow = await begin(parent, PARENT, email, { expectMail });
+      await refusedLike(await submit(flow, code));
+      assert.equal(await one("SELECT 1 FROM nathan_email_otp_sessions WHERE user_id=?", id), null, email);
+      assert.equal((await one("SELECT use_count FROM nathan_review_logins WHERE email=?", email)).use_count, 0);
+      await sql("UPDATE nathan_bootstrap_status SET admin_email=?, admin_user_id=? WHERE id='primary'", owner.admin_email, owner.admin_user_id);
+    }
+  } finally {
+    await sql("UPDATE nathan_bootstrap_status SET admin_email=?, admin_user_id=? WHERE id='primary'", owner.admin_email, owner.admin_user_id);
+  }
+  assert.equal((await audits("review_code_sign_in", "refused_ineligible")).length, before + cases.length);
+});
+
+test("expired and revoked review logins are refused", async () => {
+  for (const [email, options] of [["expired@review.test", { expires: "-1" }], ["revoked@review.test", { revoked: 1 }]]) {
+    const code = newCode();
+    await reviewer(email);
+    await reviewLogin(parent.client_id, email, code, options);
+    const flow = await begin(parent, PARENT, email);
+    await refusedLike(await submit(flow, code));
+  }
+  assert.ok((await audits("review_code_sign_in", "refused_inactive")).length >= 2);
+});
+
+test("review codes share the emailed code's per-flow and per-address attempt limits", async () => {
+  const email = "limited@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email);
+  for (let i = 0; i < 5; i++) await refusedLike(await submit(flow, i % 2 ? newCode() : "00000" + i));
+  // The correct code no longer helps once the flow's attempts are spent.
+  await refusedLike(await submit(flow, code));
+  // A new flow for the same address is still under the per-address verification limit (5 per 10 minutes).
+  const next = await begin(parent, PARENT, email);
+  await refusedLike(await submit(next, code));
+  assert.equal((await one("SELECT use_count FROM nathan_review_logins WHERE email=?", email)).use_count, 0);
+});
+
+test("malformed codes and a TOTP-shaped review code are refused before any lookup", async () => {
+  const email = "shape@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email);
+  for (const value of [code + "A", code.slice(1), " " + code]) await refusedLike(await submit(flow, value));
+  await refusedLike(await post("/sign-in/email/verify", { flowId: flow.flowId, totp: code }, flow.browser));
+});
