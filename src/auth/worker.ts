@@ -10,6 +10,7 @@ import { signedOAuthQuery } from "./oauth-query.mjs";
 import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
+import { parseCookie } from "../shared/security.mjs";
 import { managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
@@ -36,7 +37,7 @@ import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, r
 import { resolveAccess, directoryPrincipal, directoryChanges, pruneRbacChanges, rbacOverview, listGroups, groupMembers, applyRbacOperation } from "./rbac";
 import { handleDirectory, createDirectoryClient } from "./directory";
 import { tokenOverview, applyTokenOperation } from "./tokens";
-import { isMcpOAuthPath, handleMcpOAuth, mcpReturnRedirect, mcpGrantStatus, mcpOverview, applyMcpOperation, pruneMcp } from "./mcp-oauth";
+import { isMcpOAuthPath, handleMcpOAuth, mcpReturnRedirect, MCP_RETURN_COOKIE, mcpGrantStatus, mcpOverview, applyMcpOperation, pruneMcp } from "./mcp-oauth";
 import { updateScimSettings, changeScimMapping, scimConnectionView, SCIM_ADMIN_ERRORS } from "./scim/lifecycle-admin";
 import { deliverLogouts } from "./logout-queue";
 import { scimUserOperation, scimOutboxView, skipScimOutbox, SCIM_REVIEW_ERRORS } from "./scim/reviews";
@@ -61,12 +62,26 @@ async function isAdmin(session:any,env:AuthEnv):Promise<boolean>{
   return Boolean(session?.user && await isAdminPrincipal(session.user,env));
 }
 
+async function resumeSignIn(request: Request, env: AuthEnv, auth?: ReturnType<typeof createAuth>) {
+  if (parseCookie(request.headers.get("Cookie"), MCP_RETURN_COOKIE)) {
+    const identity = auth ?? createAuth(env, await loadSocialCredentials(env));
+    const pending = await mcpReturnRedirect(request, env, identity);
+    if (pending) return pending;
+  }
+  return samlIdpReturnRedirect(request, env);
+}
+
+/** Resolve pending sign-in flows before a mounted Worker serves its home route. */
+export function resumeNathanSignIn(request: Request, env: AuthEnv): Promise<Response | null> {
+  return resumeSignIn(request, env);
+}
+
 async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
   const issuer = new URL(browserOrigin(env));
   const url = new URL(request.url);
   if (url.origin !== issuer.origin || url.protocol !== "https:") return reject(421, "Misdirected request");
   // NATH-17: also reports unusable social providers (id and reason only); see ./health.ts.
-  if (url.pathname === "/healthz") return healthResponse(env);
+  if (url.pathname === "/healthz" || url.pathname === "/__nathan/healthz") return healthResponse(env);
   // NATH-32: hashed Kumo CSS and island modules, bundled into this Worker (src/ui/assets.ts).
   const uiAsset = serveUiAsset(request);
   if (uiAsset) return uiAsset;
@@ -100,7 +115,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     return auth.handler(request);
   }
   if (url.pathname === "/") {
-    const pending = (await mcpReturnRedirect(request, env, auth)) ?? (await samlIdpReturnRedirect(request, env));
+    const pending = await resumeSignIn(request, env, auth);
     if (pending) return pending;
     // A signed-in browser with nothing to resume lands on its account page; sending it to
     // /sign-in looped every successful sign-in back to the sign-in page.
@@ -565,53 +580,86 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   return reject(404, "Not found");
 }
 
-export default {
-  async fetch(request: Request, env: AuthEnv, ctx: ExecutionContext) {
-    const response = await managementIngress(request, env, ctx, handle);
-    if (response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/html") return response;
-    // Apply this after management ingress seals cookies and sets its own cache policy.
-    // Cloudflare Web Analytics respects no-transform on the final HTML response.
-    const page = new Response(response.body, response);
-    page.headers.set("Cache-Control", "private, no-store, no-transform");
-    return page;
-  },
-  scheduled: async (event: ScheduledEvent,env:AuthEnv) => {
-    if (event.cron === "* * * * *" && env.NATHAN_APP_ORIGIN) {
-      await deliverLogouts(env,{limit:100});
-      return;
-    }
-    await env.DB.prepare("DELETE FROM nathan_mcp_limits WHERE expires_at < unixepoch()").run();
-    await pruneEmailOtpLimits(env.DB);
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
-      env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
-      env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
-    ]);
-    await pruneRbacChanges(env);
-    await pruneMcp(env);
-    await pruneSamlIdp(env);
-    // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
-    await deliverLogouts(env,{limit:100}).catch(()=>{});
+export async function handleNathanRequest(request: Request, env: AuthEnv, ctx: ExecutionContext) {
+  const response = await managementIngress(request, env, ctx, handle);
+  if (response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/html") return response;
+  // Preserve the HTML after management ingress seals cookies and sets its cache policy.
+  const page = new Response(response.body, response);
+  page.headers.set("Cache-Control", "private, no-store, no-transform");
+  return page;
+}
+
+export async function runNathanMaintenance(event: ScheduledController, env: AuthEnv): Promise<void> {
+  if (event.cron === "* * * * *" && env.NATHAN_APP_ORIGIN) {
+    await deliverLogouts(env,{limit:100});
+    return;
   }
+  await env.DB.prepare("DELETE FROM nathan_mcp_limits WHERE expires_at < unixepoch()").run();
+  await pruneEmailOtpLimits(env.DB);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
+    env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
+    env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
+  ]);
+  await pruneRbacChanges(env);
+  await pruneMcp(env);
+  await pruneSamlIdp(env);
+  // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
+  await deliverLogouts(env,{limit:100}).catch(()=>{});
+}
+
+export default {
+  fetch: handleNathanRequest,
+  scheduled: runNathanMaintenance
 };
 
-/**
- * App-scoped service binding for gateways and API Workers (see ./app-binding.ts). Each binding pins
- * its application in props ({ applicationId }); every method answers only for that application.
- * Directory reads are not offered here: use the authenticated GET /directory/v1/* API.
- */
+/** Protocol and Studio routes for a trusted peer, with the same ingress and credentials as HTTPS. */
+export class NathanService extends WorkerEntrypoint<AuthEnv> {
+  handle(request: Request): Promise<Response> {
+    // RPC callers can set their own headers, so use the shared unknown-address rate bucket.
+    const headers = new Headers(request.headers);
+    for (const name of ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For", "X-Real-IP"]) headers.delete(name);
+    return handleNathanRequest(new Request(request, { headers }), this.env, this.ctx);
+  }
+}
+
 /**
  * The user behind a Nathan session cookie. Deliberately a module function, not a NathanVerifier
  * method: every method of a WorkerEntrypoint (TypeScript `private` included) is callable over RPC,
  * and this answer must never reach an app Worker without the per-app access decision.
  */
 async function cookieSubject(env: AuthEnv, cookie: unknown): Promise<string | null> {
-  if (typeof cookie !== "string" || cookie.length > 8192) return null;
+  if (env.NATHAN_INSTALL_ACTIVE === "false" || typeof cookie !== "string" || !cookie || cookie.length > 8192) return null;
   const auth = createAuth(env, await loadSocialCredentials(env));
   const session = await auth.api.getSession({ headers: new Headers({ Cookie: cookie }) });
   return typeof session?.user?.id === "string" ? session.user.id : null;
 }
 
+export interface AppPrincipal {
+  sub: string;
+  email: string | null;
+  applicationId: string;
+  roles: string[];
+  permissions: string[];
+}
+
+async function appPrincipal(env: AuthEnv, applicationId: string, cookie: unknown): Promise<AppPrincipal | null> {
+  const sub = await cookieSubject(env, cookie);
+  if (!sub) return null;
+  const decision = await resolveAccess(env, applicationId, sub);
+  if (!decision.allowed) return null;
+  return { sub, email: decision.email, applicationId, roles: decision.roles, permissions: decision.permissions };
+}
+
+/** In-process access for a host Worker. Pass its configured application ID and the incoming request. */
+export async function getAppPrincipal(request: Request, env: AuthEnv, applicationId: string): Promise<AppPrincipal | null> {
+  const url = new URL(request.url);
+  if (url.protocol !== "https:" || url.origin !== new URL(env.NATHAN_ISSUER).origin) return null;
+  return appPrincipal(env, applicationId, request.headers.get("Cookie"));
+}
+
+/** Service binding pinned to a single application by the calling Worker's deployment configuration. */
+/** A service binding that answers access checks for its configured application. */
 export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
   /**
    * NATH-18: the signed-in user behind a Nathan session cookie, for the binding's pinned application
@@ -619,14 +667,10 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
    * holding a cookie learns nothing about people who may not use it. The global Better Auth role is
    * never returned: use `roles`/`permissions`, which are the app's own.
    */
-  async getPrincipal(cookie: string): Promise<{ sub: string; email: string | null; applicationId: string; roles: string[]; permissions: string[] } | null> {
+  async getPrincipal(cookie: string): Promise<AppPrincipal | null> {
     const scope = scopedApplication(this.ctx.props, undefined);
     if (!scope.ok) return null;
-    const sub = await cookieSubject(this.env, cookie);
-    if (!sub) return null;
-    const decision = await resolveAccess(this.env, scope.app, sub);
-    if (!decision.allowed) return null;
-    return { sub, email: decision.email, applicationId: scope.app, roles: decision.roles, permissions: decision.permissions };
+    return appPrincipal(this.env, scope.app, cookie);
   }
   /** Cookie-based check for Workers that hold a Nathan session cookie. Same evaluator as every other path. */
   async authorize(input: { applicationId?: string; cookie: string }): Promise<boolean> {
@@ -648,13 +692,9 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
   async resolveAccess(input: { applicationId?: string; subject: string }) {
     const scope = scopedApplication(this.ctx.props, input?.applicationId);
     if (!scope.ok) return outOfScope(scope.reason);
+    if (this.env.NATHAN_INSTALL_ACTIVE === "false") return outOfScope("installation_inactive");
     return resolveAccess(this.env, scope.app, input?.subject);
   }
-  /**
-   * NATH-14 grant check for remote MCP servers (the SDK's nathanMcp()): verifies the access token,
-   * and returns the scopes it may use now = token ∩ live grant ∩ the user's current permissions.
-   * Like every call here it is app-scoped: only resources of the pinned application are answered.
-   */
   /**
    * NATH-52: email sign-in for a pinned single-app binding. The app draws the form.
    * The answer is a subject and email, never a session cookie, token, or admin role.
@@ -669,9 +709,14 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
     if (!scope.ok) return { ok: false, error: "unavailable" as const };
     return finishSingleAppSignIn(this.env, input, this.ctx);
   }
+  /**
+   * NATH-14 grant check for remote MCP servers (the SDK's nathanMcp()): verifies the access token,
+   * and returns the scopes it may use now = token ∩ live grant ∩ the user's current permissions.
+   * Like every call here it is app-scoped: only resources of the pinned application are answered.
+   */
   async mcpGrant(input: { token: string; resource: string }) {
     const scope = scopedApplication(this.ctx.props, undefined);
-    if (!scope.ok || !input || typeof input.token !== "string" || typeof input.resource !== "string") return { active: false };
+    if (!scope.ok || this.env.NATHAN_INSTALL_ACTIVE === "false" || !input || typeof input.token !== "string" || typeof input.resource !== "string") return { active: false };
     return mcpGrantStatus(this.env, createAuth(this.env, await loadSocialCredentials(this.env)), input.token, input.resource, scope.app);
   }
 }

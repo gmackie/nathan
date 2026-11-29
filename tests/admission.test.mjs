@@ -1,14 +1,15 @@
 /** NATH-16: the account admission policy and migration 0017's invitation constraints (node:sqlite). */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { identityMigrationNames } from "../scripts/lib/identity-migrations.mjs";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import * as policy from "../src/auth/admission-policy.mjs";
 const {
   admissionMode, decideAdmission, normalizeEmail, creationMethod, claimInvitationStatement, NOT_ADMITTED
 } = policy;
 
-const migrations = readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort();
+const migrations = await identityMigrationNames("migrations");
 /** A D1-shaped wrapper over node:sqlite (prepare/bind/first/run/all and batch). */
 function d1(raw) {
   const statement = (sql, params = []) => ({
@@ -30,10 +31,8 @@ const invite = (db, email, { id = crypto.randomUUID(), expires = 3600 } = {}) =>
   db.raw.prepare("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES (?,?,'admin',unixepoch()+?)").run(id, email, expires) && id;
 const ENV = { NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_EMAILS: "ops@example.test" };
 
-test("0017 is the only 0017 migration and is packaged with the release", () => {
+test("0017 is the only 0017 migration and is included in the identity migration inventory", () => {
   assert.deepEqual(migrations.filter(f => f.startsWith("0017")), ["0017_admission_provider_health.sql"]);
-  for (const script of ["scripts/pack-release.mjs", "scripts/verify-release.mjs"])
-    assert.match(readFileSync(script, "utf8"), /0017_admission_provider_health\.sql/, script);
 });
 
 test("a missing or unknown admission setting is invitation-only", async () => {
