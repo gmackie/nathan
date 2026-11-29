@@ -5,6 +5,7 @@ export const ownerInvitation = Symbol("ownerInvitation");
 export interface AuthEnv {
   [managementEmail]?: string;
   [ownerInvitation]?: string;
+  NATHAN_FLEET_PARENT?: string;
   DB: D1Database;
   SCIM_DIRECTORY?: DurableObjectNamespace;
   /** NATH-11: SCIM requests per minute per connection (default 600). */
@@ -63,4 +64,9 @@ export function allowsAdminTotp(env: AuthEnv) {
   return env.NATHAN_APP_ID === undefined && env.NATHAN_APP_ORIGIN === undefined &&
     env.NATHAN_SECURITY_PROFILE === "standard" && env.NATHAN_ADMIN_STEPUP_REQUIRED === "true" &&
     env.NATHAN_ADMIN_STEPUP_METHOD === "passkey-or-totp";
+}
+
+/** The email marker is set only by management ingress after Access JWT verification. */
+export function isFleetOperator(env: AuthEnv, email: string) {
+  return env.NATHAN_FLEET_PARENT === "true" && env[managementEmail] === email.trim().toLowerCase();
 }
