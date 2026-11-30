@@ -134,6 +134,56 @@ export async function guardAuthorizationScopes(env: AuthEnv, ctx: any, providerS
       API_SCOPE + " is only for client credentials and administrator-marked agent clients" });
 }
 
+/** Better Auth stores string lists as JSON arrays; tolerate a space-separated value too. */
+function storedList(value: unknown): string[] | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsed.filter((v): v is string => typeof v === "string");
+  } catch { /* not JSON */ }
+  return value.split(" ").filter(Boolean);
+}
+/** A D1 date column as epoch milliseconds (ISO string, epoch number or numeric string); NaN when unreadable. */
+function storedTime(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return NaN;
+  return /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+}
+
+/**
+ * NATH-56: Better Auth `hooks.before` check on /oauth2/token for a refresh-rotation replay.
+ *
+ * With `refreshTokenReuseInterval`, Better Auth 1.7.14 answers a rotated refresh token presented
+ * again within the interval with the rotation's cached, encrypted response: the same access token
+ * and the same next refresh token (expires_in recomputed), provided the request matches the
+ * original (effective scopes, resources, DPoP key). Otherwise, inside the interval, it answers
+ * invalid_grant without revoking anything; after it, it revokes the client's refresh family. That
+ * replay returns before createUserTokens, so accessTokenClaims never runs for it. This check runs the
+ * same policy first: a replay after a ban, a sign-out (for user tokens) or lost app access is refused
+ * like a refresh would be. Session revocation also clears every cached replay (session-revocation.ts).
+ */
+export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> {
+  if (ctx?.path !== "/oauth2/token" || ctx.body?.grant_type !== "refresh_token") return;
+  const token = ctx.body.refresh_token;
+  if (typeof token !== "string" || !token || token.length > 4096) return;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+  const stored = btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const row = await env.DB.prepare('SELECT "clientId","userId","sessionId","resources","scopes","rotationReplayExpiresAt" FROM "oauthRefreshToken" ' +
+    'WHERE "token"=? AND "revoked" IS NOT NULL AND "rotatedAt" IS NOT NULL AND "rotationReplayExpiresAt" IS NOT NULL LIMIT 1')
+    .bind(stored).first<{ clientId: string; userId: string; sessionId: string | null; resources: string | null; scopes: string; rotationReplayExpiresAt: unknown }>();
+  if (!row) return;
+  // Past the interval Better Auth revokes the family itself; an unreadable time is checked as a replay.
+  if (storedTime(row.rotationReplayExpiresAt) < Date.now()) return;
+  const requested = ctx.body.resource;
+  const resources = typeof requested === "string" ? [requested]
+    : Array.isArray(requested) && requested.length ? requested.filter((r: unknown): r is string => typeof r === "string")
+    : storedList(row.resources);
+  await accessTokenClaims(env, {
+    user: { id: row.userId }, client: { clientId: row.clientId } as ClaimInput["client"], sessionId: row.sessionId,
+    scopes: storedList(row.scopes), resources, grantType: "refresh_token_replay"
+  });
+}
+
 /** Registered as `oauthProvider({ extensions: [...] })`; claims are strictly additive. */
 export function nathanAccessTokenExtension(env: AuthEnv) {
   return { claims: { accessToken: (input: ClaimInput) => accessTokenClaims(env, input) } };

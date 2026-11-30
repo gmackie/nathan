@@ -15,7 +15,7 @@ import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
 import {isAdminPrincipal} from "./admin-service";
-import { nathanAccessTokenExtension, guardAuthorizationScopes, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
+import { nathanAccessTokenExtension, guardAuthorizationScopes, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", API_SCOPE];
@@ -75,6 +75,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
+        await guardRefreshReplay(env, ctx);
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
@@ -190,6 +192,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // of this, scope expirations and a resource's accessTokenTtl, so no resource can exceed it.
         accessTokenExpiresIn: MAX_ACCESS_TOKEN_SECONDS,
         m2mAccessTokenExpiresIn: MAX_ACCESS_TOKEN_SECONDS,
+        // NATH-56 (fleet refresh policy): each rotation slides the refresh token to 30 days from now, and
+        // a rotated refresh token presented again within 60 s gets the rotation's cached response (the
+        // same access and refresh token) instead of invalid_grant and family revocation. The replay
+        // skips the claim extension, so guardRefreshReplay applies Nathan's token policy before it.
+        refreshTokenExpiresIn: 30 * 24 * 60 * 60,
+        refreshTokenReuseInterval: 60,
         // NATH-15: principal_kind, the roles hint and passkey evidence claims (docs/gatekeeper.md).
         extensions: [nathanAccessTokenExtension(env)],
         resources: [{

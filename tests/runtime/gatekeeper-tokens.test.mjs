@@ -402,6 +402,46 @@ test("an agent's delegated refresh outlives the browser session but not a ban", 
   }
 });
 
+test("NATH-56: a refresh replayed within 60 seconds returns the rotation's tokens, only while the policy still allows them", async () => {
+  const scope = "openid profile offline_access";
+  const signedIn = await session("u-alice");
+  const first = await authorizationCode(signedIn, { scope });
+  const rotated = await refresh(first.refresh_token);
+  assert.equal(rotated.status, 200, JSON.stringify(rotated.body));
+  // Better Auth's reuse interval: the same request again gets the cached response, not invalid_grant.
+  const replayed = await refresh(first.refresh_token);
+  assert.equal(replayed.status, 200, JSON.stringify(replayed.body));
+  assert.equal(replayed.body.access_token, rotated.body.access_token, "the rotation's access token");
+  assert.equal(replayed.body.refresh_token, rotated.body.refresh_token, "the rotation's refresh token, so the family stays one chain");
+  assert.ok(replayed.body.expires_in <= rotated.body.expires_in);
+  const row = await db.prepare('SELECT "expiresAt" AS expiresAt, "createdAt" AS createdAt FROM "oauthRefreshToken" WHERE "token"=?')
+    .bind(createHash("sha256").update(rotated.body.refresh_token).digest("base64url")).first();
+  const lifetime = (new Date(row.expiresAt).getTime() - new Date(row.createdAt).getTime()) / 1000;
+  assert.ok(Math.abs(lifetime - 30 * 24 * 3600) <= 5, "refresh tokens slide 30 days: " + lifetime);
+  assert.equal((await refresh(rotated.body.refresh_token)).status, 200, "the chain continues");
+
+  // A ban stops the replay too (it skips Better Auth's claim callbacks, so Nathan checks first).
+  const second = await authorizationCode(await session("u-alice"), { scope });
+  assert.equal((await refresh(second.refresh_token)).status, 200);
+  await sql('UPDATE "user" SET "banned"=1 WHERE "id"=?', "u-alice");
+  try {
+    const banned = await refresh(second.refresh_token);
+    assert.equal(banned.status, 400, JSON.stringify(banned.body));
+    assert.equal(banned.body.error, "invalid_grant");
+  } finally {
+    await sql('UPDATE "user" SET "banned"=0 WHERE "id"=?', "u-alice");
+  }
+
+  // So does signing out, for user tokens that need a live session.
+  const live = await session("u-alice");
+  const third = await authorizationCode(live, { scope });
+  assert.equal((await refresh(third.refresh_token)).status, 200);
+  await sql('DELETE FROM "session" WHERE "id"=?', live.id);
+  const signedOut = await refresh(third.refresh_token);
+  assert.equal(signedOut.status, 400, JSON.stringify(signedOut.body));
+  assert.equal(signedOut.body.error, "invalid_grant");
+});
+
 test("nathan:api is never delegated by a user through a client not marked agent", async () => {
   // Asked for explicitly, or implied by an omitted scope (Better Auth's default is every scope).
   for (const scope of ["openid nathan:api", null]) {
