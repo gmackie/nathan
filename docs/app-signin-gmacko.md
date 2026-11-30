@@ -1,6 +1,11 @@
 # Sign in with gmacko in a Better Auth app (NATH-23)
 
-Each gmacko app keeps its own Better Auth, its sessions and every sign-in method it has. It adds **Sign in with gmacko** as one more provider against its own Nathan child at `https://id.<app host>/api/auth`, which is linked to the gmacko parent at `https://id.gmac.io`. Provision the child and register the app's client first ([child-provisioning.md](child-provisioning.md)).
+Each gmacko app keeps its own Better Auth, its sessions and every sign-in method it has. It adds **Sign in with gmacko** as one more OIDC provider. The issuer is a parameter (`NATHAN_ISSUER`) and works with either topology under consideration:
+
+- **The app as an OIDC application on the gmacko parent**: `https://id.gmac.io/api/auth`, with the app's roles kept there.
+- **The app's own Nathan child**: `https://id.<app host>/api/auth`, linked to the parent ([child-provisioning.md](child-provisioning.md)).
+
+Either way, register the app's client on that issuer, disabled until the app is deployed, with exactly the redirect URI below.
 
 The provider is one file: [`kit/better-auth-gmacko/gmacko.ts`](../kit/better-auth-gmacko/gmacko.ts). Copy it into the app's auth package. In create-gmacko-app that is `packages/auth/src/gmacko.ts`, and CREA-12's `nathan.ts` can adopt it. The same file runs unchanged on every supported Better Auth line:
 
@@ -42,9 +47,10 @@ import { genericOAuth } from "better-auth/plugins/generic-oauth";
 import { gmackoSignIn, resolveGmackoConfig, withGmacko } from "./gmacko";
 
 const gmackoConfig = resolveGmackoConfig({
-  issuer: env.NATHAN_ISSUER,            // https://id.<app host>/api/auth
+  issuer: env.NATHAN_ISSUER,            // https://id.gmac.io/api/auth or https://id.<app host>/api/auth
   clientId: env.NATHAN_CLIENT_ID,
   clientSecret: env.NATHAN_CLIENT_SECRET,
+  resource: env.NATHAN_RESOURCE,        // optional: roles hint in the access token
 }); // undefined when none is set: the provider is simply absent
 const gmacko = gmackoConfig && gmackoSignIn(gmackoConfig, {
   onRefuse: reason => logger.warn("gmacko sign-in refused", { reason }), // never includes tokens or claims
@@ -69,6 +75,33 @@ export const auth = betterAuth(gmacko ? withGmacko(options, gmacko) : options);
 
 Leave the app's `accountLinking.enabled` on. Don't set `allowDifferentEmails` for gmacko.
 
+## Per-app roles
+
+Nathan keeps each application's roles (NATH-13; see [rbac.md](rbac.md)). The app reads them in one of two ways:
+
+**Token hint (simple apps).** Register an audience for the app in Nathan's Studio (Tokens → Register audience), bind it to the app, and set `NATHAN_RESOURCE` to that exact URL. The kit then sends `resource` on the authorization and token requests. Nathan issues an `at+jwt` access token whose `roles` claim lists this app's roles; Better Auth stores it on the account.
+
+```ts
+import { gmackoRolesFromAccessToken } from "./gmacko";
+const account = /* the user's account row with providerId "nathan" */;
+const { roles } = await gmackoRolesFromAccessToken(account.accessToken, {
+  issuer: env.NATHAN_ISSUER, resource: env.NATHAN_RESOURCE, subject: account.accountId,
+});
+```
+
+The kit verifies the signature, `typ: at+jwt`, `iss`, `aud` (the resource), `principal_kind: user` and the subject. The hint is captured at sign-in and lasts up to 900 s (the token's lifetime). An absent claim means "no roles, or not allowed". Use it for display and coarse gating, not for decisions that must see a revocation within seconds.
+
+**Directory (authoritative).** Register a directory client in Studio (**Gatekeeper directory access**: `client_credentials`, scope `nathan:directory.read`). Store its ID and secret server-side.
+
+```ts
+import { gmackoDirectory, GmackoDirectoryError } from "./gmacko";
+const directory = gmackoDirectory({ issuer: env.NATHAN_ISSUER, clientId: env.NATHAN_DIRECTORY_CLIENT_ID,
+  clientSecret: env.NATHAN_DIRECTORY_CLIENT_SECRET, applicationId: "fab" });
+const access = await directory.access(account.accountId); // { allowed, reason, roles, permissions, observedAt }
+```
+
+`account.accountId` is already the directory's subject format, `issuer#sub`. The result is at most 30 s old and holds only the named application's entry. An unknown subject returns `allowed: false`. Any failure throws `GmackoDirectoryError`: treat it as unknown and deny, and never fall back to the token hint. Cache results for no longer than the response's 30 s. **Caution:** a directory client can read every principal's roles for every application on its issuer. On the shared parent `id.gmac.io` that means all gmacko users, across all apps. Keep the secret server-side, and prefer the token hint where it is enough. A per-app directory scope would need a Nathan change, so raise it before giving many apps a directory client on the parent.
+
 ## Client
 
 ```ts
@@ -84,9 +117,11 @@ The button says **Sign in with gmacko** (`GMACKO_DISPLAY_NAME`). Expo apps that 
 
 | Secret | Value |
 | --- | --- |
-| `NATHAN_ISSUER` | `https://id.<stage host>/api/auth` |
-| `NATHAN_CLIENT_ID` | from the child's Studio |
-| `NATHAN_CLIENT_SECRET` | from the child's Studio (shown once) |
+| `NATHAN_ISSUER` | `https://id.gmac.io/api/auth` (an application on the parent), or `https://id.<stage host>/api/auth` (the app's child) |
+| `NATHAN_CLIENT_ID` | from the issuer's Studio |
+| `NATHAN_CLIENT_SECRET` | from the issuer's Studio (shown once) |
+| `NATHAN_RESOURCE` (optional) | the app's audience bound to it in Nathan, for the roles hint |
+| `NATHAN_DIRECTORY_CLIENT_ID`, `NATHAN_DIRECTORY_CLIENT_SECRET` (optional) | a directory client, for authoritative roles |
 
 Deliver them with `node scripts/nathan.mjs child deliver --stage <stage> --issuer <child issuer> --cwd <app repo> --apply`. It reads the values from masked prompts and pipes them to `forge secret set --stdin`. Llavero can deliver them instead. All three set or none: a partial configuration fails at startup.
 

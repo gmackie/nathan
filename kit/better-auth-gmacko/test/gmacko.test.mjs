@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
-import { assertSupportedBetterAuth, detectBetterAuthLine, gmackoAccountId, gmackoSignIn, resolveGmackoConfig, withGmacko } from "../gmacko.ts";
+import { assertSupportedBetterAuth, detectBetterAuthLine, gmackoAccountId, gmackoDirectory, GmackoDirectoryError, gmackoRolesFromAccessToken,
+  gmackoSignIn, resolveGmackoConfig, withGmacko } from "../gmacko.ts";
 import { startIssuer } from "./stub-issuer.mjs";
 
 const BASE = "http://localhost:3000";
@@ -32,7 +33,9 @@ async function setup({ issuerOptions, appOptions = {} } = {}) {
   closers.push(stub.close);
   const db = { user: [], account: [], session: [], verification: [] };
   const refusals = [];
-  const kit = gmackoSignIn({ issuer: stub.issuer, clientId: stub.clientId, clientSecret: stub.clientSecret }, { onRefuse: r => refusals.push(r) });
+  const resource = issuerOptions?.resource;
+  const kit = gmackoSignIn({ issuer: stub.issuer, clientId: stub.clientId, clientSecret: stub.clientSecret, ...(resource ? { resource } : {}) },
+    { onRefuse: r => refusals.push(r) });
   const auth = betterAuth(withGmacko({
     baseURL: BASE, secret: "kit-test-secret-".padEnd(48, "x"), database: memoryAdapter(db), emailAndPassword: { enabled: true },
     logger: { disabled: true }, ...appOptions, plugins: [genericOAuth({ config: [kit.provider] })]
@@ -250,4 +253,50 @@ test("configuration is all or nothing and https-only outside loopback", () => {
   assert.throws(() => resolveGmackoConfig({ issuer: "https://id.fab.forgegraf.com/api/auth?x=1", clientId: "a", clientSecret: "b" }), /query/);
   assert.equal(resolveGmackoConfig({ issuer: " https://id.fab.forgegraf.com/api/auth/ ", clientId: " a ", clientSecret: "b" }).issuer,
     "https://id.fab.forgegraf.com/api/auth");
+});
+
+const RESOURCE = "https://fab.example.test/api";
+
+test("with the app's bound resource, sign-in carries it and the access token yields this app's roles", async () => {
+  const t = await setup({ issuerOptions: { resource: RESOURCE, roles: ["editor", "viewer"] } });
+  const result = await signIn(t, verifiedClaims("sub-r", "r@example.test"));
+  assert.ok(signedIn(result), JSON.stringify({ ...result, refusals: t.refusals }));
+  assert.equal(result.authorize.searchParams.get("resource"), RESOURCE);
+  assert.equal(t.stub.tokenRequests.at(-1).get("resource"), RESOURCE);
+  const account = t.db.account.find(a => a.providerId === "nathan");
+  const roles = await gmackoRolesFromAccessToken(account.accessToken, { issuer: t.stub.issuer, resource: RESOURCE, subject: account.accountId });
+  assert.deepEqual(roles.roles, ["editor", "viewer"]);
+  assert.equal(roles.sub, "sub-r");
+  await assert.rejects(gmackoRolesFromAccessToken(account.accessToken, { issuer: t.stub.issuer, resource: "https://other.example.test/api" }));
+  await assert.rejects(gmackoRolesFromAccessToken(account.accessToken, { issuer: t.stub.issuer, resource: RESOURCE, subject: gmackoAccountId(t.stub.issuer, "sub-x") }));
+  await assert.rejects(gmackoRolesFromAccessToken(account.idToken, { issuer: t.stub.issuer, resource: RESOURCE }), undefined, "an ID token is not an access token");
+});
+
+test("the directory returns only this app's roles, denies unknown subjects and fails closed", async () => {
+  const directory = { clientId: "dir-client", clientSecret: "dir-secret-0123456789", principals: {} };
+  const t = await setup({ issuerOptions: { directory } });
+  const subject = gmackoAccountId(t.stub.issuer, "u1");
+  directory.principals[subject] = { applications: {
+    fab: { enabled: true, allowed: true, reason: "granted", roles: ["editor"], permissions: ["jobs:read", "jobs:write"] },
+    billing: { enabled: true, allowed: true, reason: "granted", roles: ["admin"], permissions: ["invoices:write"] } } };
+  const dir = gmackoDirectory({ issuer: t.stub.issuer, clientId: directory.clientId, clientSecret: directory.clientSecret, applicationId: "fab" });
+  const access = await dir.access(subject);
+  assert.deepEqual([access.allowed, access.roles, access.permissions], [true, ["editor"], ["jobs:read", "jobs:write"]]);
+  const none = gmackoDirectory({ issuer: t.stub.issuer, clientId: directory.clientId, clientSecret: directory.clientSecret, applicationId: "creator" });
+  assert.deepEqual([(await none.access(subject)).allowed, (await none.access(subject)).roles], [false, []]);
+  const unknown = await dir.access(gmackoAccountId(t.stub.issuer, "nobody"));
+  assert.deepEqual([unknown.allowed, unknown.reason], [false, "unknown_subject"]);
+  await assert.rejects(dir.access("https://elsewhere.example/api/auth#u1"), GmackoDirectoryError);
+  const wrong = gmackoDirectory({ issuer: t.stub.issuer, clientId: directory.clientId, clientSecret: "wrong-secret-000000", applicationId: "fab" });
+  await assert.rejects(wrong.access(subject), GmackoDirectoryError);
+  directory.fail = true;
+  await assert.rejects(dir.access(subject), GmackoDirectoryError);
+});
+
+test("NATHAN_RESOURCE must be an exact https audience", () => {
+  const base = { issuer: "https://id.gmac.io/api/auth", clientId: "a", clientSecret: "b" };
+  assert.equal(resolveGmackoConfig({ ...base, resource: "https://fab.forgegraf.com/api" }).resource, "https://fab.forgegraf.com/api");
+  assert.equal(resolveGmackoConfig(base).resource, undefined);
+  for (const resource of ["http://fab.forgegraf.com/api", "https://fab.forgegraf.com/api?x=1", "https://fab.forgegraf.com/a%20b", "https://*.forgegraf.com/api"])
+    assert.throws(() => resolveGmackoConfig({ ...base, resource }), /NATHAN_RESOURCE/, resource);
 });

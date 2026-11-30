@@ -6,8 +6,9 @@
  * or later (PREFLT-108). Guide: nathan docs/app-signin-gmacko.md.
  *
  * The app keeps its own Better Auth, sessions and sign-in methods. gmacko is one more genericOAuth
- * provider, `providerId: "nathan"`, against the app's own Nathan child
- * (https://id.<app host>/api/auth), which is linked to the gmacko parent at https://id.gmac.io.
+ * provider, `providerId: "nathan"`, against a Nathan issuer given as a parameter: normally the
+ * app's own child (https://id.<app host>/api/auth), linked to the gmacko parent at
+ * https://id.gmac.io. Per-app roles: gmackoRolesFromAccessToken (token hint) or gmackoDirectory.
  *
  * Rules, on every supported line (the CREA-12 linking rules):
  * - Endpoints are Nathan's fixed paths under the configured issuer. They are passed to Better Auth
@@ -52,10 +53,18 @@ export function gmackoEndpoints(issuer: string) {
 }
 
 export interface GmackoOptions {
-  /** The child's issuer exactly as it advertises it, e.g. https://id.fab.forgegraf.com/api/auth. */
+  /**
+   * The Nathan issuer exactly as it advertises it: the gmacko parent (https://id.gmac.io/api/auth)
+   * when the app is an application on it, or the app's own child (https://id.<app host>/api/auth).
+   */
   readonly issuer: string;
   readonly clientId: string;
   readonly clientSecret: string;
+  /**
+   * Optional RFC 8707 audience registered in Nathan and bound to this app. With it, the access
+   * token is an at+jwt carrying this app's `roles` hint (read it with gmackoRolesFromAccessToken).
+   */
+  readonly resource?: string | undefined;
 }
 
 /** The settings as the app reads them; any may be unset. */
@@ -63,6 +72,8 @@ export interface GmackoSettings {
   readonly issuer?: string | undefined;
   readonly clientId?: string | undefined;
   readonly clientSecret?: string | undefined;
+  /** NATHAN_RESOURCE, optional. */
+  readonly resource?: string | undefined;
 }
 
 /** "legacy" = Better Auth 1.5.x and 1.6.x; "modern" = 1.7.x (the generic OAuth rewrite). */
@@ -103,7 +114,15 @@ export function resolveGmackoConfig(settings: GmackoSettings): GmackoOptions | u
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.has(url.hostname)))
     throw new Error("NATHAN_ISSUER must be an https URL (http only for localhost).");
   if (url.search || url.hash || url.username || url.password) throw new Error("NATHAN_ISSUER must not carry credentials, a query or a fragment.");
-  return { issuer, clientId: (settings.clientId ?? "").trim(), clientSecret: (settings.clientSecret ?? "").trim() };
+  let resource: string | undefined;
+  if (isSet(settings.resource)) {
+    resource = settings.resource.trim();
+    const target = URL.parse(resource);
+    if (!target || target.href !== resource || target.search || target.hash || target.username || target.password || /%|\*/.test(resource) ||
+        (target.protocol !== "https:" && !(target.protocol === "http:" && LOOPBACK.has(target.hostname))))
+      throw new Error("NATHAN_RESOURCE must be the exact https audience registered in Nathan, without query, fragment or percent-encoding.");
+  }
+  return { issuer, clientId: (settings.clientId ?? "").trim(), clientSecret: (settings.clientSecret ?? "").trim(), ...(resource ? { resource } : {}) };
 }
 
 /** Feature detection: 1.5/1.6 genericOAuth registers its own /oauth2/callback endpoint, 1.7 does not. */
@@ -254,8 +273,11 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
     return typeof identity === "string" ? refuse(identity) : identity;
   };
 
+  // RFC 8707: the same resource on the authorization and token requests (Nathan checks both).
+  const resourceParams: Record<string, string> = options.resource ? { resource: options.resource } : {};
   const common = {
     providerId: GMACKO_PROVIDER_ID, clientId: options.clientId, clientSecret: options.clientSecret,
+    ...(options.resource ? { tokenUrlParams: resourceParams } : {}),
     // Explicit endpoints: Better Auth never takes them from a discovery document (1.5/1.6 would let
     // discovery override them, so legacy gets no discoveryUrl at all).
     authorizationUrl: endpoints.authorization, tokenUrl: endpoints.token, userInfoUrl: endpoints.userinfo,
@@ -269,7 +291,7 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
       const nonce = crypto.getRandomValues(new Uint8Array(32)).reduce((s, b) => s + b.toString(16).padStart(2, "0"), "");
       const cookie = ctx.context.createAuthCookie(NONCE_COOKIE, { maxAge: 600 });
       ctx.setCookie(cookie.name, nonce, { ...cookie.attributes, maxAge: 600 });
-      return { nonce };
+      return { nonce, ...resourceParams };
     }
   } : {
     ...common,
@@ -277,6 +299,7 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
     // 1.7 reads only jwks_uri and issuer from discovery here (explicit endpoints win), for its own
     // nonce-bound ID token check; getUserInfo above verifies again against the pinned JWKS.
     discoveryUrl: endpoints.discovery,
+    ...(options.resource ? { authorizationUrlParams: resourceParams } : {}),
     // Skip the provider, rather than run it unverified, when discovery has no usable JWKS.
     requireIdTokenVerification: true,
     accountSubject: ({ tokens, profile }: { tokens: { idToken?: string }; profile: { id?: unknown } }) => {
@@ -341,5 +364,111 @@ export function withGmacko<T extends Record<string, any>>(options: T, kit: Gmack
     databaseHooks: { ...options.databaseHooks,
       account: { ...options.databaseHooks?.account, create: { ...options.databaseHooks?.account?.create,
         before: async (account: any, ctx: unknown) => { await kit.accountCreating(account, ctx); return accountBefore ? accountBefore(account, ctx) : undefined; } } } }
+  };
+}
+
+// ---- Per-app roles ---------------------------------------------------------------------------
+//
+// Nathan keeps each application's roles (NATH-13). An app reads them one of two ways:
+// - the access token's `roles` hint, when sign-in requested the app's bound `resource`. It is
+//   up to 900 s old, and covers only that app. An absent claim means "no roles or not allowed";
+// - the directory API, authoritative and at most 30 s old. It needs a directory client
+//   (`client_credentials`, scope nathan:directory.read). That client can read every principal's
+//   roles for every app on the issuer, so keep its secret server-side only.
+
+const jwksByIssuer = new Map<string, JWTVerifyGetKey>();
+const ROLE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
+const roleList = (value: unknown): string[] => Array.isArray(value) ? value.filter((r): r is string => typeof r === "string" && ROLE.test(r)).sort() : [];
+
+export interface GmackoTokenRoles {
+  readonly source: "token";
+  readonly sub: string;
+  readonly roles: readonly string[];
+  readonly expiresAt: number;
+}
+
+/**
+ * Verifies a Nathan at+jwt access token for `resource` and returns its roles hint. `subject` is
+ * the account id (`issuer#sub`) or bare `sub` the token must belong to. Throws on any failure.
+ */
+export async function gmackoRolesFromAccessToken(accessToken: string, options: {
+  issuer: string; resource: string; subject?: string; getKey?: JWTVerifyGetKey;
+}): Promise<GmackoTokenRoles> {
+  let getKey = options.getKey ?? jwksByIssuer.get(options.issuer);
+  if (!getKey) {
+    getKey = createRemoteJWKSet(new URL(gmackoEndpoints(options.issuer).jwks), { timeoutDuration: TIMEOUT_MS });
+    jwksByIssuer.set(options.issuer, getKey);
+  }
+  const { payload } = await jwtVerify(accessToken, getKey, { issuer: options.issuer, audience: options.resource, typ: "at+jwt",
+    algorithms: SIGNING_ALGORITHMS, requiredClaims: ["sub", "exp", "iat"], clockTolerance: CLOCK_TOLERANCE_SECONDS });
+  if (payload.principal_kind !== "user") throw new Error("not a user access token");
+  const sub = String(payload.sub);
+  if (options.subject !== undefined && options.subject !== sub && options.subject !== gmackoAccountId(options.issuer, sub))
+    throw new Error("access token belongs to another subject");
+  return { source: "token", sub, roles: roleList(payload.roles), expiresAt: Number(payload.exp) };
+}
+
+export interface GmackoDirectoryAccess {
+  readonly source: "directory";
+  readonly subject: string;
+  readonly applicationId: string;
+  /** False for an unknown subject, a disabled app, a blocked user, or an app the user may not use. */
+  readonly allowed: boolean;
+  readonly reason: string;
+  readonly roles: readonly string[];
+  readonly permissions: readonly string[];
+  readonly observedAt: string;
+}
+
+/** Any failure to read the directory. Callers must treat it as "unknown" and deny. */
+export class GmackoDirectoryError extends Error {}
+
+/**
+ * Authoritative roles for one application from Nathan's directory API. Every failure throws
+ * GmackoDirectoryError; never fall back to a token hint for an authorization decision.
+ */
+export function gmackoDirectory(options: { issuer: string; clientId: string; clientSecret: string; applicationId: string; fetch?: typeof fetch }) {
+  const fetchImpl = options.fetch ?? fetch;
+  const origin = new URL(options.issuer).origin;
+  const audience = origin + "/directory";
+  let token: { value: string; expiresAt: number } | undefined;
+  const fail = (message: string): never => { throw new GmackoDirectoryError(message); };
+
+  async function accessToken(): Promise<string> {
+    if (token && token.expiresAt - 30_000 > Date.now()) return token.value;
+    const response = await fetchImpl(gmackoEndpoints(options.issuer).token, {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: { authorization: "Basic " + btoa(encodeURIComponent(options.clientId) + ":" + encodeURIComponent(options.clientSecret)),
+        "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ grant_type: "client_credentials", scope: "nathan:directory.read", resource: audience })
+    }).catch(() => fail("directory token request failed"));
+    const body = await readJson(response);
+    if (!body || typeof body.access_token !== "string") return fail("directory token refused (" + response.status + ")");
+    const lifetime = typeof body.expires_in === "number" ? body.expires_in : 60;
+    token = { value: body.access_token, expiresAt: Date.now() + lifetime * 1000 };
+    return token.value;
+  }
+
+  return {
+    async access(subject: string): Promise<GmackoDirectoryAccess> {
+      if (issuerOfAccountId(subject) !== options.issuer) fail("subject is not issuer#sub for this issuer");
+      const response = await fetchImpl(origin + "/directory/v1/principal?subject=" + encodeURIComponent(subject), {
+        redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: { authorization: "Bearer " + await accessToken(), accept: "application/json" }
+      }).catch(() => fail("directory request failed"));
+      const observedAt = new Date().toISOString();
+      if (response.status === 404) return { source: "directory", subject, applicationId: options.applicationId, allowed: false,
+        reason: "unknown_subject", roles: [], permissions: [], observedAt };
+      if (response.status === 401) token = undefined;
+      const body = await readJson(response);
+      if (!body || body.subject !== subject) return fail("directory answered " + response.status);
+      const apps = body.applications && typeof body.applications === "object" ? body.applications as Record<string, any> : {};
+      const entry = Object.prototype.hasOwnProperty.call(apps, options.applicationId) ? apps[options.applicationId] : undefined;
+      const allowed = body.active === true && entry?.allowed === true;
+      return { source: "directory", subject, applicationId: options.applicationId, allowed,
+        reason: typeof entry?.reason === "string" ? entry.reason : "no_access",
+        roles: allowed ? roleList(entry.roles) : [], permissions: allowed ? roleList(entry.permissions) : [],
+        observedAt: typeof body.observedAt === "string" ? body.observedAt : observedAt };
+    }
   };
 }
