@@ -114,7 +114,7 @@ export function renderConfigFile(plan, options) {
 }
 
 export function hostMatchesPattern(pattern, hostname) {
-  const host = String(pattern ?? "").split("/")[0];
+  const host = String(pattern ?? "").replace(/^[a-z]+:\/\//i, "").split("/")[0];
   if (!host) return false;
   const glob = new RegExp("^" + host.split("*").map(part => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
   return glob.test(hostname);
@@ -163,6 +163,10 @@ export function assessInventory(plan, inventory) {
   const attached = atHost.some(d => d.service === plan.workerName);
   if (!attached && (inventory.dns ?? []).length)
     conflicts.push(plan.hostname + " already has DNS records (" + inventory.dns.map(r => r.type).join(", ") + "). Refusing to replace them.");
+  // A wildcard that answers for the hostname today serves something: attaching would take that traffic.
+  if (!attached && (inventory.wildcards ?? []).length)
+    conflicts.push(plan.hostname + " is answered today by wildcard " + [...new Set(inventory.wildcards.map(r => r.name))].join(", ") +
+      ". Refusing to shadow it; give the child an explicit record decision first.");
   for (const route of inventory.routes ?? []) {
     if (route.script !== plan.workerName && hostMatchesPattern(route.pattern, plan.hostname))
       conflicts.push("Zone route " + route.pattern + " (" + (route.script || "no Worker") + ") matches " + plan.hostname + ". Remove or narrow it first.");
@@ -178,8 +182,27 @@ export async function readInventory(api, plan, manifest) {
   if (!Array.isArray(zones) || !Array.isArray(workers)) throw Error("Cloudflare inventory unavailable");
   const zone = zoneForHostname(zones.filter(z => z.status === "active"), plan.hostname);
   const [dns, routes] = zone ? await Promise.all([api.dnsRecords(zone.id, plan.hostname), api.zoneWorkerRoutes(zone.id)]) : [[], []];
+  const wildcards = zone ? await coveringWildcards(api, zone, plan.hostname) : [];
   const workerSettings = workers.some(w => w.id === plan.workerName) ? await api.workerSettings(plan.workerName) : null;
-  return { zones, workers, database, domains, dns: Array.isArray(dns) ? dns : [], routes, workerSettings, manifest };
+  return { zones, workers, database, domains, dns: Array.isArray(dns) ? dns : [], routes, wildcards, workerSettings, manifest };
+}
+
+/**
+ * Wildcard records that DNS would use to answer for `hostname` (RFC 4592 closest encloser):
+ * walk up from the parent, checking *.<ancestor>, and stop at the first ancestor that has
+ * records of its own, or at the zone apex.
+ */
+export async function coveringWildcards(api, zone, hostname) {
+  const found = [];
+  let ancestor = hostname.slice(hostname.indexOf(".") + 1);
+  for (;;) {
+    const wild = await api.dnsRecords(zone.id, "*." + ancestor);
+    if (Array.isArray(wild)) found.push(...wild.filter(r => r.name === "*." + ancestor));
+    if (ancestor === zone.name || !ancestor.endsWith("." + zone.name)) return found;
+    const own = await api.dnsRecords(zone.id, ancestor);
+    if (Array.isArray(own) && own.length) return found;
+    ancestor = ancestor.slice(ancestor.indexOf(".") + 1);
+  }
 }
 
 export async function loadManifest(plan, fs = { readFile }) {
@@ -302,7 +325,9 @@ export async function provisionChild(plan, deps) {
   if (state.conflicts.length) throw refuse("Refusing to attach " + plan.hostname, state.conflicts);
   if (!state.workerOwned) throw Error("Refusing to attach " + plan.hostname + ": the deployed Worker does not prove it is this child");
   if (!state.attached) {
-    await api.attachWorkerDomain({ hostname: plan.hostname, zoneId: state.zone.id, service: plan.workerName });
+    const attached = await api.attachWorkerDomain({ hostname: plan.hostname, zoneId: state.zone.id, service: plan.workerName });
+    if (attached?.hostname !== plan.hostname || attached?.service !== plan.workerName)
+      throw Error("Cloudflare attached " + attached?.hostname + " to " + attached?.service + "; expected exactly " + plan.hostname + " on " + plan.workerName);
     log("Attached " + plan.hostname + " to " + plan.workerName + ". Cloudflare now issues its certificate.");
   }
   const mine = (await api.workerDomains()).filter(d => d.service === plan.workerName).map(d => d.hostname);

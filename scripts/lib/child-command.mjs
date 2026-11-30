@@ -130,6 +130,10 @@ async function deliverClient(values) {
   const url = URL.parse(issuer ?? "");
   if (!url || url.protocol !== "https:" || issuer !== url.origin + "/api/auth" || !url.hostname.startsWith("id."))
     throw Error("--issuer must be the child's exact https://id.<app host>/api/auth issuer");
+  // The app compares NATHAN_ISSUER with the child's discovery issuer exactly: check it before storing.
+  const discovery = await fetch(issuer + "/.well-known/openid-configuration", { redirect: "manual", signal: AbortSignal.timeout(8000) })
+    .then(r => (r.ok ? r.json() : null)).catch(() => null);
+  if (discovery?.issuer !== issuer) throw Error("The child's discovery issuer is " + (discovery?.issuer ?? "unreachable") + ", not " + issuer);
   const keys = { issuer: values["issuer-key"] ?? "NATHAN_ISSUER", id: values["client-id-key"] ?? "NATHAN_CLIENT_ID",
     secret: values["client-secret-key"] ?? "NATHAN_CLIENT_SECRET" };
   for (const key of Object.values(keys)) if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(key)) throw Error("Invalid secret key name " + key);

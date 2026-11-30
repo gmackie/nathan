@@ -85,7 +85,9 @@ test("inventory assessment refuses unrelated Workers, D1, DNS, domains and route
     "worker serves another host": { workers: [{ id: p.workerName }], workerSettings: settingsFor(p), database: { uuid: DB_ID },
       domains: [{ hostname: "id.other.forgegraf.com", service: p.workerName }] },
     "wildcard route": { routes: [{ pattern: "*.fab.forgegraf.com/*", script: "fabforge-previews" }] },
-    "exact route": { routes: [{ pattern: "id.fab.forgegraf.com/*", script: "something" }] }
+    "exact route": { routes: [{ pattern: "id.fab.forgegraf.com/*", script: "something" }] },
+    "route with a scheme": { routes: [{ pattern: "https://id.fab.forgegraf.com/*", script: "something" }] },
+    "covering wildcard record": { wildcards: [{ type: "CNAME", name: "*.fab.forgegraf.com" }] }
   };
   for (const [name, change] of Object.entries(cases))
     assert.ok(assessInventory(p, { ...clean, ...change }).conflicts.length > 0, name);
@@ -104,19 +106,25 @@ test("inventory assessment refuses unrelated Workers, D1, DNS, domains and route
 /** A fake account plus wrangler: records every mutation in order. */
 function fakeAccount(p, { initial = {} } = {}) {
   const db = migrated();
-  const state = { workers: [], database: null, domains: [], dns: [], routes: [], secrets: new Map(), subdomain: { enabled: true, previews_enabled: true },
-    settings: null, log: [], files: new Map(), ...initial };
+  const state = { workers: [], database: null, domains: [], dns: [], records: {}, routes: [], secrets: new Map(), subdomain: { enabled: true, previews_enabled: true },
+    settings: null, log: [], files: new Map(), attachAs: null, ...initial };
   const api = {
     accountId: ACCOUNT,
     zones: async () => [ZONE], workers: async () => state.workers, databaseNamed: async () => state.database,
-    workerDomains: async () => state.domains, dnsRecords: async () => state.dns, zoneWorkerRoutes: async () => state.routes,
+    workerDomains: async () => state.domains, zoneWorkerRoutes: async () => state.routes,
+    dnsRecords: async (_zone, name) => name === p.hostname ? state.dns : (state.records[name] ?? []),
     workerSettings: async () => state.settings,
     createDatabase: async name => { state.log.push("create-d1"); state.database = { uuid: DB_ID, name }; return state.database; },
     queryDatabase: async (_id, sql, params = []) => { state.log.push("d1-query"); return db.prepare(sql).all(...params); },
     disableWorkerSubdomain: async () => { state.log.push("disable-subdomain"); state.subdomain = { enabled: false, previews_enabled: false }; },
     workerSubdomain: async () => state.subdomain,
     workerSecretNames: async () => [...state.secrets.keys()],
-    attachWorkerDomain: async ({ hostname, service }) => { state.log.push("attach " + hostname); state.domains.push({ hostname, service }); }
+    attachWorkerDomain: async ({ hostname, service }) => {
+      state.log.push("attach " + hostname);
+      const result = { hostname, service: state.attachAs ?? service };
+      state.domains.push(result);
+      return result;
+    }
   };
   const run = async (cmd, args, options = {}) => {
     assert.equal(cmd, "npx");
@@ -198,6 +206,27 @@ test("provisioning makes no change when anything at the target is not provably t
   await assert.rejects(provisionChild(p, { ...deps, confirm: async () => false }), /Cancelled/);
   assert.deepEqual(state.log, []);
   await assert.rejects(provisionChild(p, { ...deps, ownerEmail: "not-an-email" }), /owner/);
+});
+
+test("wildcards are found by the closest encloser rule and refuse the attach", async () => {
+  const p = plan();
+  // *.forgegraf.com would answer id.fab.forgegraf.com only if fab.forgegraf.com had no records.
+  const shadowed = fakeAccount(p, { initial: { records: { "*.forgegraf.com": [{ type: "CNAME", name: "*.forgegraf.com" }] } } });
+  await assert.rejects(provisionChild(p, shadowed.deps), /wildcard \*\.forgegraf\.com/);
+  assert.deepEqual(shadowed.state.log, []);
+  const enclosed = fakeAccount(p, { initial: { records: { "*.forgegraf.com": [{ type: "CNAME", name: "*.forgegraf.com" }],
+    "fab.forgegraf.com": [{ type: "AAAA", name: "fab.forgegraf.com" }] } } });
+  await provisionChild(p, enclosed.deps);
+  assert.equal(enclosed.state.domains.at(-1).hostname, p.hostname);
+  const direct = fakeAccount(p, { initial: { records: { "*.fab.forgegraf.com": [{ type: "A", name: "*.fab.forgegraf.com" }],
+    "fab.forgegraf.com": [{ type: "AAAA", name: "fab.forgegraf.com" }] } } });
+  await assert.rejects(provisionChild(p, direct.deps), /wildcard \*\.fab\.forgegraf\.com/);
+});
+
+test("an attach that lands on another Worker is an error", async () => {
+  const p = plan();
+  const { deps } = fakeAccount(p, { initial: { attachAs: "someone-else" } });
+  await assert.rejects(provisionChild(p, deps), /expected exactly/);
 });
 
 test("a secret that does not land, or workers.dev left on, stops before the hostname is attached", async () => {
