@@ -25,6 +25,7 @@
  */
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import { signJWT } from "better-auth/plugins/jwt";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { AuthEnv } from "./env";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { allowRequests } from "./request-limit";
@@ -259,20 +260,34 @@ async function refreshScopes(env: AuthEnv, grant: GrantRow, resource: ResourceRo
   return { scopes, access: now.access };
 }
 
-/** A used refresh token's marker: its client, its successor's hash, the rotation time and the grace exchanges so far. */
-type UsedRefresh = { clientId?: unknown; next?: unknown; rotatedAt?: unknown; graces?: unknown; last?: unknown };
+/** NATH-56: used markers keep their sealed next refresh token only for the reuse grace (bind the grace seconds). */
+const UNSEAL_PAST_GRACE = "UPDATE nathan_mcp_artifacts SET data=json_remove(data,'$.sealed') WHERE kind='used_refresh' AND json_valid(data) " +
+  "AND json_extract(data,'$.sealed') IS NOT NULL AND COALESCE(json_extract(data,'$.rotatedAt'),0) < unixepoch()-?";
+
+/** A used refresh token's marker: its client, its successor's hash, the rotation time, the grace replays so far and the sealed successor. */
+type UsedRefresh = { clientId?: unknown; next?: unknown; rotatedAt?: unknown; graces?: unknown; sealed?: unknown };
+
+/** The key that seals a rotation's next refresh token for the reuse grace: the auth secret, separated by purpose. */
+async function graceKey(auth: any) {
+  const context = await auth.$context;
+  if (typeof context.secret !== "string" || context.secret.length < 32) throw Error("Auth secret unavailable");
+  return "nathan-mcp-refresh-grace:v1:" + context.secret;
+}
 
 /**
  * NATH-56 reuse grace. A rotated refresh token that its own client presents again within
  * MCP_REFRESH_GRACE_SECONDS of the rotation (a lost response, a timeout retry, concurrent requests)
- * gets a fresh pair for the live grant, with the same checks as a refresh: current permissions,
- * narrowing, resource binding and the sliding expiry. At most MCP_REFRESH_GRACE_LIMIT times per
- * token, each audited. Markers written before NATH-56 have no rotation time and never qualify.
+ * gets the rotation's own next refresh token back, never a new one, so the grant keeps a single
+ * refresh chain and a stolen token cannot fork an undetected one. The access token is signed afresh
+ * after the same checks as a refresh: live grant, resource binding, current permissions and narrowing.
+ * The next refresh token is kept for this only sealed (encrypted with the auth secret) in the used
+ * marker, and scheduled maintenance removes it after the window. At most MCP_REFRESH_GRACE_LIMIT
+ * replays per token, each audited; one more within the window is refused without revoking. Markers
+ * without a rotation time or a sealed token (written before NATH-56) never qualify.
  *
- * Each exchange swaps the marker for one naming its own new refresh token (compare-and-swap on the
- * marker's whole data), and its token, the grant's new expiry and the audit row exist only if that
- * swap is this request's. A request that loses the swap to another grace exchange reads the marker
- * again. Returns null when the grace does not apply; the caller then treats the token as reused.
+ * Each replay counts itself with a compare-and-swap on the marker's whole data, and its audit row
+ * exists only if that swap is this request's; a request that loses the swap reads the marker again.
+ * Returns null when the grace does not apply; the caller then treats the token as reused.
  */
 async function refreshGrace(env: AuthEnv, auth: any, token: string, clientId: string, resource: ResourceRow, catalog: Catalog, params: URLSearchParams) {
   const tokenHash = await sha256(token);
@@ -284,31 +299,33 @@ async function refreshGrace(env: AuthEnv, auth: any, token: string, clientId: st
     try { used = JSON.parse(row.data); } catch { return null; }
     const now = nowSeconds();
     const rotatedAt = used.rotatedAt, graces = used.graces ?? 0;
-    if (used.clientId !== clientId || typeof rotatedAt !== "number" || !Number.isSafeInteger(rotatedAt) || rotatedAt > now + 5 /* isolate clock skew */ ||
-        now - rotatedAt > MCP_REFRESH_GRACE_SECONDS || typeof graces !== "number" || !Number.isSafeInteger(graces) ||
-        graces < 0 || graces >= MCP_REFRESH_GRACE_LIMIT) return null;
+    if (used.clientId !== clientId || typeof used.sealed !== "string" || typeof used.next !== "string" ||
+        typeof rotatedAt !== "number" || !Number.isSafeInteger(rotatedAt) || rotatedAt > now + 5 /* isolate clock skew */ ||
+        now - rotatedAt > MCP_REFRESH_GRACE_SECONDS || typeof graces !== "number" || !Number.isSafeInteger(graces) || graces < 0) return null;
+    // Within the window a replay forks nothing, so too many of them are refused, not treated as theft.
+    if (graces >= MCP_REFRESH_GRACE_LIMIT) throw new OAuthFail("invalid_grant", "Invalid refresh token");
     const grant = await liveGrant(env, row.grant_id);
     if (!grant || grant.client_id !== clientId) return null;
     if (grant.resource !== resource.identifier) throw new OAuthFail("invalid_target", "The refresh token belongs to another resource");
     const { scopes, access } = await refreshScopes(env, grant, resource, catalog, params);
-    const expiresAt = slidingGrantExpiry(grant.created_at, grant.expires_at, now);
-    const issued = await prepareTokens(env, auth, { ...grant, expires_at: expiresAt }, catalog, scopes, access);
-    const marker = JSON.stringify({ ...used, graces: graces + 1, last: issued.refreshHash });
+    let next: string;
+    try { next = await symmetricDecrypt({ key: await graceKey(auth), data: used.sealed }); } catch { return null; }
+    if (await sha256(next) !== used.next) return null;
+    const scope = scopeString(catalog, scopes);
+    const accessToken = await signAccessToken(env, auth, { sub: grant.user_id, clientId, resource: grant.resource, grantId: grant.id, scope, roles: rolesClaim(access) });
+    const marker = JSON.stringify({ ...used, graces: graces + 1 });
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET data=? WHERE hash=? AND kind='used_refresh' AND data=? AND expires_at>unixepoch()")
         .bind(marker, tokenHash, row.data),
-      env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
-        .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id),
-      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND expires_at>unixepoch() AND " + USED_REFRESH_IS)
-        .bind(expiresAt, grant.id, tokenHash, marker),
       env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
         .bind(crypto.randomUUID(), "mcp:" + clientId, "mcp_refresh_grace", grant.id + " client=" + clientId + " resource=" + grant.resource +
           " grace=" + (graces + 1) + " after=" + (now - rotatedAt) + "s", "succeeded", tokenHash, marker, grant.id)
     ]);
-    if (results[1].meta.changes === 1) return oauthJson(issued.body);
-    // The swap was ours but the grant ended meanwhile: nothing left to grant or revoke.
+    if (results[1].meta.changes === 1)
+      return oauthJson({ access_token: accessToken, token_type: "Bearer", expires_in: MCP_ACCESS_TOKEN_SECONDS, refresh_token: next, scope });
+    // The swap was ours but the grant ended meanwhile: nothing left to return or revoke.
     if (results[0].meta.changes === 1) return null;
-    // Another grace exchange of this token swapped the marker first: read it again.
+    // Another replay of this token swapped the marker first: read it again.
   }
   return null;
 }
@@ -378,7 +395,7 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
     const token = required(params, "refresh_token", 200);
     const current = await peekArtifact<{ clientId: string }>(env, token, "refresh");
     if (!current) {
-      // NATH-56: the same client presenting it again within 60 s of its rotation gets a fresh pair.
+      // NATH-56: the same client presenting it again within 60 s of its rotation gets that rotation's refresh token back.
       const again = await refreshGrace(env, auth, token, client.client_id, resource, catalog, params);
       if (again) return again;
       // Rotation reuse detection: a consumed refresh token coming back later revokes the grant.
@@ -395,23 +412,26 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
     const now = nowSeconds();
     const expiresAt = slidingGrantExpiry(grant.created_at, grant.expires_at, now);
     const issued = await prepareTokens(env, auth, { ...grant, expires_at: expiresAt }, catalog, scopes, access);
-    // One atomic batch: the token turns into its used marker (unique to this request, with the
-    // rotation time for the reuse grace); the next refresh token and the grant's new expiry exist only
-    // if this request is the one that turned it. The marker outlives any slide of the grant, so reuse
-    // stays detectable for the grant's whole life.
+    // One atomic batch: the token turns into its used marker (unique to this request, with the rotation
+    // time and the sealed next refresh token for the reuse grace); the next refresh token and the
+    // grant's new expiry exist only if this request is the one that turned it. The marker outlives any
+    // slide of the grant, so reuse stays detectable for the grant's whole life. The grant's older
+    // markers drop their sealed tokens once past the grace.
     const tokenHash = await sha256(token);
-    const marker = JSON.stringify({ clientId: client.client_id, next: issued.refreshHash, rotatedAt: now, graces: 0 });
+    const sealed = await symmetricEncrypt({ key: await graceKey(auth), data: issued.body.refresh_token });
+    const marker = JSON.stringify({ clientId: client.client_id, next: issued.refreshHash, rotatedAt: now, graces: 0, sealed });
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET kind='used_refresh', data=?, expires_at=? WHERE hash=? AND kind='refresh' AND expires_at>unixepoch()")
         .bind(marker, grant.created_at + MCP_GRANT_MAX_SECONDS, tokenHash),
       env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
         .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id),
       env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND expires_at>unixepoch() AND " + USED_REFRESH_IS)
-        .bind(expiresAt, grant.id, tokenHash, marker)
+        .bind(expiresAt, grant.id, tokenHash, marker),
+      env.DB.prepare(UNSEAL_PAST_GRACE + " AND grant_id=?").bind(MCP_REFRESH_GRACE_SECONDS, grant.id)
     ]);
     if (results[1].meta.changes !== 1) {
       // Another request used this refresh token first. Within the grace window that is this client's
-      // concurrent or retried request, which gets its own pair; otherwise reuse revokes the grant.
+      // concurrent or retried request, which gets the winner's refresh token; otherwise reuse revokes the grant.
       const again = await refreshGrace(env, auth, token, client.client_id, resource, catalog, params);
       if (again) return again;
       await revokeOnReuse(env, token, "used_refresh", client.client_id, "refresh_reuse");
@@ -780,6 +800,7 @@ export async function handleMcpOAuth(request: Request, env: AuthEnv, auth: any):
 export async function pruneMcp(env: AuthEnv) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_mcp_artifacts WHERE expires_at < unixepoch()"),
+    env.DB.prepare(UNSEAL_PAST_GRACE).bind(MCP_REFRESH_GRACE_SECONDS),
     env.DB.prepare("DELETE FROM nathan_mcp_grants WHERE expires_at < unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_mcp_clients WHERE expires_at < unixepoch()"),
     pruneUnusedClients(env, 100000)
