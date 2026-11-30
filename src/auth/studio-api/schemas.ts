@@ -73,7 +73,8 @@ export const clientCreateInput = z.looseObject({
   name: z.string().min(1).max(100),
   kind: z.enum(["external", "worker", "gateway", "mcp", "native"]),
   redirectUri: text(2048),
-  publicClient: z.boolean().optional()
+  publicClient: z.boolean().optional(),
+  startDisabled: z.boolean().optional()
 });
 export const clientStatusInput = z.looseObject({
   clientId: z.string().regex(/^[A-Za-z0-9._-]{1,200}$/),

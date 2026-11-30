@@ -100,3 +100,26 @@ test("v1 validation errors are 400 validation_failed before the service runs, an
     { actor: "admin-1", action: "rbac_group_upsert", target: "-", outcome: "rejected" }
   ]);
 });
+
+test("NATH-23: a startDisabled client is disabled by the real Better Auth insert and cannot start a sign-in until enabled", async () => {
+  const redirectUri = "https://fab.example.test/api/auth/callback/nathan";
+  const r = await studioPost(fetcher, ORIGIN, "/studio/api/v1/clients", { name: "FabForge", kind: "external", redirectUri, startDisabled: true }, admin.cookie);
+  const created = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(created));
+  const { client_id: clientId, client_secret: secret, disabled } = created.data;
+  assert.equal(disabled, true);
+  assert.equal(typeof secret, "string");
+  const row = await db.prepare('SELECT "disabled","userId","metadata" FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first();
+  assert.equal(row.disabled, 1);
+  assert.equal(row.userId, "admin-1");
+  const registration = await db.prepare("SELECT client_id,requested_by FROM nathan_client_registrations WHERE client_id=?").bind(clientId).first();
+  assert.equal(registration.requested_by, "admin-1");
+  const authorize = () => mf.dispatchFetch(ORIGIN + "/api/auth/oauth2/authorize?" + new URLSearchParams({ client_id: clientId, response_type: "code",
+    redirect_uri: redirectUri, scope: "openid email", state: "s".repeat(16), code_challenge: "c".repeat(43), code_challenge_method: "S256" }),
+  { headers: { Cookie: admin.cookie }, redirect: "manual" });
+  const refused = await authorize();
+  assert.ok(![...((refused.headers.get("location") ?? "").matchAll(/[?&]code=/g))].length, "a disabled client receives no code");
+  const enable = await studioPost(fetcher, ORIGIN, "/studio/api/v1/clients/status", { clientId, disabled: false }, admin.cookie);
+  assert.equal(enable.status, 200, JSON.stringify(await enable.json()));
+  assert.equal((await db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first()).disabled, 0);
+});
