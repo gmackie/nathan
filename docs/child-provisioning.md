@@ -84,8 +84,10 @@ The app is an OIDC client of its own child, registered explicitly and **disabled
 
 | Better Auth | Redirect URI |
 | --- | --- |
-| 1.5.x, 1.6.x (including pkg.pr.new 1.5.5 builds) | `https://<app host>/api/auth/oauth2/callback/nathan` |
-| 1.7.x | `https://<app host>/api/auth/callback/nathan` |
+| 1.5.x, 1.6.x | `https://<app host>/api/auth/oauth2/callback/nathan` |
+| 1.7.2 and later | `https://<app host>/api/auth/callback/nathan` |
+
+The pkg.pr.new e9a2a6d build that some apps pin as "1.5.5" is really 1.7.0-beta.2, and the kit does not support it. Upgrade those apps to 1.7.14 or later first ([app-signin-gmacko.md](app-signin-gmacko.md)).
 
 ```sh
 node scripts/nathan.mjs child client $H --app-url https://fab.forgegraf.com --better-auth 1.7
