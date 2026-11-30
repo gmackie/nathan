@@ -17,7 +17,7 @@ const EXPECTED_LINE = process.env.GMACKO_EXPECTED_LINE;
 const test = EXPECTED_LINE === "unsupported" ? (name, fn) => nodeTest(name, { skip: "unsupported Better Auth build" }, fn) : nodeTest;
 
 nodeTest("the kit refuses to start on a 1.7 preview without nonce binding", { skip: EXPECTED_LINE !== "unsupported" && "supported build" }, () => {
-  assert.throws(() => gmackoSignIn({ issuer: "https://id.fab.forgegraf.com/api/auth", clientId: "a", clientSecret: "b" }), /1\.7 preview without nonce binding/);
+  assert.throws(() => gmackoSignIn({ issuer: "https://id.fab.forgegraf.com/api/auth", clientId: "a", clientSecret: "b" }), /1\.7 preview without nonce binding|pin both to the same version/);
 });
 
 nodeTest("version gate: 1.5, 1.6 and 1.7.2+ pass; 1.7 previews do not", () => {
@@ -138,13 +138,16 @@ test("a verified local user links once, then resolves by subject after a gmacko 
 });
 
 test("a local user whose own email is unverified is never linked (no pre-registration takeover)", async () => {
-  const t = await setup();
-  const local = await localUser(t, "victim@example.test", false);
-  const result = await signIn(t, verifiedClaims("sub-v", "victim@example.test"));
-  assert.notEqual(result.userId, local);
-  assert.equal(result.userId, null);
-  assert.equal(t.db.account.filter(a => a.providerId === "nathan").length, 0);
-  assert.equal(t.db.user.find(u => u.id === local).emailVerified, false);
+  // The second case turns off 1.7's own requireLocalEmailVerified, so the kit's guard must refuse.
+  for (const appOptions of [{}, { account: { accountLinking: { requireLocalEmailVerified: false } } }]) {
+    const t = await setup({ appOptions });
+    const local = await localUser(t, "victim@example.test", false);
+    const result = await signIn(t, verifiedClaims("sub-v", "victim@example.test"));
+    assert.notEqual(result.userId, local, JSON.stringify(appOptions));
+    assert.equal(result.userId, null);
+    assert.equal(t.db.account.filter(a => a.providerId === "nathan").length, 0);
+    assert.equal(t.db.user.find(u => u.id === local).emailVerified, false);
+  }
 });
 
 test("a second subject from the same issuer cannot attach to a linked user", async () => {
@@ -183,7 +186,8 @@ test("UserInfo for another subject is refused", async () => {
 test("the client secret only ever goes to the issuer's own token endpoint", async () => {
   const t = await setup({ issuerOptions: { discoveryOverrides: { token_endpoint: "https://attacker.example/token" } } });
   const begun = await start(t);
-  if (begun.status === 200 && begun.url) {
+  assert.equal(begun.status, 200);
+  {
     assert.equal(new URL(begun.url).origin, new URL(t.stub.issuer).origin, "authorization stays on the issuer");
     const code = t.stub.issueCode(begun.url, verifiedClaims("sub-s", "s@example.test"));
     const state = new URL(begun.url).searchParams.get("state");
@@ -211,7 +215,8 @@ test("discovery that names another issuer or other endpoints, or only symmetric 
     { discoveryOverrides: { id_token_signing_alg_values_supported: ["HS256"] } }]) {
     const t = await setup({ issuerOptions });
     const begun = await start(t);
-    if (begun.status === 200 && begun.url) {
+    assert.equal(begun.status, 200, "the sign-in starts; the refusal must come at the callback");
+    {
       const code = t.stub.issueCode(begun.url, verifiedClaims("sub-d", "d@example.test"));
       const state = new URL(begun.url).searchParams.get("state");
       const response = await t.auth.handler(new Request(BASE + "/api/auth" + t.kit.callbackPath + "?" + new URLSearchParams({ code, state }),

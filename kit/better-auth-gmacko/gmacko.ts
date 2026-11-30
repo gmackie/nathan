@@ -125,10 +125,22 @@ export function resolveGmackoConfig(settings: GmackoSettings): GmackoOptions | u
   return { issuer, clientId: (settings.clientId ?? "").trim(), clientSecret: (settings.clientSecret ?? "").trim(), ...(resource ? { resource } : {}) };
 }
 
+type ProbedPlugin = { endpoints?: Record<string, unknown>; version?: unknown };
+const probe = (): ProbedPlugin => genericOAuth({ config: [] }) as unknown as ProbedPlugin;
+
 /** Feature detection: 1.5/1.6 genericOAuth registers its own /oauth2/callback endpoint, 1.7 does not. */
 export function detectBetterAuthLine(): BetterAuthLine {
-  const plugin = genericOAuth({ config: [] }) as unknown as { endpoints?: Record<string, unknown> };
+  const plugin = probe();
   return plugin.endpoints && "oAuth2Callback" in plugin.endpoints ? "legacy" : "modern";
+}
+
+/** better-auth's own version (1.6+ plugins report it); @better-auth/core's when absent. */
+function betterAuthVersion(): string {
+  const reported = probe().version;
+  const core = getBetterAuthVersion();
+  if (typeof reported === "string" && reported !== core)
+    throw new Error("better-auth " + reported + " is paired with @better-auth/core " + core + "; pin both to the same version.");
+  return typeof reported === "string" ? reported : core;
 }
 
 /** The path below the Better Auth base URL that the child must have as the exact redirect URI. */
@@ -138,10 +150,8 @@ export function gmackoCallbackPath(line: BetterAuthLine = detectBetterAuthLine()
 
 /** The stored account.accountId: issuer and subject, so another issuer's subject never matches. */
 export const gmackoAccountId = (issuer: string, subject: string): string => issuer + "#" + subject;
-const issuerOfAccountId = (accountId: string): string => {
-  const hash = accountId.lastIndexOf("#");
-  return hash === -1 ? "" : accountId.slice(0, hash);
-};
+/** True when accountId is issuer#<non-empty sub>. A subject may itself contain "#". */
+const keyedTo = (accountId: string, issuer: string): boolean => accountId.startsWith(issuer + "#") && accountId.length > issuer.length + 1;
 
 /** Claims kept from a verified ID token; anything malformed reads as absent. */
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value.trim() : undefined);
@@ -207,7 +217,7 @@ export interface GmackoSignIn {
 }
 
 /** 1.7 releases before 1.7.2 (the generic OAuth rewrite's previews) cannot bind a nonce to the flow. */
-export function assertSupportedBetterAuth(line: BetterAuthLine, version: string = getBetterAuthVersion()): void {
+export function assertSupportedBetterAuth(line: BetterAuthLine, version: string = betterAuthVersion()): void {
   if (line !== "modern") return;
   const match = /^1\.(\d+)\.(\d+)(-.+)?$/.exec(version);
   if (!match || (match[1] === "7" && (Number(match[2]) < 2 || (match[3] !== undefined && Number(match[2]) <= 2))))
@@ -304,7 +314,7 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
     requireIdTokenVerification: true,
     accountSubject: ({ tokens, profile }: { tokens: { idToken?: string }; profile: { id?: unknown } }) => {
       if (!tokens.idToken) throw new Error("gmacko returned no ID token");
-      if (typeof profile.id !== "string" || issuerOfAccountId(profile.id) !== options.issuer) throw new Error("gmacko profile is not keyed to the issuer");
+      if (typeof profile.id !== "string" || !keyedTo(profile.id, options.issuer)) throw new Error("gmacko profile is not keyed to the issuer");
       return profile.id;
     }
   };
@@ -320,11 +330,11 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
     }),
     accountCreating: async (account, ctx) => {
       if (account.providerId !== GMACKO_PROVIDER_ID) return undefined;
-      if (issuerOfAccountId(account.accountId) !== options.issuer) forbidden("This gmacko account is not keyed to the configured issuer.");
+      if (!keyedTo(account.accountId, options.issuer)) forbidden("This gmacko account is not keyed to the configured issuer.");
       const adapter = (ctx as HookContext | null)?.context?.internalAdapter;
       if (!adapter) return forbidden("gmacko account linking needs a request context.");
       const existing = await adapter.findAccounts(account.userId);
-      if (existing.some(row => row.providerId === GMACKO_PROVIDER_ID && row.accountId !== account.accountId && issuerOfAccountId(row.accountId) === options.issuer))
+      if (existing.some(row => row.providerId === GMACKO_PROVIDER_ID && row.accountId !== account.accountId && keyedTo(row.accountId, options.issuer)))
         forbidden("This account is already linked to a different gmacko identity.");
       // The user must have a verified email of its own. A user gmacko just created always does
       // (only verified emails are accepted). For an existing local user this refuses a link to an
@@ -451,7 +461,7 @@ export function gmackoDirectory(options: { issuer: string; clientId: string; cli
 
   return {
     async access(subject: string): Promise<GmackoDirectoryAccess> {
-      if (issuerOfAccountId(subject) !== options.issuer) fail("subject is not issuer#sub for this issuer");
+      if (!keyedTo(subject, options.issuer)) fail("subject is not issuer#sub for this issuer");
       const response = await fetchImpl(origin + "/directory/v1/principal?subject=" + encodeURIComponent(subject), {
         redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { authorization: "Bearer " + await accessToken(), accept: "application/json" }
