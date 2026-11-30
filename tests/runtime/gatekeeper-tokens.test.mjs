@@ -419,6 +419,16 @@ test("NATH-56: a refresh replayed within 60 seconds returns the rotation's token
   const lifetime = (new Date(row.expiresAt).getTime() - new Date(row.createdAt).getTime()) / 1000;
   assert.ok(Math.abs(lifetime - 30 * 24 * 3600) <= 5, "refresh tokens slide 30 days: " + lifetime);
   assert.equal((await refresh(rotated.body.refresh_token)).status, 200, "the chain continues");
+  // The cached replay is stored with an ISO expiry, and the scheduled maintenance clears it once the interval has passed.
+  const firstHash = createHash("sha256").update(first.refresh_token).digest("base64url");
+  const cached = await db.prepare('SELECT "rotationReplayExpiresAt" AS until, "rotationReplayResponse" AS blob FROM "oauthRefreshToken" WHERE "token"=?').bind(firstHash).first();
+  assert.match(String(cached.until), /^\d{4}-\d\d-\d\dT/, "ISO date: " + cached.until);
+  assert.ok(cached.blob);
+  await (await mf.getWorker()).scheduled({ cron: "0 * * * *" });
+  assert.ok((await db.prepare('SELECT "rotationReplayResponse" AS blob FROM "oauthRefreshToken" WHERE "token"=?').bind(firstHash).first()).blob, "kept inside the interval");
+  await sql('UPDATE "oauthRefreshToken" SET "rotationReplayExpiresAt"=? WHERE "token"=?', new Date(Date.now() - 1000).toISOString(), firstHash);
+  await (await mf.getWorker()).scheduled({ cron: "0 * * * *" });
+  assert.equal((await db.prepare('SELECT "rotationReplayResponse" AS blob FROM "oauthRefreshToken" WHERE "token"=?').bind(firstHash).first()).blob, null, "cleared after it");
 
   // A ban stops the replay too (it skips Better Auth's claim callbacks, so Nathan checks first).
   const second = await authorizationCode(await session("u-alice"), { scope });
@@ -428,6 +438,12 @@ test("NATH-56: a refresh replayed within 60 seconds returns the rotation's token
     const banned = await refresh(second.refresh_token);
     assert.equal(banned.status, 400, JSON.stringify(banned.body));
     assert.equal(banned.body.error, "invalid_grant");
+    // Better Auth trims grant_type after the hooks run; padding it must not skip the check.
+    for (const padded of ["refresh_token ", " refresh_token", "refresh_token\t"]) {
+      const response = await tokenRequest({ grant_type: padded, refresh_token: second.refresh_token, resource: AUDIENCE }, webClient);
+      assert.equal(response.status, 400, padded + " " + JSON.stringify(response.body));
+      assert.equal(response.body.access_token, undefined, "no cached tokens after a ban");
+    }
   } finally {
     await sql('UPDATE "user" SET "banned"=0 WHERE "id"=?', "u-alice");
   }

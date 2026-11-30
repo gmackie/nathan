@@ -242,7 +242,8 @@ async function revokeOnReuse(env: AuthEnv, secret: string, kind: "used_code" | "
 
 /** SQL conditions for the refresh batches: the used marker holds this request's data (hash, data), and the grant (id) still exists. */
 const USED_REFRESH_IS = "EXISTS (SELECT 1 FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh' AND data=?)";
-const GRANT_EXISTS = "EXISTS (SELECT 1 FROM nathan_mcp_grants WHERE id=?)";
+const GRANT_EXISTS = "EXISTS (SELECT 1 FROM nathan_mcp_grants g JOIN nathan_mcp_clients c ON c.client_id=g.client_id " +
+  "WHERE g.id=? AND g.expires_at>unixepoch() AND c.expires_at>unixepoch())";
 
 /** The scopes a refresh issues: the grant's now (the user may have edited them, or lost permissions), optionally narrowed. Throws, using nothing up. */
 async function refreshScopes(env: AuthEnv, grant: GrantRow, resource: ResourceRow, catalog: Catalog, params: URLSearchParams) {
@@ -298,7 +299,7 @@ async function refreshGrace(env: AuthEnv, auth: any, token: string, clientId: st
         .bind(marker, tokenHash, row.data),
       env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
         .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id),
-      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND " + USED_REFRESH_IS)
+      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND expires_at>unixepoch() AND " + USED_REFRESH_IS)
         .bind(expiresAt, grant.id, tokenHash, marker),
       env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
         .bind(crypto.randomUUID(), "mcp:" + clientId, "mcp_refresh_grace", grant.id + " client=" + clientId + " resource=" + grant.resource +
@@ -405,7 +406,7 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
         .bind(marker, grant.created_at + MCP_GRANT_MAX_SECONDS, tokenHash),
       env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
         .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id),
-      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND " + USED_REFRESH_IS)
+      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND expires_at>unixepoch() AND " + USED_REFRESH_IS)
         .bind(expiresAt, grant.id, tokenHash, marker)
     ]);
     if (results[1].meta.changes !== 1) {

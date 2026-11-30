@@ -163,7 +163,9 @@ function storedTime(value: unknown): number {
  * like a refresh would be. Session revocation also clears every cached replay (session-revocation.ts).
  */
 export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> {
-  if (ctx?.path !== "/oauth2/token" || ctx.body?.grant_type !== "refresh_token") return;
+  // Hooks see the raw form body; Better Auth trims grant_type only later, in the endpoint's schema.
+  // So any token request carrying a refresh token is checked, whatever its grant_type says.
+  if (ctx?.path !== "/oauth2/token" || ctx.body?.refresh_token === undefined) return;
   const token = ctx.body.refresh_token;
   if (typeof token !== "string" || !token || token.length > 4096) return;
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
@@ -182,6 +184,16 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
     user: { id: row.userId }, client: { clientId: row.clientId } as ClaimInput["client"], sessionId: row.sessionId,
     scopes: storedList(row.scopes), resources, grantType: "refresh_token_replay"
   });
+}
+
+/**
+ * NATH-56: scheduled cleanup of Better Auth's cached refresh-rotation replays once their interval
+ * has passed. Each holds the rotation's tokens (encrypted with the auth secret), so none is kept
+ * longer than the replay needs it. Better Auth stores these dates as ISO strings.
+ */
+export function pruneRefreshReplays(env: AuthEnv) {
+  return env.DB.prepare('UPDATE "oauthRefreshToken" SET "rotationReplayResponse"=NULL, "rotationReplayExpiresAt"=NULL ' +
+    'WHERE "rotationReplayResponse" IS NOT NULL AND ("rotationReplayExpiresAt" IS NULL OR unixepoch("rotationReplayExpiresAt")<unixepoch())').run();
 }
 
 /** Registered as `oauthProvider({ extensions: [...] })`; claims are strictly additive. */
