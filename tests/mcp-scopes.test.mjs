@@ -5,7 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { isReservedScope, validateResourceConfig, buildCatalog, parseRequestedScopes, concreteScopes,
   formatGrant, parseGrant, offeredScopes, selectScopes, effectiveScopes, scopeString, narrowScopes,
   validateRedirectUri, parseRegistration, MCP_ACCESS_TOKEN_SECONDS,
-  MCP_UNUSED_CLIENT_SECONDS, MCP_UNUSED_CLIENT_LIMIT, MCP_CLIENT_SECONDS } from "../src/shared/mcp-scopes.mjs";
+  MCP_UNUSED_CLIENT_SECONDS, MCP_UNUSED_CLIENT_LIMIT, MCP_CLIENT_SECONDS, MCP_GRANT_SECONDS, MCP_GRANT_MAX_SECONDS,
+  MCP_REFRESH_GRACE_SECONDS, MCP_REFRESH_GRACE_LIMIT, slidingGrantExpiry } from "../src/shared/mcp-scopes.mjs";
 
 const PERMISSIONS = [
   { key: "notes:read", description: "Read notes" },
@@ -178,4 +179,16 @@ test("migration 0015 stores MCP resources, clients, grants and one-time artifact
   run("DELETE FROM nathan_token_audiences WHERE identifier='https://notes.example.test/mcp'");
   assert.equal(db.prepare("SELECT count(*) AS n FROM nathan_mcp_grants").get().n, 0, "removing the audience removes the resource and its grants");
   assert.equal(db.prepare("SELECT count(*) AS n FROM nathan_mcp_scopes").get().n, 0);
+});
+
+test("NATH-56: a refresh slides the grant to 30 days from now, at most 90 days from consent, never shorter", () => {
+  const day = 24 * 3600, created = 1_800_000_000;
+  assert.equal(MCP_GRANT_SECONDS, 30 * day);
+  assert.equal(MCP_GRANT_MAX_SECONDS, 90 * day);
+  assert.equal(MCP_REFRESH_GRACE_SECONDS, 60);
+  assert.ok(MCP_REFRESH_GRACE_LIMIT >= 1 && MCP_REFRESH_GRACE_LIMIT <= 10);
+  assert.equal(slidingGrantExpiry(created, created + 30 * day, created + day), created + 31 * day, "slides by 30 days from the refresh");
+  assert.equal(slidingGrantExpiry(created, created + 80 * day, created + 70 * day), created + 90 * day, "capped at 90 days from consent");
+  assert.equal(slidingGrantExpiry(created, created + 90 * day, created + 89 * day), created + 90 * day);
+  assert.equal(slidingGrantExpiry(created, created + 45 * day, created + 10 * day), created + 45 * day, "an earlier refresh never shortens it");
 });

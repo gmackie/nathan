@@ -138,6 +138,12 @@ async function connect(who, chosen, { scope = "notes:read notes:write" } = {}) {
   return { client, tokens: exchanged.body, code, verifier };
 }
 const call = (worker, path, accessToken) => worker.fetch("https://" + MCP_HOST + path, { headers: accessToken ? { Authorization: "Bearer " + accessToken } : {} });
+/** The stored hash of a token, as Nathan computes it. */
+const tokenHash = secret => createHash("sha256").update(secret).digest("base64url");
+/** NATH-56: moves a used refresh token's rotation `seconds` into the past (past the reuse grace when > 60). */
+const ageRotation = (refreshToken, seconds) => sql("UPDATE nathan_mcp_artifacts SET data=json_set(data,'$.rotatedAt',json_extract(data,'$.rotatedAt')-?) " +
+  "WHERE hash=? AND kind='used_refresh'", seconds, tokenHash(refreshToken));
+const grantRow = grantId => db.prepare("SELECT created_at, expires_at FROM nathan_mcp_grants WHERE id=?").bind(grantId).first();
 const grantStatus = (accessToken, resource = RESOURCE) => form("/mcp-oauth/grant", new URLSearchParams({ resource }), { Authorization: "Bearer " + accessToken }).then(r => r.json());
 
 before(async () => {
@@ -477,7 +483,8 @@ test("refresh narrows to what the grant holds; reuse of a rotated refresh token 
   assert.equal((await refresh(mixed.body.refresh_token, "notes:nope")).body.error, "invalid_scope");
   const whole = await refresh(mixed.body.refresh_token);
   assert.equal(whole.body.scope, "notes:read notes:write", "without scope: the whole grant");
-  // Reuse detection: the consumed token comes back.
+  // Reuse detection: the consumed token comes back after the 60-second grace (NATH-56).
+  await ageRotation(tokens.refresh_token, 61);
   const reused = await refresh(tokens.refresh_token);
   assert.equal(reused.body.error, "invalid_grant");
   assert.equal((await refresh(whole.body.refresh_token)).body.error, "invalid_grant", "the whole grant is gone");
@@ -587,7 +594,7 @@ test("banning the user stops their MCP connections at the next check; the refres
   assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_grant_revoke' AND instr(target, ?) = 1", grantId + " "), 0);
 });
 
-test("concurrent use of one code or one refresh token: exactly one succeeds and the grant is revoked", async () => {
+test("concurrent use of one code: exactly one succeeds and the grant is revoked; of one refresh token: every request gets the one next token", async () => {
   for (let round = 0; round < 3; round++) {
     const client = (await registerClient()).body;
     const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -604,12 +611,20 @@ test("concurrent use of one code or one refresh token: exactly one succeeds and 
 
     const { client: other, tokens } = await connect(dave, ["notes:read"]);
     const refresh = { grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: other.client_id, resource: RESOURCE };
+    // NATH-56: one request rotates the token; the others are the same client within the reuse grace,
+    // so each gets the winner's refresh token (one chain, never a fork) and nothing is revoked.
     const refreshed = await Promise.all([tokenAlongside(refresh), tokenAlongside(refresh), token(refresh)]);
-    const fresh = refreshed.filter(r => r.status === 200);
-    assert.equal(fresh.length, 1, "exactly one refresh succeeds: " + JSON.stringify(refreshed.map(r => r.body.error ?? "ok")));
-    for (const lost of refreshed.filter(r => r.status !== 200)) assert.equal(lost.body.error, "invalid_grant");
-    assert.equal((await grantStatus(fresh[0].body.access_token)).active, false, "the losing refresh revoked the grant");
-    assert.equal((await token({ ...refresh, refresh_token: fresh[0].body.refresh_token })).body.error, "invalid_grant");
+    assert.ok(refreshed.every(r => r.status === 200), "every concurrent refresh succeeds: " + JSON.stringify(refreshed.map(r => r.body.error ?? "ok")));
+    assert.equal(new Set(refreshed.map(r => r.body.refresh_token)).size, 1, "every request gets the same next refresh token");
+    for (const r of refreshed) assert.equal((await grantStatus(r.body.access_token)).active, true, "the grant survives");
+    assert.equal((await token({ ...refresh, refresh_token: refreshed[0].body.refresh_token })).status, 200, "the shared refresh token rotates");
+    assert.equal(await count("SELECT count(*) AS n FROM nathan_mcp_artifacts a JOIN nathan_mcp_grants g ON g.id=a.grant_id WHERE g.client_id=? AND a.kind='refresh'", other.client_id), 1, "one live refresh token");
+    assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_grant_revoke' AND instr(target, ?) > 0", " client=" + other.client_id + " "), 0);
+    assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_refresh_grace' AND instr(target, ?) > 0", " client=" + other.client_id + " "), 2);
+    // After the grace, the same token coming back revokes the grant.
+    await ageRotation(tokens.refresh_token, 61);
+    assert.equal((await token(refresh)).body.error, "invalid_grant");
+    assert.equal((await grantStatus(refreshed[0].body.access_token)).active, false, "late reuse revoked the grant");
     assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_grant_revoke' AND instr(target, ?) > 0 AND target LIKE '%reason=refresh_reuse'", " client=" + other.client_id + " "), 1);
   }
 });
@@ -735,4 +750,167 @@ test("registration: only successful registrations count globally, unused clients
     await sql("DELETE FROM nathan_mcp_clients WHERE client_id LIKE 'nmcp_fill_%'");
   }
   assert.equal((await register({ redirect_uris: [REDIRECT] }, "192.0.2.42")).status, 201, "registration resumes below the cap");
+});
+
+test("NATH-56: a refresh slides the grant 30 days from now, capped at 90 days from consent, with matching refresh expiry", async () => {
+  const { client, tokens } = await connect(carol, ["notes:read"]);
+  const refresh = refresh_token => token({ grant_type: "refresh_token", refresh_token, client_id: client.client_id, resource: RESOURCE });
+  const { grantId } = await grantStatus(tokens.access_token);
+  const day = 24 * 3600;
+  // Consent was 20 days ago and the grant would end in 10 days.
+  const created = Math.floor(Date.now() / 1000) - 20 * day;
+  await sql("UPDATE nathan_mcp_grants SET created_at=?, expires_at=? WHERE id=?", created, created + 30 * day, grantId);
+  const first = await refresh(tokens.refresh_token);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const slid = await grantRow(grantId);
+  const expected = Math.floor(Date.now() / 1000) + 30 * day;
+  assert.ok(Math.abs(slid.expires_at - expected) <= 5, "slid to 30 days from the refresh: " + (slid.expires_at - expected));
+  assert.equal(slid.created_at, created, "consent time never moves");
+  const artifact = sec => db.prepare("SELECT kind, expires_at FROM nathan_mcp_artifacts WHERE hash=?").bind(tokenHash(sec)).first();
+  assert.equal((await artifact(first.body.refresh_token)).expires_at, slid.expires_at, "the new refresh token expires with the grant");
+  const used = await artifact(tokens.refresh_token);
+  assert.equal(used.kind, "used_refresh");
+  assert.equal(used.expires_at, created + 90 * day, "the used marker lasts as long as the grant can, so later reuse is still detected");
+  const marker = JSON.parse((await db.prepare("SELECT data FROM nathan_mcp_artifacts WHERE hash=?").bind(tokenHash(tokens.refresh_token)).first()).data);
+  assert.ok(Math.abs(marker.rotatedAt - Math.floor(Date.now() / 1000)) <= 5, "the marker records the rotation time");
+
+  // Consent 80 days ago: the next refresh stops at 90 days from consent.
+  const older = Math.floor(Date.now() / 1000) - 80 * day;
+  await sql("UPDATE nathan_mcp_grants SET created_at=?, expires_at=? WHERE id=?", older, older + 85 * day, grantId);
+  const second = await refresh(first.body.refresh_token);
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  assert.equal((await grantRow(grantId)).expires_at, older + 90 * day, "capped at 90 days from consent");
+  assert.equal((await artifact(second.body.refresh_token)).expires_at, older + 90 * day);
+
+  // Past the absolute limit the grant has ended: the user consents again.
+  await sql("UPDATE nathan_mcp_grants SET created_at=?, expires_at=? WHERE id=?", older - 11 * day, older - 11 * day + 90 * day, grantId);
+  assert.equal((await refresh(second.body.refresh_token)).body.error, "invalid_grant");
+});
+
+test("NATH-56: a rotated refresh token presented again within 60 seconds gets the rotation's own refresh token back, a bounded number of times", async () => {
+  const { client, tokens } = await connect(carol, ["notes:write"]);
+  const refresh = (refresh_token, extra = {}) => token({ grant_type: "refresh_token", refresh_token, client_id: client.client_id, resource: RESOURCE, ...extra });
+  const rotated = await refresh(tokens.refresh_token);
+  assert.equal(rotated.status, 200);
+  const { grantId } = await grantStatus(rotated.body.access_token);
+  // The next refresh token is kept only sealed: the marker never holds it in the clear.
+  const marker = await db.prepare("SELECT data FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh'").bind(tokenHash(tokens.refresh_token)).first();
+  assert.equal(typeof JSON.parse(marker.data).sealed, "string");
+  assert.equal(marker.data.includes(rotated.body.refresh_token), false);
+
+  // The response was lost: the client retries with the token it still has and gets the same next token.
+  const retry = await refresh(tokens.refresh_token);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.refresh_token, rotated.body.refresh_token, "no fork: the rotation's own refresh token");
+  assert.notEqual(retry.body.access_token, rotated.body.access_token, "a freshly checked access token");
+  assert.equal(retry.body.scope, "notes:read notes:write");
+  assert.equal((await grantStatus(retry.body.access_token)).active, true);
+  // A replay checks like a refresh: narrowing applies and unknown scopes are refused.
+  const narrowed = await refresh(tokens.refresh_token, { scope: "notes:read" });
+  assert.equal(narrowed.body.scope, "notes:read");
+  assert.equal(narrowed.body.refresh_token, rotated.body.refresh_token);
+  assert.equal((await refresh(tokens.refresh_token, { scope: "notes:nope" })).body.error, "invalid_scope");
+  // Another client presenting it gets nothing and revokes nothing; a wrong resource is refused.
+  const stranger = (await registerClient()).body;
+  assert.equal((await token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: stranger.client_id, resource: RESOURCE })).body.error, "invalid_grant");
+  assert.equal((await token({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: client.client_id, resource: "https://other.example.com/mcp" })).body.error, "invalid_target");
+  assert.equal((await grantStatus(retry.body.access_token)).active, true);
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_refresh_grace' AND instr(target, ?) = 1", grantId + " "), 2);
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_mcp_artifacts WHERE grant_id=? AND kind='refresh'", grantId), 1, "still one live refresh token");
+
+  // The chain moves on; a replay of the previous token converges on the newest one.
+  const next = await refresh(rotated.body.refresh_token);
+  assert.equal(next.status, 200);
+  assert.equal((await refresh(rotated.body.refresh_token)).body.refresh_token, next.body.refresh_token);
+
+  // Once the token a replay would return has rotated in turn, a late duplicate gets nothing and revokes nothing.
+  assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+  assert.equal((await grantStatus(next.body.access_token)).active, true);
+  // Up to the limit (5 replays per token); more within the window are refused without revoking.
+  for (let i = 1; i < 5; i++) assert.equal((await refresh(rotated.body.refresh_token)).body.refresh_token, next.body.refresh_token, "grace " + (i + 1));
+  assert.equal((await refresh(rotated.body.refresh_token)).body.error, "invalid_grant");
+  assert.equal((await grantStatus(next.body.access_token)).active, true, "too many replays within the window revoke nothing");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_refresh_grace' AND instr(target, ?) = 1", grantId + " "), 7);
+  // After the window the same token is reuse and revokes the grant.
+  await ageRotation(tokens.refresh_token, 61);
+  assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+  assert.equal((await grantStatus(next.body.access_token)).active, false, "late reuse revoked the grant");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_grant_revoke' AND instr(target, ?) = 1 AND target LIKE '%reason=refresh_reuse'", grantId + " "), 1);
+});
+
+test("NATH-56: sealed refresh tokens leave the used markers after the grace", async () => {
+  const { client, tokens } = await connect(carol, ["notes:read"]);
+  const refresh = refresh_token => token({ grant_type: "refresh_token", refresh_token, client_id: client.client_id, resource: RESOURCE });
+  const sealedOf = async secret => JSON.parse((await db.prepare("SELECT data FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh'").bind(tokenHash(secret)).first()).data).sealed;
+  const first = await refresh(tokens.refresh_token);
+  const second = await refresh(first.body.refresh_token);
+  assert.equal(second.status, 200);
+  // Scheduled maintenance keeps a sealed token within the window and removes it after.
+  await authDirect.scheduled({ cron: "0 * * * *" });
+  assert.equal(typeof await sealedOf(tokens.refresh_token), "string");
+  await ageRotation(tokens.refresh_token, 61);
+  await authDirect.scheduled({ cron: "0 * * * *" });
+  assert.equal(await sealedOf(tokens.refresh_token), undefined);
+  assert.equal(typeof await sealedOf(first.body.refresh_token), "string");
+  // The grant's next rotation removes its other past-grace sealed tokens too.
+  await ageRotation(first.body.refresh_token, 61);
+  assert.equal((await refresh(second.body.refresh_token)).status, 200);
+  assert.equal(await sealedOf(first.body.refresh_token), undefined);
+  // Without its sealed token a marker never qualifies: reuse revokes, as before.
+  assert.equal((await refresh(first.body.refresh_token)).body.error, "invalid_grant");
+  assert.equal((await grantStatus(second.body.access_token)).active, false);
+});
+
+test("NATH-56: no grace for a revoked grant, a disconnected user or a marker without a rotation time or sealed token", async () => {
+  const refreshOf = client => refresh_token => token({ grant_type: "refresh_token", refresh_token, client_id: client.client_id, resource: RESOURCE });
+  // Revoked by the client: the retry is refused and nothing comes back.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const refresh = refreshOf(client);
+    const rotated = await refresh(tokens.refresh_token);
+    const revoked = await form("/mcp-oauth/revoke", new URLSearchParams({ client_id: client.client_id, token: rotated.body.refresh_token }));
+    assert.equal(revoked.status, 200);
+    assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+  }
+  // Losing the app permission: the grace exchange is refused like a refresh, and the token stays usable once access is back.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const refresh = refreshOf(client);
+    const rotated = await refresh(tokens.refresh_token);
+    const { grantId } = await grantStatus(rotated.body.access_token);
+    await sql("DELETE FROM nathan_rbac_grants WHERE id='g3'");
+    try {
+      assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_scope");
+    } finally {
+      await sql("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('g3','notes','editor','user','u-carol','test')");
+    }
+    assert.equal((await refresh(tokens.refresh_token)).status, 200);
+    assert.ok(await grantRow(grantId));
+  }
+  // A lost refresh response: revoking the rotated token the client still holds revokes the grant.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const rotated = await refreshOf(client)(tokens.refresh_token);
+    assert.equal((await form("/mcp-oauth/revoke", new URLSearchParams({ client_id: client.client_id, token: tokens.refresh_token }))).status, 200);
+    assert.equal((await grantStatus(rotated.body.access_token)).active, false);
+  }
+  // A seal that no longer decrypts (the auth secret changed) is refused within the window without revoking.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const refresh = refreshOf(client);
+    const rotated = await refresh(tokens.refresh_token);
+    await sql("UPDATE nathan_mcp_artifacts SET data=json_set(data,'$.sealed','zz' || substr(json_extract(data,'$.sealed'),3)) WHERE hash=?", tokenHash(tokens.refresh_token));
+    assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+    assert.equal((await grantStatus(rotated.body.access_token)).active, true);
+    assert.equal((await refresh(rotated.body.refresh_token)).status, 200);
+  }
+  // A marker written before NATH-56 has no rotation time: reuse revokes at once, as before.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const refresh = refreshOf(client);
+    const rotated = await refresh(tokens.refresh_token);
+    await sql("UPDATE nathan_mcp_artifacts SET data=json_remove(data,'$.rotatedAt','$.graces','$.sealed') WHERE hash=?", tokenHash(tokens.refresh_token));
+    assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+    assert.equal((await grantStatus(rotated.body.access_token)).active, false);
+  }
 });
