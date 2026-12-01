@@ -264,6 +264,9 @@ async function refreshScopes(env: AuthEnv, grant: GrantRow, resource: ResourceRo
 const UNSEAL_PAST_GRACE = "UPDATE nathan_mcp_artifacts SET data=json_remove(data,'$.sealed') WHERE kind='used_refresh' AND json_valid(data) " +
   "AND json_extract(data,'$.sealed') IS NOT NULL AND COALESCE(json_extract(data,'$.rotatedAt'),0) < unixepoch()-?";
 
+/** The grant's live refresh token has this hash (bind hash, grant id). */
+const NEXT_IS_LIVE = "EXISTS (SELECT 1 FROM nathan_mcp_artifacts WHERE hash=? AND kind='refresh' AND grant_id=? AND expires_at>unixepoch())";
+
 /** A used refresh token's marker: its client, its successor's hash, the rotation time, the grace replays so far and the sealed successor. */
 type UsedRefresh = { clientId?: unknown; next?: unknown; rotatedAt?: unknown; graces?: unknown; sealed?: unknown };
 
@@ -308,23 +311,31 @@ async function refreshGrace(env: AuthEnv, auth: any, token: string, clientId: st
     if (!grant || grant.client_id !== clientId) return null;
     if (grant.resource !== resource.identifier) throw new OAuthFail("invalid_target", "The refresh token belongs to another resource");
     const { scopes, access } = await refreshScopes(env, grant, resource, catalog, params);
+    // An unreadable seal (the auth secret changed) is not theft: refuse without revoking. A seal that
+    // does not match its marker's hash was tampered with: treat it as reuse.
     let next: string;
-    try { next = await symmetricDecrypt({ key: await graceKey(auth), data: used.sealed }); } catch { return null; }
+    try { next = await symmetricDecrypt({ key: await graceKey(auth), data: used.sealed }); }
+    catch { throw new OAuthFail("invalid_grant", "Invalid refresh token"); }
     if (await sha256(next) !== used.next) return null;
+    // Only while that next token is still the grant's live one: once it has rotated in turn, a late
+    // duplicate gets nothing (and revokes nothing), so a client never saves a dead token over a live one.
+    if (!(await env.DB.prepare("SELECT " + NEXT_IS_LIVE + " AS live").bind(used.next, grant.id).first<{ live: number }>())?.live)
+      throw new OAuthFail("invalid_grant", "Invalid refresh token");
     const scope = scopeString(catalog, scopes);
     const accessToken = await signAccessToken(env, auth, { sub: grant.user_id, clientId, resource: grant.resource, grantId: grant.id, scope, roles: rolesClaim(access) });
     const marker = JSON.stringify({ ...used, graces: graces + 1 });
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET data=? WHERE hash=? AND kind='used_refresh' AND data=? AND expires_at>unixepoch()")
         .bind(marker, tokenHash, row.data),
-      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS +
+        " AND " + NEXT_IS_LIVE)
         .bind(crypto.randomUUID(), "mcp:" + clientId, "mcp_refresh_grace", grant.id + " client=" + clientId + " resource=" + grant.resource +
-          " grace=" + (graces + 1) + " after=" + (now - rotatedAt) + "s", "succeeded", tokenHash, marker, grant.id)
+          " grace=" + (graces + 1) + " after=" + (now - rotatedAt) + "s", "succeeded", tokenHash, marker, grant.id, used.next, grant.id)
     ]);
     if (results[1].meta.changes === 1)
       return oauthJson({ access_token: accessToken, token_type: "Bearer", expires_in: MCP_ACCESS_TOKEN_SECONDS, refresh_token: next, scope });
-    // The swap was ours but the grant ended meanwhile: nothing left to return or revoke.
-    if (results[0].meta.changes === 1) return null;
+    // The swap was ours but the grant ended or its next token rotated meanwhile: refuse, revoking nothing.
+    if (results[0].meta.changes === 1) throw new OAuthFail("invalid_grant", "Invalid refresh token");
     // Another replay of this token swapped the marker first: read it again.
   }
   return null;
@@ -659,7 +670,8 @@ async function revoke(request: Request, env: AuthEnv, auth: any) {
   const token = required(params, "token", 16000);
   let grantId: string | null = null;
   if (token.startsWith("nmcp_rt_")) {
-    const refresh = await peekArtifact<{ clientId: string }>(env, token, "refresh");
+    // A rotated token revokes too (NATH-56): a client whose refresh response was lost holds only that one.
+    const refresh = await peekArtifact<{ clientId: string }>(env, token, "refresh") ?? await peekArtifact<{ clientId: string }>(env, token, "used_refresh");
     if (refresh?.clientId === client.client_id) grantId = refresh.grantId;
   } else {
     let audience: unknown = null;

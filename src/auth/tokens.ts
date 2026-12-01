@@ -168,6 +168,8 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
   if (ctx?.path !== "/oauth2/token" || ctx.body?.refresh_token === undefined) return;
   const token = ctx.body.refresh_token;
   if (typeof token !== "string" || !token || token.length > 4096) return;
+  // Matches Better Auth's lookup for storeTokens "hashed" with no refresh-token prefix or formatter;
+  // configuring either would stop this guard matching (the replay-after-ban test catches that).
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
   const stored = btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
   const row = await env.DB.prepare('SELECT "clientId","userId","sessionId","resources","scopes","rotationReplayExpiresAt" FROM "oauthRefreshToken" ' +

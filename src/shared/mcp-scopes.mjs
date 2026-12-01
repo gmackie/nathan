@@ -28,11 +28,11 @@ export const MCP_GRANT_SECONDS = 30 * 24 * 3600;
 export const MCP_GRANT_MAX_SECONDS = 90 * 24 * 3600;
 /**
  * NATH-56: a rotated refresh token presented again by the same client within this many seconds of
- * its rotation (a lost response, a timeout retry, concurrent requests) gets a fresh pair for the live
- * grant instead of revoking it. Later reuse still revokes the grant.
+ * its rotation (a lost response, a timeout retry, concurrent requests) gets that rotation's own next
+ * refresh token back, with a fresh access token, instead of revoking the grant. Later reuse still revokes it.
  */
 export const MCP_REFRESH_GRACE_SECONDS = 60;
-/** At most this many grace exchanges per rotated refresh token; another reuse revokes the grant. */
+/** At most this many grace replays per rotated refresh token; more within the window are refused without revoking. */
 export const MCP_REFRESH_GRACE_LIMIT = 5;
 
 /**

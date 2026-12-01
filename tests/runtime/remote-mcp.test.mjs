@@ -823,10 +823,14 @@ test("NATH-56: a rotated refresh token presented again within 60 seconds gets th
   assert.equal(next.status, 200);
   assert.equal((await refresh(rotated.body.refresh_token)).body.refresh_token, next.body.refresh_token);
 
-  // Up to the limit (5 replays per token); more within the window are refused without revoking.
-  for (let i = 2; i < 5; i++) assert.equal((await refresh(tokens.refresh_token)).status, 200, "grace " + (i + 1));
+  // Once the token a replay would return has rotated in turn, a late duplicate gets nothing and revokes nothing.
   assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+  assert.equal((await grantStatus(next.body.access_token)).active, true);
+  // Up to the limit (5 replays per token); more within the window are refused without revoking.
+  for (let i = 1; i < 5; i++) assert.equal((await refresh(rotated.body.refresh_token)).body.refresh_token, next.body.refresh_token, "grace " + (i + 1));
+  assert.equal((await refresh(rotated.body.refresh_token)).body.error, "invalid_grant");
   assert.equal((await grantStatus(next.body.access_token)).active, true, "too many replays within the window revoke nothing");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_refresh_grace' AND instr(target, ?) = 1", grantId + " "), 7);
   // After the window the same token is reuse and revokes the grant.
   await ageRotation(tokens.refresh_token, 61);
   assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
@@ -882,6 +886,23 @@ test("NATH-56: no grace for a revoked grant, a disconnected user or a marker wit
     }
     assert.equal((await refresh(tokens.refresh_token)).status, 200);
     assert.ok(await grantRow(grantId));
+  }
+  // A lost refresh response: revoking the rotated token the client still holds revokes the grant.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const rotated = await refreshOf(client)(tokens.refresh_token);
+    assert.equal((await form("/mcp-oauth/revoke", new URLSearchParams({ client_id: client.client_id, token: tokens.refresh_token }))).status, 200);
+    assert.equal((await grantStatus(rotated.body.access_token)).active, false);
+  }
+  // A seal that no longer decrypts (the auth secret changed) is refused within the window without revoking.
+  {
+    const { client, tokens } = await connect(carol, ["notes:read"]);
+    const refresh = refreshOf(client);
+    const rotated = await refresh(tokens.refresh_token);
+    await sql("UPDATE nathan_mcp_artifacts SET data=json_set(data,'$.sealed','zz' || substr(json_extract(data,'$.sealed'),3)) WHERE hash=?", tokenHash(tokens.refresh_token));
+    assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
+    assert.equal((await grantStatus(rotated.body.access_token)).active, true);
+    assert.equal((await refresh(rotated.body.refresh_token)).status, 200);
   }
   // A marker written before NATH-56 has no rotation time: reuse revokes at once, as before.
   {
