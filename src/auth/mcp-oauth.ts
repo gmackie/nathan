@@ -25,6 +25,7 @@
  */
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import { signJWT } from "better-auth/plugins/jwt";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { AuthEnv } from "./env";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { allowRequests } from "./request-limit";
@@ -34,7 +35,8 @@ import { makeCookie, parseCookie, safeReturnPath, constantTimeEqual, redirectWit
 import {
   buildCatalog, parseRequestedScopes, concreteScopes, parseGrant, offeredScopes, selectScopes, effectiveScopes,
   scopeString, narrowScopes, parseRegistration, validateResourceConfig, ScopeError,
-  MCP_ACCESS_TOKEN_SECONDS, MCP_GRANT_SECONDS, MCP_CODE_SECONDS, MCP_TICKET_SECONDS, MCP_CLIENT_SECONDS,
+  MCP_ACCESS_TOKEN_SECONDS, MCP_GRANT_SECONDS, MCP_GRANT_MAX_SECONDS, MCP_REFRESH_GRACE_SECONDS, MCP_REFRESH_GRACE_LIMIT,
+  slidingGrantExpiry, MCP_CODE_SECONDS, MCP_TICKET_SECONDS, MCP_CLIENT_SECONDS,
   MCP_UNUSED_CLIENT_SECONDS, MCP_UNUSED_CLIENT_LIMIT, MCP_DAILY_REGISTRATIONS_PER_ADDRESS
 } from "../shared/mcp-scopes.mjs";
 import { consentPage, connectionsPage, mcpErrorPage } from "./mcp-pages.tsx";
@@ -239,6 +241,106 @@ async function revokeOnReuse(env: AuthEnv, secret: string, kind: "used_code" | "
   if (used?.grantId && used.clientId === clientId) await dropGrant(env, used.grantId, "mcp:" + clientId, reason);
 }
 
+/** SQL conditions for the refresh batches: the used marker holds this request's data (hash, data), and the grant (id) still exists. */
+const USED_REFRESH_IS = "EXISTS (SELECT 1 FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh' AND data=?)";
+const GRANT_EXISTS = "EXISTS (SELECT 1 FROM nathan_mcp_grants g JOIN nathan_mcp_clients c ON c.client_id=g.client_id " +
+  "WHERE g.id=? AND g.expires_at>unixepoch() AND c.expires_at>unixepoch())";
+
+/** The scopes a refresh issues: the grant's now (the user may have edited them, or lost permissions), optionally narrowed. Throws, using nothing up. */
+async function refreshScopes(env: AuthEnv, grant: GrantRow, resource: ResourceRow, catalog: Catalog, params: URLSearchParams) {
+  const now = await grantAccessNow(env, grant, resource, catalog);
+  if (!now.scopes.size) nothingUsable(now.access);
+  let scopes = now.scopes;
+  if (params.has("scope")) {
+    const narrowed = narrowScopes(catalog, params.get("scope") ?? "", scopes);
+    if (!narrowed) throw new OAuthFail("invalid_scope", "Unknown scope requested");
+    if (!narrowed.size) throw new OAuthFail("invalid_scope", "The grant no longer holds any requested scope");
+    scopes = narrowed;
+  }
+  return { scopes, access: now.access };
+}
+
+/** NATH-56: used markers keep their sealed next refresh token only for the reuse grace (bind the grace seconds). */
+const UNSEAL_PAST_GRACE = "UPDATE nathan_mcp_artifacts SET data=json_remove(data,'$.sealed') WHERE kind='used_refresh' AND json_valid(data) " +
+  "AND json_extract(data,'$.sealed') IS NOT NULL AND COALESCE(json_extract(data,'$.rotatedAt'),0) < unixepoch()-?";
+
+/** The grant's live refresh token has this hash (bind hash, grant id). */
+const NEXT_IS_LIVE = "EXISTS (SELECT 1 FROM nathan_mcp_artifacts WHERE hash=? AND kind='refresh' AND grant_id=? AND expires_at>unixepoch())";
+
+/** A used refresh token's marker: its client, its successor's hash, the rotation time, the grace replays so far and the sealed successor. */
+type UsedRefresh = { clientId?: unknown; next?: unknown; rotatedAt?: unknown; graces?: unknown; sealed?: unknown };
+
+/** The key that seals a rotation's next refresh token for the reuse grace: the auth secret, separated by purpose. */
+async function graceKey(auth: any) {
+  const context = await auth.$context;
+  if (typeof context.secret !== "string" || context.secret.length < 32) throw Error("Auth secret unavailable");
+  return "nathan-mcp-refresh-grace:v1:" + context.secret;
+}
+
+/**
+ * NATH-56 reuse grace. A rotated refresh token that its own client presents again within
+ * MCP_REFRESH_GRACE_SECONDS of the rotation (a lost response, a timeout retry, concurrent requests)
+ * gets the rotation's own next refresh token back, never a new one, so the grant keeps a single
+ * refresh chain and a stolen token cannot fork an undetected one. The access token is signed afresh
+ * after the same checks as a refresh: live grant, resource binding, current permissions and narrowing.
+ * The next refresh token is kept for this only sealed (encrypted with the auth secret) in the used
+ * marker, and scheduled maintenance removes it after the window. At most MCP_REFRESH_GRACE_LIMIT
+ * replays per token, each audited; one more within the window is refused without revoking. Markers
+ * without a rotation time or a sealed token (written before NATH-56) never qualify.
+ *
+ * Each replay counts itself with a compare-and-swap on the marker's whole data, and its audit row
+ * exists only if that swap is this request's; a request that loses the swap reads the marker again.
+ * Returns null when the grace does not apply; the caller then treats the token as reused.
+ */
+async function refreshGrace(env: AuthEnv, auth: any, token: string, clientId: string, resource: ResourceRow, catalog: Catalog, params: URLSearchParams) {
+  const tokenHash = await sha256(token);
+  for (let attempt = 0; attempt <= MCP_REFRESH_GRACE_LIMIT; attempt++) {
+    const row = await env.DB.prepare("SELECT grant_id, data FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh' AND expires_at>unixepoch() LIMIT 1")
+      .bind(tokenHash).first<{ grant_id: string | null; data: string }>();
+    if (!row?.grant_id) return null;
+    let used: UsedRefresh;
+    try { used = JSON.parse(row.data); } catch { return null; }
+    const now = nowSeconds();
+    const rotatedAt = used.rotatedAt, graces = used.graces ?? 0;
+    if (used.clientId !== clientId || typeof used.sealed !== "string" || typeof used.next !== "string" ||
+        typeof rotatedAt !== "number" || !Number.isSafeInteger(rotatedAt) || rotatedAt > now + 5 /* isolate clock skew */ ||
+        now - rotatedAt > MCP_REFRESH_GRACE_SECONDS || typeof graces !== "number" || !Number.isSafeInteger(graces) || graces < 0) return null;
+    // Within the window a replay forks nothing, so too many of them are refused, not treated as theft.
+    if (graces >= MCP_REFRESH_GRACE_LIMIT) throw new OAuthFail("invalid_grant", "Invalid refresh token");
+    const grant = await liveGrant(env, row.grant_id);
+    if (!grant || grant.client_id !== clientId) return null;
+    if (grant.resource !== resource.identifier) throw new OAuthFail("invalid_target", "The refresh token belongs to another resource");
+    const { scopes, access } = await refreshScopes(env, grant, resource, catalog, params);
+    // An unreadable seal (the auth secret changed) is not theft: refuse without revoking. A seal that
+    // does not match its marker's hash was tampered with: treat it as reuse.
+    let next: string;
+    try { next = await symmetricDecrypt({ key: await graceKey(auth), data: used.sealed }); }
+    catch { throw new OAuthFail("invalid_grant", "Invalid refresh token"); }
+    if (await sha256(next) !== used.next) return null;
+    // Only while that next token is still the grant's live one: once it has rotated in turn, a late
+    // duplicate gets nothing (and revokes nothing), so a client never saves a dead token over a live one.
+    if (!(await env.DB.prepare("SELECT " + NEXT_IS_LIVE + " AS live").bind(used.next, grant.id).first<{ live: number }>())?.live)
+      throw new OAuthFail("invalid_grant", "Invalid refresh token");
+    const scope = scopeString(catalog, scopes);
+    const accessToken = await signAccessToken(env, auth, { sub: grant.user_id, clientId, resource: grant.resource, grantId: grant.id, scope, roles: rolesClaim(access) });
+    const marker = JSON.stringify({ ...used, graces: graces + 1 });
+    const results = await env.DB.batch([
+      env.DB.prepare("UPDATE nathan_mcp_artifacts SET data=? WHERE hash=? AND kind='used_refresh' AND data=? AND expires_at>unixepoch()")
+        .bind(marker, tokenHash, row.data),
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS +
+        " AND " + NEXT_IS_LIVE)
+        .bind(crypto.randomUUID(), "mcp:" + clientId, "mcp_refresh_grace", grant.id + " client=" + clientId + " resource=" + grant.resource +
+          " grace=" + (graces + 1) + " after=" + (now - rotatedAt) + "s", "succeeded", tokenHash, marker, grant.id, used.next, grant.id)
+    ]);
+    if (results[1].meta.changes === 1)
+      return oauthJson({ access_token: accessToken, token_type: "Bearer", expires_in: MCP_ACCESS_TOKEN_SECONDS, refresh_token: next, scope });
+    // The swap was ours but the grant ended or its next token rotated meanwhile: refuse, revoking nothing.
+    if (results[0].meta.changes === 1) throw new OAuthFail("invalid_grant", "Invalid refresh token");
+    // Another replay of this token swapped the marker first: read it again.
+  }
+  return null;
+}
+
 async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
   if (!await allow(env, "token", clientIp(request), 120)) return tooMany();
   const params = await formParams(request, 8192);
@@ -304,38 +406,45 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
     const token = required(params, "refresh_token", 200);
     const current = await peekArtifact<{ clientId: string }>(env, token, "refresh");
     if (!current) {
-      // Rotation reuse detection: a consumed refresh token coming back revokes the grant.
+      // NATH-56: the same client presenting it again within 60 s of its rotation gets that rotation's refresh token back.
+      const again = await refreshGrace(env, auth, token, client.client_id, resource, catalog, params);
+      if (again) return again;
+      // Rotation reuse detection: a consumed refresh token coming back later revokes the grant.
       await revokeOnReuse(env, token, "used_refresh", client.client_id, "refresh_reuse");
       throw new OAuthFail("invalid_grant", "Invalid refresh token");
     }
     const grant = await liveGrant(env, current.grantId);
     if (!grant || current.clientId !== client.client_id || grant.client_id !== client.client_id) throw new OAuthFail("invalid_grant", "Invalid refresh token");
     if (grant.resource !== resource.identifier) throw new OAuthFail("invalid_target", "The refresh token belongs to another resource");
-    // The grant's scopes now (the user may have edited them, or lost permissions), optionally narrowed.
     // Every refusal here comes before the refresh token is used up.
-    const now = await grantAccessNow(env, grant, resource, catalog);
-    if (!now.scopes.size) nothingUsable(now.access);
-    let scopes = now.scopes;
-    if (params.has("scope")) {
-      const narrowed = narrowScopes(catalog, params.get("scope") ?? "", scopes);
-      if (!narrowed) throw new OAuthFail("invalid_scope", "Unknown scope requested");
-      if (!narrowed.size) throw new OAuthFail("invalid_scope", "The grant no longer holds any requested scope");
-      scopes = narrowed;
-    }
-    const issued = await prepareTokens(env, auth, grant, catalog, scopes, now.access);
-    // One atomic batch: the token turns into its used marker (unique to this request) and the next
-    // refresh token exists only if this request is the one that turned it.
+    const { scopes, access } = await refreshScopes(env, grant, resource, catalog, params);
+    // NATH-56: a successful refresh slides the grant (30 days from now, at most 90 from consent), and
+    // the next refresh token gets the same expiry.
+    const now = nowSeconds();
+    const expiresAt = slidingGrantExpiry(grant.created_at, grant.expires_at, now);
+    const issued = await prepareTokens(env, auth, { ...grant, expires_at: expiresAt }, catalog, scopes, access);
+    // One atomic batch: the token turns into its used marker (unique to this request, with the rotation
+    // time and the sealed next refresh token for the reuse grace); the next refresh token and the
+    // grant's new expiry exist only if this request is the one that turned it. The marker outlives any
+    // slide of the grant, so reuse stays detectable for the grant's whole life. The grant's older
+    // markers drop their sealed tokens once past the grace.
     const tokenHash = await sha256(token);
-    const marker = JSON.stringify({ clientId: client.client_id, next: issued.refreshHash });
+    const sealed = await symmetricEncrypt({ key: await graceKey(auth), data: issued.body.refresh_token });
+    const marker = JSON.stringify({ clientId: client.client_id, next: issued.refreshHash, rotatedAt: now, graces: 0, sealed });
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET kind='used_refresh', data=?, expires_at=? WHERE hash=? AND kind='refresh' AND expires_at>unixepoch()")
-        .bind(marker, nowSeconds() + Math.max(1, grant.expires_at - nowSeconds()), tokenHash),
-      env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? " +
-        "WHERE EXISTS (SELECT 1 FROM nathan_mcp_artifacts WHERE hash=? AND kind='used_refresh' AND data=?) AND EXISTS (SELECT 1 FROM nathan_mcp_grants WHERE id=?)")
-        .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id)
+        .bind(marker, grant.created_at + MCP_GRANT_MAX_SECONDS, tokenHash),
+      env.DB.prepare("INSERT INTO nathan_mcp_artifacts(hash,kind,grant_id,data,expires_at) SELECT ?,'refresh',?,?,? WHERE " + USED_REFRESH_IS + " AND " + GRANT_EXISTS)
+        .bind(issued.refreshHash, grant.id, issued.refreshData, issued.refreshExpires, tokenHash, marker, grant.id),
+      env.DB.prepare("UPDATE nathan_mcp_grants SET expires_at=MAX(expires_at, ?) WHERE id=? AND expires_at>unixepoch() AND " + USED_REFRESH_IS)
+        .bind(expiresAt, grant.id, tokenHash, marker),
+      env.DB.prepare(UNSEAL_PAST_GRACE + " AND grant_id=?").bind(MCP_REFRESH_GRACE_SECONDS, grant.id)
     ]);
     if (results[1].meta.changes !== 1) {
-      // Another request used this refresh token first (concurrently or before): reuse revokes the grant.
+      // Another request used this refresh token first. Within the grace window that is this client's
+      // concurrent or retried request, which gets the winner's refresh token; otherwise reuse revokes the grant.
+      const again = await refreshGrace(env, auth, token, client.client_id, resource, catalog, params);
+      if (again) return again;
       await revokeOnReuse(env, token, "used_refresh", client.client_id, "refresh_reuse");
       throw new OAuthFail("invalid_grant", "Invalid refresh token");
     }
@@ -561,14 +670,15 @@ async function revoke(request: Request, env: AuthEnv, auth: any) {
   const token = required(params, "token", 16000);
   let grantId: string | null = null;
   if (token.startsWith("nmcp_rt_")) {
-    const refresh = await peekArtifact<{ clientId: string }>(env, token, "refresh");
+    // A rotated token revokes too (NATH-56): a client whose refresh response was lost holds only that one.
+    const refresh = await peekArtifact<{ clientId: string }>(env, token, "refresh") ?? await peekArtifact<{ clientId: string }>(env, token, "used_refresh");
     if (refresh?.clientId === client.client_id) grantId = refresh.grantId;
   } else {
     let audience: unknown = null;
     try { audience = decodeJwt(token).aud; } catch { audience = null; }
     const resource = typeof audience === "string" ? await loadResource(env, audience) : null;
     // Expired access tokens can still be revoked; the signature, issuer and audience must verify.
-    const payload = resource ? await verifyAccessToken(env, auth, token, resource.identifier, MCP_GRANT_SECONDS) : null;
+    const payload = resource ? await verifyAccessToken(env, auth, token, resource.identifier, MCP_GRANT_MAX_SECONDS) : null;
     if (payload?.client_id === client.client_id) grantId = payload.nathan_grant;
   }
   if (grantId) await dropGrant(env, grantId, "mcp:" + client.client_id, "client_revocation");
@@ -702,6 +812,7 @@ export async function handleMcpOAuth(request: Request, env: AuthEnv, auth: any):
 export async function pruneMcp(env: AuthEnv) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_mcp_artifacts WHERE expires_at < unixepoch()"),
+    env.DB.prepare(UNSEAL_PAST_GRACE).bind(MCP_REFRESH_GRACE_SECONDS),
     env.DB.prepare("DELETE FROM nathan_mcp_grants WHERE expires_at < unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_mcp_clients WHERE expires_at < unixepoch()"),
     pruneUnusedClients(env, 100000)
