@@ -3,7 +3,7 @@ import { hasManagementIngress } from "./management-ingress";
 import { isMcpOAuthPath } from "./mcp-oauth";
 import { handleNathanRequest, resumeNathanSignIn, runNathanMaintenance, NathanService as StandaloneService } from "./worker";
 
-export { getAppPrincipal, NathanVerifier, NathanScimDirectory } from "./worker";
+export { getAppPrincipal, NathanVerifier, NathanScimDirectory, NathanFleetEnrollment } from "./worker";
 export type { AppPrincipal } from "./worker";
 export type { AuthEnv } from "./env";
 
@@ -50,9 +50,15 @@ export function withNathan<E extends AuthEnv, Q = unknown, Cf = unknown, Props =
     ...app,
     async fetch(request, env, ctx) {
       const { pathname, origin } = new URL(request.url);
-      if (ownsPath(pathname)) return handleNathanRequest(request, mountedEnv(env), ctx);
+      const shared = env.NATHAN_ADMIN_ORIGIN !== undefined;
+      // Only the public issuer can dispatch to the embedded app in shared Access mode.
+      const sharedPublic = shared && origin === env.NATHAN_ISSUER &&
+        env.NATHAN_APP_ID === undefined && env.NATHAN_APP_ORIGIN === undefined;
+      if (ownsPath(pathname) || (shared && !sharedPublic)) {
+        return handleNathanRequest(request, mountedEnv(env), ctx);
+      }
       if (pathname === "/" && request.method === "GET" && origin === env.NATHAN_ISSUER &&
-          env.NATHAN_INSTALL_ACTIVE !== "false" && !hasManagementIngress(env)) {
+          env.NATHAN_INSTALL_ACTIVE !== "false" && (sharedPublic || !hasManagementIngress(env))) {
         const pending = await resumeNathanSignIn(request, mountedEnv(env));
         if (pending) return pending;
       }
