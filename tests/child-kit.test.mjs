@@ -10,7 +10,7 @@ import {
   assessInventory, childPlan, configPath, hostMatchesPattern, manifestPath, provisionChild, registerChild, registryStatements,
   renderWranglerConfig
 } from "../scripts/lib/child.mjs";
-import { gmackoRedirectUri } from "../scripts/lib/child-client.mjs";
+import { checkDiscoveryIssuer, checkLegacyHost, deliveryIssuer, gmackoRedirectUri } from "../scripts/lib/child-client.mjs";
 import { stripJsonc } from "../scripts/lib/wrangler.mjs";
 
 const ACCOUNT = "c".repeat(32);
@@ -286,4 +286,57 @@ test("the app's exact redirect URI follows its Better Auth line", () => {
   for (const bad of [{ appUrl: "http://fab.forgegraf.com" }, { appUrl: "https://fab.forgegraf.com/app" }, { appUrl: "https://id.fab.forgegraf.com" },
     { betterAuth: "1.8" }, { betterAuth: undefined }, { authPath: "/api/*" }])
     assert.throws(() => gmackoRedirectUri({ appUrl: "https://fab.forgegraf.com", betterAuth: "1.7", ...bad }), undefined, JSON.stringify(bad));
+});
+
+test("deliver accepts id.<app host> issuers, and another host only through an exact --legacy-host", () => {
+  assert.deepEqual(deliveryIssuer("https://id.creator.gmac.io/api/auth"), { issuer: "https://id.creator.gmac.io/api/auth", hostname: "id.creator.gmac.io", legacy: false });
+  assert.throws(() => deliveryIssuer("https://kanbanger-id-beta.gmac.io/api/auth"), /--legacy-host/);
+  assert.deepEqual(deliveryIssuer("https://kanbanger-id-beta.gmac.io/api/auth", "kanbanger-id-beta.gmac.io"),
+    { issuer: "https://kanbanger-id-beta.gmac.io/api/auth", hostname: "kanbanger-id-beta.gmac.io", legacy: true });
+  for (const [issuer, legacy] of [
+    ["https://kanbanger-id-beta.gmac.io/api/auth", "other.gmac.io"],
+    ["https://kanbanger-id-beta.gmac.io/api/auth", "KANBANGER-ID-BETA.gmac.io"],
+    ["https://kanbanger-id-beta.gmac.io/api/auth", "gmac.io"],
+    ["https://id.creator.gmac.io/api/auth", "id.creator.gmac.io"],
+    ["http://kanbanger-id-beta.gmac.io/api/auth", "kanbanger-id-beta.gmac.io"],
+    ["https://kanbanger-id-beta.gmac.io:8443/api/auth", "kanbanger-id-beta.gmac.io"],
+    ["https://kanbanger-id-beta.gmac.io/api/auth/", "kanbanger-id-beta.gmac.io"],
+    ["https://kanbanger-id-beta.gmac.io/oauth", "kanbanger-id-beta.gmac.io"],
+    ["https://Kanbanger-ID-beta.gmac.io/api/auth", "kanbanger-id-beta.gmac.io"],
+    ["https://nathan.workers.dev/api/auth", "nathan.workers.dev"],
+    ["https://localhost/api/auth", "localhost"],
+    ["https://kanbanger-id-beta.gmac.io/api/auth", ""]
+  ]) assert.throws(() => deliveryIssuer(issuer, legacy), undefined, issuer + " " + legacy);
+});
+
+function legacyApi({ domains = [{ hostname: "kanbanger-id-beta.gmac.io", service: "nathan-kanbanger-beta-auth" }],
+  own = [{ name: "kanbanger-id-beta.gmac.io", type: "AAAA" }] } = {}) {
+  return {
+    zones: async () => [{ id: "b".repeat(32), name: "gmac.io", status: "active" }],
+    workerDomains: async () => domains,
+    dnsRecords: async (_zone, name) => (name === "kanbanger-id-beta.gmac.io" ? own : [])
+  };
+}
+
+test("a legacy host must be one Worker's Custom Domain with its own DNS record, never wildcard-answered", async () => {
+  assert.deepEqual(await checkLegacyHost(legacyApi(), "kanbanger-id-beta.gmac.io"), { zone: "gmac.io", worker: "nathan-kanbanger-beta-auth" });
+  await assert.rejects(checkLegacyHost(legacyApi(), "kanbanger-id-beta.example.com"), /No active Cloudflare zone/);
+  await assert.rejects(checkLegacyHost(legacyApi({ domains: [] }), "kanbanger-id-beta.gmac.io"), /not attached to exactly one Worker/);
+  await assert.rejects(checkLegacyHost(legacyApi({ domains: [{ hostname: "other.gmac.io", service: "x" }] }), "kanbanger-id-beta.gmac.io"), /not attached/);
+  // No record of its own: the *.gmac.io wildcard would answer for it.
+  await assert.rejects(checkLegacyHost(legacyApi({ own: [] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
+  await assert.rejects(checkLegacyHost(legacyApi({ own: [{ name: "*.gmac.io", type: "CNAME" }] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
+});
+
+test("deliver stores an issuer only when the child's discovery names exactly that issuer", async () => {
+  const issuer = "https://kanbanger-id-beta.gmac.io/api/auth";
+  const serving = body => async url => {
+    assert.equal(url, issuer + "/.well-known/openid-configuration");
+    return { ok: body !== null, json: async () => body };
+  };
+  await checkDiscoveryIssuer(issuer, serving({ issuer }));
+  await assert.rejects(checkDiscoveryIssuer(issuer, serving({ issuer: issuer + "/" })), /discovery issuer is/);
+  await assert.rejects(checkDiscoveryIssuer(issuer, serving({ issuer: "https://id.gmac.io/api/auth" })), /discovery issuer is/);
+  await assert.rejects(checkDiscoveryIssuer(issuer, serving(null)), /unreachable/);
+  await assert.rejects(checkDiscoveryIssuer(issuer, async () => { throw Error("offline"); }), /unreachable/);
 });

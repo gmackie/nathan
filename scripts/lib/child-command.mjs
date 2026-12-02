@@ -7,7 +7,7 @@
  *   child promote   --app ... --stage ... --hostname ... --apply               bind the reserved owner after their first sign-in
  *   child register  --app ... --stage ... --hostname ... --apply               add the child to the parent registry
  *   child client    --app ... --stage ... --hostname ... --app-url https://<app host> [--better-auth 1.5|1.6|1.7]
- *   child deliver   --stage <ForgeGraph stage> --issuer <child issuer> [--cwd <app repo>] --apply
+ *   child deliver   --stage <ForgeGraph stage> --issuer <child issuer> [--legacy-host <host>] [--cwd <app repo>] --apply
  *
  * Secrets are generated or read from masked prompts and piped to wrangler / forge on stdin.
  * None is accepted as an argument or printed.
@@ -21,14 +21,14 @@ import {
   assessInventory, childPlan, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
   registerChild, verifyChild
 } from "./child.mjs";
-import { gmackoRedirectUri } from "./child-client.mjs";
+import { checkDiscoveryIssuer, checkLegacyHost, deliveryIssuer, gmackoRedirectUri } from "./child-client.mjs";
 
 const OPTIONS = {
   app: { type: "string" }, stage: { type: "string" }, hostname: { type: "string" }, account: { type: "string" },
   "parent-issuer": { type: "string" }, name: { type: "string" }, "owner-email": { type: "string" },
   "bind-parent": { type: "boolean" }, apply: { type: "boolean" }, "app-url": { type: "string" },
   "better-auth": { type: "string" }, "auth-path": { type: "string" }, issuer: { type: "string" }, cwd: { type: "string" },
-  "client-id-key": { type: "string" }, "client-secret-key": { type: "string" }, "issuer-key": { type: "string" }
+  "legacy-host": { type: "string" }, "client-id-key": { type: "string" }, "client-secret-key": { type: "string" }, "issuer-key": { type: "string" }
 };
 
 function out(value) { console.log(JSON.stringify(value, null, 2)); }
@@ -126,14 +126,15 @@ export async function childCommand(argv) {
 async function deliverClient(values) {
   const stage = values.stage;
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(stage ?? "")) throw Error("--stage must be the app's ForgeGraph stage");
-  const issuer = values.issuer;
-  const url = URL.parse(issuer ?? "");
-  if (!url || url.protocol !== "https:" || issuer !== url.origin + "/api/auth" || !url.hostname.startsWith("id."))
-    throw Error("--issuer must be the child's exact https://id.<app host>/api/auth issuer");
-  // The app compares NATHAN_ISSUER with the child's discovery issuer exactly: check it before storing.
-  const discovery = await fetch(issuer + "/.well-known/openid-configuration", { redirect: "manual", signal: AbortSignal.timeout(8000) })
-    .then(r => (r.ok ? r.json() : null)).catch(() => null);
-  if (discovery?.issuer !== issuer) throw Error("The child's discovery issuer is " + (discovery?.issuer ?? "unreachable") + ", not " + issuer);
+  const { issuer, legacy, hostname } = deliveryIssuer(values.issuer, values["legacy-host"]);
+  if (legacy) {
+    const accountId = values.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
+    if (!process.env.CLOUDFLARE_API_TOKEN || !accountId)
+      throw Error("--legacy-host checks the Cloudflare inventory: set CLOUDFLARE_API_TOKEN and --account (the account that owns the zone)");
+    const { worker } = await checkLegacyHost(new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, accountId), hostname);
+    console.log(hostname + " is Worker " + worker + "'s Custom Domain with its own DNS record.");
+  }
+  await checkDiscoveryIssuer(issuer);
   const keys = { issuer: values["issuer-key"] ?? "NATHAN_ISSUER", id: values["client-id-key"] ?? "NATHAN_CLIENT_ID",
     secret: values["client-secret-key"] ?? "NATHAN_CLIENT_SECRET" };
   for (const key of Object.values(keys)) if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(key)) throw Error("Invalid secret key name " + key);
