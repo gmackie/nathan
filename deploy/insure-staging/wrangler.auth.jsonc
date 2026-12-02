@@ -1,6 +1,7 @@
-// Insure's dedicated staging identity Worker at insure-id-stg.gmac.io (NATH-50), deployed through ForgeGraph
-// (app "insure-id", stage "staging"). AUTH_MODE=single-app (NATH-52): the app draws sign-in and calls this
-// worker over a service binding. This hostname stays the instance's IdP management UI.
+// Insure's dedicated staging identity Worker (NATH-50), deployed through ForgeGraph (app "insure-id", stage
+// "staging"). It has no hostname of its own (NATH-58): an Insure staging Worker at insure-stg.gmac.io serves it
+// over service bindings, as insure-web does for production (INSU-13). Insure has no staging Worker yet, so
+// this instance is reachable only through bindings. AUTH_MODE=single-app (NATH-52).
 // Not a template for customer installs. Secrets (BETTER_AUTH_SECRET, NATHAN_CONFIG_KEY,
 // NATHAN_ADMIN_EMAILS, RESEND_API_KEY, EMAIL_FROM) come from ForgeGraph's staging secret store for
 // insure-id and are uploaded with the Worker; none are written here.
@@ -26,7 +27,7 @@
     }
   ],
   "vars": {
-    "NATHAN_ISSUER": "https://insure-id-stg.gmac.io",
+    "NATHAN_ISSUER": "https://insure-stg.gmac.io",
     "NATHAN_SECURITY_PROFILE": "business",
     "NATHAN_BOOTSTRAP_REQUIRED": "true",
     "NATHAN_INSTALL_ACTIVE": "true",
@@ -39,7 +40,6 @@
     "NATHAN_ADMIN_STEPUP_REQUIRED": "true",
     "NATHAN_INSTANCE_NAME": "insure staging"
   },
-  "routes": [{ "pattern": "insure-id-stg.gmac.io", "custom_domain": true }],
   "triggers": { "crons": ["17 5 * * *"] },
   "durable_objects": {
     "bindings": [{ "name": "SCIM_DIRECTORY", "class_name": "NathanScimDirectory" }]
