@@ -4,6 +4,8 @@ export function revokeUserSessions(userId: string, now: string) {
   return [
     { sql: 'UPDATE "oauthAccessToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
     { sql: 'UPDATE "oauthRefreshToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
+    // NATH-56: no cached refresh-rotation replay (refreshTokenReuseInterval) survives the revocation.
+    { sql: 'UPDATE "oauthRefreshToken" SET rotationReplayResponse=NULL, rotationReplayExpiresAt=NULL WHERE userId=? AND rotationReplayExpiresAt IS NOT NULL', params: [userId] },
     { sql: 'DELETE FROM "session" WHERE userId=?', params: [userId] }
   ];
 }

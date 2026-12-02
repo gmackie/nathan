@@ -19,8 +19,30 @@ import { isPermissionKey } from "./policy.mjs";
 
 /** Nathan MCP access tokens live 300 s (Gatekeeper's 900 s cap is the hard limit). */
 export const MCP_ACCESS_TOKEN_SECONDS = 300;
-/** Absolute lifetime of a grant; the user consents again afterwards. */
+/**
+ * NATH-56: a grant lives 30 days from consent, and each successful refresh slides it to 30 days from
+ * that refresh, never beyond 90 days from consent (MCP_GRANT_MAX_SECONDS); the user consents again
+ * afterwards. Revocation, disconnect and scope edits still apply at once.
+ */
 export const MCP_GRANT_SECONDS = 30 * 24 * 3600;
+export const MCP_GRANT_MAX_SECONDS = 90 * 24 * 3600;
+/**
+ * NATH-56: a rotated refresh token presented again by the same client within this many seconds of
+ * its rotation (a lost response, a timeout retry, concurrent requests) gets that rotation's own next
+ * refresh token back, with a fresh access token, instead of revoking the grant. Later reuse still revokes it.
+ */
+export const MCP_REFRESH_GRACE_SECONDS = 60;
+/** At most this many grace replays per rotated refresh token; more within the window are refused without revoking. */
+export const MCP_REFRESH_GRACE_LIMIT = 5;
+
+/**
+ * The grant expiry after a successful refresh at `now`: now + 30 days, capped at 90 days from
+ * consent, and never earlier than the expiry it already has. All values are Unix seconds.
+ * @param {number} createdAt @param {number} expiresAt @param {number} now
+ */
+export function slidingGrantExpiry(createdAt, expiresAt, now) {
+  return Math.max(expiresAt, Math.min(now + MCP_GRANT_SECONDS, createdAt + MCP_GRANT_MAX_SECONDS));
+}
 export const MCP_CODE_SECONDS = 300;
 export const MCP_TICKET_SECONDS = 600;
 /** Dynamic registrations expire; clients register again. */
