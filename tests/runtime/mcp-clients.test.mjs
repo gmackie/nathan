@@ -1,0 +1,180 @@
+/**
+ * NATH-57 in workerd: the built identity Worker's admin MCP endpoint registers, rotates and
+ * deletes an OIDC client for an enrolled administrator holding a Nathan-issued nathan:admin token.
+ * Proves the parts the node:sqlite unit tests stand in for: Better Auth's real
+ * adminCreateOAuthClient accepts the session built from the token's `sid`, the MCP results never
+ * carry the secret, the sealed handoff opens only with the caller's key, and Better Auth's token
+ * endpoint accepts the delivered (and rotated) secret and refuses the old one.
+ */
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { importJWK } from "jose";
+import { authWorker, randomKey, enrollAdmin, insertSession, studioPost, nathanUserToken } from "./helpers.mjs";
+import { MCP_VERSION } from "../../src/mcp/protocol.mjs";
+import { openSealed, SEAL_ALG } from "../../src/mcp/client-registration.mjs";
+import { makeKey } from "../../scripts/lib/client-command.mjs";
+
+const HOST = "id.example.test";
+const ORIGIN = "https://" + HOST;
+const ISSUER = ORIGIN + "/api/auth";
+const AGENT_REDIRECT = "https://agent.example.test/callback";
+const BETA = "https://beta.levelforge.example/api/auth/callback/nathan";
+const SECRET = randomKey() + randomKey();
+
+let mf, db, worker, admin, token, keyDir;
+after(() => mf?.dispose());
+
+before(async () => {
+  mf = await authWorker(HOST, { NATHAN_MCP_WRITE_ENABLED: "true", BETTER_AUTH_SECRET: SECRET });
+  db = await mf.getD1Database("DB");
+  worker = { fetch: (url, init) => mf.dispatchFetch(url, init) };
+  admin = await enrollAdmin(db, SECRET);
+  // The agent's MCP client, registered in Identity Studio as an administrator would.
+  const created = await studioPost(worker, ORIGIN, "/studio/api/clients", { name: "Agent", kind: "mcp", publicClient: true, redirectUri: AGENT_REDIRECT }, admin.cookie);
+  assert.equal(created.status, 200, await created.clone().text());
+  const agentClient = (await created.json()).client_id;
+  await db.prepare('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?').bind(agentClient).run();
+  token = await nathanUserToken(worker, { issuer: ISSUER, cookie: admin.cookie, clientId: agentClient, redirectUri: AGENT_REDIRECT,
+    scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
+  keyDir = await mkdtemp(join(tmpdir(), "nathan-rt-keys-"));
+});
+
+let rpcId = 0;
+async function mcp(method, params = {}, bearer = token) {
+  const response = await worker.fetch(ORIGIN + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION,
+      "Mcp-Method": method, ...(method === "tools/call" ? { "Mcp-Name": params.name } : {}) },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params: { ...params,
+      _meta: { "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {} } } })
+  });
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  return { raw: text, body: JSON.parse(text) };
+}
+const call = async (name, args) => {
+  const { raw, body } = await mcp("tools/call", { name, arguments: args });
+  const result = body.result;
+  return { raw, isError: result.isError === true, text: result.content[0].text, value: result.isError ? null : JSON.parse(result.content[0].text) };
+};
+async function pickup(handoff, thumbprint) {
+  const response = await worker.fetch(ORIGIN + "/mcp/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handoff }) });
+  assert.equal(response.status, 200);
+  const { sealed, keyThumbprint } = await response.json();
+  assert.equal(keyThumbprint, thumbprint);
+  const jwk = JSON.parse(await readFile(join(keyDir, thumbprint + ".jwk"), "utf8"));
+  return openSealed(await importJWK(jwk, SEAL_ALG), sealed);
+}
+/** Client authentication at Better Auth's token endpoint: a bogus code is invalid_grant only once the client authenticated. */
+async function clientAuthenticates(clientId, secret) {
+  const response = await worker.fetch(ISSUER + "/oauth2/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: "Basic " + btoa(clientId + ":" + secret) },
+    body: new URLSearchParams({ grant_type: "authorization_code", code: "bogus-" + randomKey(), redirect_uri: BETA, code_verifier: randomKey() + randomKey() }).toString()
+  });
+  const body = await response.json();
+  if (body.error === "invalid_client") return false;
+  assert.notEqual(response.status, 200);
+  return true;
+}
+
+test("write tools are listed for a stepped-up administrator token", async () => {
+  const { body } = await mcp("tools/list");
+  const names = body.result.tools.map(t => t.name);
+  for (const name of ["nathan_client_register", "nathan_client_update_redirects", "nathan_client_rotate_secret", "nathan_client_delete"])
+    assert.ok(names.includes(name), name);
+});
+
+test("register, deliver, enable, rotate and delete through MCP without the secret in any result", async () => {
+  const first = await makeKey({ keyDir });
+  const args = { app: "levelforge", stage: "staging", name: "LevelForge beta", redirectUris: [BETA], sealTo: first.sealTo };
+
+  const unconfirmed = await call("nathan_client_register", { ...args, confirm: "CONFIRM REGISTER levelforge/production" });
+  assert.ok(unconfirmed.isError);
+  assert.match(unconfirmed.text, /confirmation/);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM "oauthClient" WHERE "name"=?').bind("LevelForge beta").first()).n, 0);
+
+  // Make the admin session old enough that Better Auth would slide it, then check MCP does not.
+  const aged = new Date(Date.now() - 2 * 86400_000).toISOString(), soon = new Date(Date.now() + 3600_000).toISOString();
+  await db.prepare('UPDATE "session" SET "expiresAt"=?, "updatedAt"=? WHERE "id"=?').bind(soon, aged, admin.id).run();
+  const registered = await call("nathan_client_register", { ...args, confirm: "CONFIRM REGISTER levelforge/staging" });
+  assert.ok(!registered.isError, registered.text);
+  const after = await db.prepare('SELECT "expiresAt","updatedAt" FROM "session" WHERE "id"=?').bind(admin.id).first();
+  assert.deepEqual([after.expiresAt, after.updatedAt], [soon, aged], "an MCP write does not extend the browser session");
+  const { clientId, handoff } = registered.value;
+  assert.equal(registered.value.created, true);
+  assert.equal(registered.value.disabled, true);
+  const stored = await db.prepare('SELECT "disabled","tokenEndpointAuthMethod","requirePKCE","redirectUris","userId" FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first();
+  assert.equal(stored.disabled, 1);
+  assert.equal(stored.tokenEndpointAuthMethod, "client_secret_basic");
+  assert.equal(stored.requirePKCE, 1);
+  assert.deepEqual(JSON.parse(stored.redirectUris), [BETA]);
+  assert.equal(stored.userId, "admin-1", "Better Auth created it as the token's administrator");
+
+  const payload = await pickup(handoff.id, first.keyThumbprint);
+  assert.equal(payload.issuer, ISSUER);
+  assert.equal(payload.client_id, clientId);
+  assert.equal(payload.registration, "levelforge/staging");
+  const secret = payload.client_secret;
+  assert.ok(!registered.raw.includes(secret), "register result carries no secret");
+
+  // Retry: same client, nothing new issued.
+  const again = await call("nathan_client_register", { ...args, confirm: "CONFIRM REGISTER levelforge/staging" });
+  assert.equal(again.value.created, false);
+  assert.equal(again.value.clientId, clientId);
+
+  const enabled = await call("nathan_client_set_disabled", { clientId, disabled: false, confirm: "CONFIRM ENABLE " + clientId });
+  assert.ok(!enabled.isError, enabled.text);
+  assert.equal(await clientAuthenticates(clientId, secret), true, "Better Auth accepts the delivered secret");
+  assert.equal(await clientAuthenticates(clientId, secret + "x"), false);
+
+  // Rotating a live client disables it; MCP cannot bring it back, Identity Studio can.
+  const second = await makeKey({ keyDir });
+  const rotated = await call("nathan_client_rotate_secret", { clientId, sealTo: second.sealTo, confirm: "CONFIRM ROTATE " + clientId });
+  assert.ok(!rotated.isError, rotated.text);
+  const next = (await pickup(rotated.value.handoff.id, second.keyThumbprint)).client_secret;
+  assert.ok(!rotated.raw.includes(next));
+  const reenable = await call("nathan_client_set_disabled", { clientId, disabled: false, confirm: "CONFIRM ENABLE " + clientId });
+  assert.ok(reenable.isError);
+  assert.match(reenable.text, /Identity Studio/);
+  const studio = await studioPost(worker, ORIGIN, "/studio/api/clients/status", { clientId, disabled: false }, admin.cookie);
+  assert.equal(studio.status, 200, await studio.clone().text());
+  assert.equal(await clientAuthenticates(clientId, next), true, "Better Auth accepts the rotated secret");
+  assert.equal(await clientAuthenticates(clientId, secret), false, "the old secret stops working");
+
+  const redirects = await call("nathan_client_update_redirects", { clientId, redirectUris: [BETA, "https://beta2.levelforge.example/cb"], confirm: "CONFIRM REDIRECTS " + clientId });
+  assert.ok(!redirects.isError, redirects.text);
+
+  const audit = await call("nathan_audit_recent", {});
+  for (const s of [secret, next]) assert.ok(!audit.raw.includes(s), "audit output carries no secret");
+  const actions = audit.value.events.map(e => e.action + ":" + e.outcome);
+  for (const expected of ["mcp_client_register:succeeded_disabled", "mcp_client_register:existing", "mcp_secret_handoff:picked_up",
+    "mcp_client_rotate:succeeded_disabled_studio_enable_required", "mcp_client_redirects:succeeded_disabled_studio_enable_required", "mcp_write:failed"])
+    assert.ok(actions.includes(expected), expected);
+
+  const deleted = await call("nathan_client_delete", { clientId, confirm: "CONFIRM DELETE " + clientId });
+  assert.ok(!deleted.isError, deleted.text);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first().then(r => r.n), 0);
+});
+
+test("an administrator token whose session has no recent step-up gets no MCP access at all", async () => {
+  // A second session of the same administrator, with no passkey verification recorded for it.
+  const plain = await insertSession(db, SECRET, "admin-1");
+  const agentClient = (await db.prepare('SELECT "clientId" FROM "oauthClient" WHERE "name"=?').bind("Agent").first()).clientId;
+  const unverified = await nathanUserToken(worker, { issuer: ISSUER, cookie: plain.cookie, clientId: agentClient, redirectUri: AGENT_REDIRECT,
+    scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
+  const { sealTo } = await makeKey({ keyDir });
+  const response = await worker.fetch(ORIGIN + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + unverified, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION,
+      "Mcp-Method": "tools/call", "Mcp-Name": "nathan_client_register" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nathan_client_register",
+      arguments: { app: "other", stage: "staging", name: "Other", redirectUris: [BETA], sealTo, confirm: "CONFIRM REGISTER other/staging" },
+      _meta: { "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {} } } })
+  });
+  assert.equal(response.status, 401);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_mcp_client_registrations WHERE registration_key='other/staging'").first()).n, 0);
+});

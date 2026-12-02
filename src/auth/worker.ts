@@ -31,6 +31,7 @@ import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmCl
 import type { AuthEnv } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
+import { pickupHandoff } from "./mcp-clients";
 import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, requestEnterpriseVerification, verifyEnterpriseDomain,
   createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant,
   listClients, recentAudit } from "./admin-service";
@@ -104,6 +105,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
   if (url.pathname === "/mcp") return handleMcp(request,env,auth);
+  // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
+  if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
   const samlIdp = await handleSamlIdp(request, env, auth, url);
