@@ -24,6 +24,8 @@ This initial implementation uses Nathan's own strict stateless JSON-RPC adapter 
 
 ## Write tools
 
+On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN` set), the admin MCP follows Studio onto the administrator hostname: the public issuer refuses `/mcp` and any authorization, consent or token request for `nathan:read`, `nathan:admin` or the `/mcp` resource. Without `NATHAN_ADMIN_ORIGIN`, nothing changes.
+
 By default, the server **does not advertise write tools**. To opt in, deploy the IdP with \`NATHAN_MCP_WRITE_ENABLED=true\`, grant a registered client \`nathan:admin\` on the MCP resource, and authenticate an existing administrator session. Every call must provide the operation's exact confirmation string.
 
 - \`nathan_app_set_enabled\`: \`CONFIRM ENABLE app-id\` or \`CONFIRM DISABLE app-id\`.

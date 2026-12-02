@@ -13,6 +13,8 @@ import { routes as providers } from "./providers";
 import { routes as sso } from "./sso";
 import { routes as scim } from "./scim";
 import { routes as rbac } from "./rbac";
+import { routes as childConsents } from "../fleet/consent";
+import { routes as fleet } from "../fleet/invitations";
 import { routes as admission } from "./admission";
 import { routes as tokens } from "./tokens";
 import { routes as mcp } from "./mcp";
@@ -23,7 +25,7 @@ export { authorizeStudioRequest, type StudioPrincipal } from "./authorize";
 
 export const STUDIO_API_V1_ROUTES: readonly StudioRoute[] = Object.freeze([
   ...status, ...audit, ...users, ...admins, ...clients, ...realm, ...providers, ...sso,
-  ...scim, ...rbac, ...admission, ...tokens, ...mcp, ...security
+  ...scim, ...rbac, ...admission, ...fleet, ...childConsents, ...tokens, ...mcp, ...security
 ]);
 
 export const handleStudioApiV1 = createStudioRouter([...STUDIO_API_V1_ROUTES]);

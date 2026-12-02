@@ -2,9 +2,16 @@
 export const managementEmail = Symbol("managementEmail");
 export const ownerInvitation = Symbol("ownerInvitation");
 
+export type ParentProof = { publicKey: { kty: "EC"; crv: "P-256"; x: string; y: string }; assertion: string };
+
 export interface AuthEnv {
   [managementEmail]?: string;
   [ownerInvitation]?: string;
+  NATHAN_FLEET_PARENT?: string;
+  NATHAN_FLEET_PARENT_ISSUER?: string;
+  NATHAN_FLEET_PARENT_SERVICE?: {
+    proveInvitation(input: unknown): Promise<ParentProof | null>;
+  };
   DB: D1Database;
   SCIM_DIRECTORY?: DurableObjectNamespace;
   /** NATH-11: SCIM requests per minute per connection (default 600). */
@@ -22,6 +29,8 @@ export interface AuthEnv {
   NATHAN_ISSUER: string;
   /** Dedicated installation. NATHAN_ISSUER is the management origin; the named app binding serves NATHAN_APP_ORIGIN. */
   NATHAN_APP_ORIGIN?: string;
+  /** Shared issuer's optional Access-protected Studio origin, https://admin.<issuer host>. */
+  NATHAN_ADMIN_ORIGIN?: string;
   NATHAN_ACCESS_TEAM_DOMAIN?: string;
   NATHAN_ACCESS_AUD?: string;
   /** NATH-43: what users see this identity provider called (TOTP issuer, appName, passkey name); default "Nathan". */
@@ -58,9 +67,45 @@ export interface AuthEnv {
   NATHAN_PAIRWISE_SECRET?: string;
 }
 
+/** Browser redirects and same-origin checks use the verified entrypoint. Protocol audiences
+ * and downstream application configuration always use NATHAN_ISSUER. */
+export function browserOrigin(env: AuthEnv): string {
+  return new URL(env[managementEmail] && env.NATHAN_ADMIN_ORIGIN ? env.NATHAN_ADMIN_ORIGIN : env.NATHAN_ISSUER).origin;
+}
+
 /** Shared issuers allow self-service enrollment before an administrator grant. */
 export function allowsAdminTotp(env: AuthEnv) {
   return env.NATHAN_APP_ID === undefined && env.NATHAN_APP_ORIGIN === undefined &&
     env.NATHAN_SECURITY_PROFILE === "standard" && env.NATHAN_ADMIN_STEPUP_REQUIRED === "true" &&
     env.NATHAN_ADMIN_STEPUP_METHOD === "passkey-or-totp";
+}
+
+/**
+ * Shared-issuer Access mode (NATHAN_ADMIN_ORIGIN set) keeps every administrator surface on the
+ * Access-verified host: only requests carrying management ingress's verified email marker may use
+ * them. Without NATHAN_ADMIN_ORIGIN, Nathan's own administrator checks decide (behaviour unchanged).
+ */
+export function mayUseAdminSurface(env: AuthEnv) {
+  return env.NATHAN_ADMIN_ORIGIN === undefined || Boolean(env[managementEmail]);
+}
+
+/**
+ * Fleet operator rights on a parent (NATHAN_FLEET_PARENT=true). The email marker is set only by
+ * management ingress after Access JWT verification.
+ *   - Shared Access mode (NATHAN_ADMIN_ORIGIN) and dedicated installations: the marker must match.
+ *   - Nathan-admin-only mode (no NATHAN_ADMIN_ORIGIN; Access optional): the email must be on the
+ *     deployment allowlist (NATHAN_ADMIN_EMAILS). This is a necessary condition only; the Studio API
+ *     (studio-api/authorize.ts) also requires a current verified administrator (isAdminPrincipal) and
+ *     a forced recent step-up (adminAssurance with requireRecentVerification) for every fleet action.
+ * Anything else fails closed.
+ */
+export function isFleetOperator(env: AuthEnv, email: unknown) {
+  if (env.NATHAN_FLEET_PARENT !== "true" || typeof email !== "string") return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  const marker = env[managementEmail];
+  if (env.NATHAN_ADMIN_ORIGIN !== undefined || env.NATHAN_APP_ID !== undefined || env.NATHAN_APP_ORIGIN !== undefined)
+    return marker === normalized;
+  if (marker !== undefined && marker !== normalized) return false;
+  return (env.NATHAN_ADMIN_EMAILS ?? "").split(",").some(entry => entry.trim().toLowerCase() === normalized);
 }

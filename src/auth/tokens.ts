@@ -13,7 +13,7 @@
  * Identity Studio operations here (POST /studio/api/tokens) are admin-only (checked by the caller),
  * same-origin, size-limited and audited.
  */
-import type { AuthEnv } from "./env";
+import { mayUseAdminSurface, type AuthEnv } from "./env";
 import { APIError } from "better-auth/api";
 import type { SchemaClient } from "@better-auth/oauth-provider";
 import { recordAppRefreshSession } from "./app-rp-session";
@@ -132,6 +132,51 @@ export async function guardAuthorizationScopes(env: AuthEnv, ctx: any, providerS
   throw new APIError("BAD_REQUEST", { error: "invalid_scope",
     error_description: (requested ? "" : "Name the scopes you need: the default includes " + API_SCOPE + ". ") +
       API_SCOPE + " is only for client credentials and administrator-marked agent clients" });
+}
+
+/** Nathan's admin MCP scopes (resource `<issuer>/mcp`). */
+export const ADMIN_MCP_SCOPES: readonly string[] = ["nathan:read", "nathan:admin"];
+
+function scopeList(value: unknown): string[] | null {
+  return typeof value === "string" ? value.split(" ").filter(Boolean) : null;
+}
+
+/**
+ * Better Auth `hooks.before` check for shared-issuer Access mode (NATHAN_ADMIN_ORIGIN set). Studio is
+ * refused on the public issuer, so its admin MCP must be too: without management ingress's verified
+ * email marker, no authorization, consent, consent update or token request may ask for the admin MCP
+ * scopes or name the admin MCP resource. An omitted `scope` on /oauth2/authorize counts as asking for
+ * the client's default scopes (or every provider scope). Without NATHAN_ADMIN_ORIGIN this is a no-op.
+ */
+export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, providerScopes: readonly string[]): Promise<void> {
+  if (mayUseAdminSurface(env)) return;
+  const path = ctx?.path;
+  if (!["/oauth2/authorize", "/oauth2/consent", "/oauth2/continue", "/oauth2/update-consent", "/oauth2/token"].includes(path)) return;
+  const source = (ctx.method === "POST" ? ctx.body : ctx.query) ?? {};
+  const mcpResource = new URL(env.NATHAN_ISSUER).origin + "/mcp";
+  const resources = [source.resource].flat().filter((value: unknown) => typeof value === "string");
+  let requested = scopeList(source.scope);
+  if (path === "/oauth2/update-consent") {
+    const scopes = source.update?.scopes;
+    requested = Array.isArray(scopes) ? scopes.filter((value: unknown) => typeof value === "string") : null;
+  }
+  if (!requested && typeof source.oauth_query === "string") {
+    const query = new URLSearchParams(source.oauth_query);
+    requested = scopeList(query.get("scope"));
+    resources.push(...query.getAll("resource"));
+  }
+  if (!requested && path === "/oauth2/authorize") {
+    const clientId = source.client_id;
+    if (typeof clientId !== "string" || !clientId) return; // Better Auth refuses the request itself.
+    const row = await env.DB.prepare('SELECT "scopes" AS scopes FROM "oauthClient" WHERE "clientId"=? LIMIT 1').bind(clientId).first<any>();
+    if (!row) return;
+    let defaults: unknown = null;
+    try { defaults = row.scopes ? JSON.parse(row.scopes) : null; } catch { defaults = null; }
+    requested = Array.isArray(defaults) ? defaults : [...providerScopes];
+  }
+  if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !resources.includes(mcpResource)) return;
+  throw new APIError("BAD_REQUEST", { error: "invalid_scope",
+    error_description: "Nathan's admin MCP is only available through the administrator hostname" });
 }
 
 /** Better Auth stores string lists as JSON arrays; tolerate a space-separated value too. */
