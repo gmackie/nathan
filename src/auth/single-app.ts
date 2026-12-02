@@ -28,7 +28,8 @@ const limited = (): { ok: false; error: "rate_limited" } => ({ ok: false, error:
 
 const COOKIE = "__Host-nathan-email";
 
-function clientIp(value: unknown): string {
+/** A plausible IPv4/IPv6 literal, or "unknown". */
+export function clientIp(value: unknown): string {
   if (typeof value !== "string") return "unknown";
   const ip = value.trim();
   if (!ip || ip.length > 64 || !/^[0-9a-fA-F:.]+$/.test(ip)) return "unknown";
