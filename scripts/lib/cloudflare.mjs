@@ -130,6 +130,32 @@ export class CloudflareClient {
     if (!this.accountId) throw Error("Account ID required");
     return this.request("/accounts/" + this.accountId + "/d1/database", { method: "POST", body: { name } });
   }
+  /** NATH-23: bindings and settings of an existing Worker (variables and binding targets, never secret values). */
+  async workerSettings(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/settings");
+  }
+  async workerSubdomain(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/subdomain");
+  }
+  async disableWorkerSubdomain(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/subdomain",
+      { method: "POST", body: { enabled: false, previews_enabled: false } });
+  }
+  async zoneWorkerRoutes(zoneId) {
+    if (!/^[a-f0-9]{32}$/.test(zoneId)) throw Error("Invalid Cloudflare zone ID");
+    const rows = await this.request("/zones/" + zoneId + "/workers/routes");
+    if (!Array.isArray(rows)) throw Error("Unexpected Worker route inventory");
+    return rows;
+  }
+  /** Attaches one exact hostname. Callers must have proven the hostname free or already theirs. */
+  async attachWorkerDomain({ hostname, zoneId, service }) {
+    if (!/^[a-f0-9]{32}$/.test(zoneId) || !/^[a-z0-9-]{1,63}$/.test(service)) throw Error("Invalid custom domain request");
+    return this.request("/accounts/" + this.accountId + "/workers/domains", { method: "PUT",
+      body: { hostname, zone_id: zoneId, service, environment: "production", enabled: true, previews_enabled: false } });
+  }
 }
 export function zoneForHostname(zones, hostname) {
   return zones.filter(z => hostname === z.name || hostname.endsWith("." + z.name))

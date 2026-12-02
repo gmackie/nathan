@@ -514,3 +514,69 @@ test("parent consent requires the enrolled local owner and fresh verification ev
   t.env.NATHAN_BOOTSTRAP_REQUIRED = "false";
   assert.equal((await call(t, path, { session: "admin" })).status, 403);
 });
+
+// NATH-23: an app client on a child starts disabled and its secret is returned only once it is.
+function betterAuthLikeCreate(t, { stripMetadata = false } = {}) {
+  t.auth.api.adminCreateOAuthClient = async ({ body }) => {
+    const client_id = "client-" + (t.created.length + 1);
+    const metadata = stripMetadata || body.metadata === undefined ? null : JSON.stringify(body.metadata);
+    t.run('INSERT INTO "oauthClient"("id","clientId","name","redirectUris","disabled","userId","metadata","createdAt") VALUES (?,?,?,?,NULL,?,?,?)',
+      client_id, client_id, body.client_name, JSON.stringify(body.redirect_uris), ADMIN.id, metadata, String(t.created.length));
+    t.created.push(body);
+    return { client_id, client_secret: "secret-" + client_id };
+  };
+}
+
+test("startDisabled clients are disabled in the insert, linked to their reservation and audited", async () => {
+  const t = setup();
+  betterAuthLikeCreate(t);
+  const body = { name: "FabForge", kind: "external", redirectUri: "https://fab.example.test/api/auth/callback/nathan", startDisabled: true };
+  const r = await call(t, "/clients", { method: "POST", session: "admin", body });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.data.disabled, true);
+  assert.equal(r.json.data.client_secret, "secret-client-1");
+  assert.equal(t.db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').get("client-1").disabled, 1);
+  assert.deepEqual({ ...t.db.prepare("SELECT requested_by,redirect_uri,client_id FROM nathan_client_registrations").get() },
+    { requested_by: ADMIN.id, redirect_uri: body.redirectUri, client_id: "client-1" });
+  assert.equal(t.auditRows().filter(a => a.action === "client_create").map(a => a.outcome).join(","), "attempted,succeeded_disabled");
+  // The default is unchanged: without startDisabled a client is created as before.
+  const plain = await call(t, "/clients", { method: "POST", session: "admin", body: { ...body, startDisabled: undefined } });
+  assert.equal(plain.status, 200);
+  assert.notEqual(t.db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').get("client-2").disabled, 1);
+  assert.equal(t.created[1].metadata, undefined);
+  assert.equal((await call(t, "/clients", { method: "POST", session: "admin", body: { ...body, startDisabled: "yes" } })).status, 400);
+});
+
+test("a client the trigger did not disable is disabled for review and its secret withheld", async () => {
+  const t = setup();
+  betterAuthLikeCreate(t, { stripMetadata: true });
+  const body = { name: "Creator", kind: "external", redirectUri: "https://creator.example.test/api/auth/oauth2/callback/nathan", startDisabled: true };
+  const r = await call(t, "/clients", { method: "POST", session: "admin", body });
+  assert.equal(r.status, 409);
+  assert.doesNotMatch(JSON.stringify(r.json), /secret-client-1/);
+  assert.equal(t.db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').get("client-1").disabled, 1);
+  assert.equal(t.db.prepare("SELECT client_id FROM nathan_client_registrations").get().client_id, null);
+  assert.deepEqual(t.auditRows().filter(a => a.action === "client_create").map(a => a.outcome), ["attempted", "failed"]);
+});
+
+test("the fleet registry lists only this parent's children and follows the fleet access rule", async () => {
+  const t = setup();
+  const parent = ISSUER + "/api/auth";
+  t.run(`INSERT INTO nathan_fleet_instances(child_issuer,parent_issuer,app,stage,hostname,ownership,registered_by)
+    VALUES ('https://id.fab.example.test/api/auth',?,'fab','production','id.fab.example.test','owned','cli:test')`, parent);
+  t.run(`INSERT INTO nathan_fleet_instances(child_issuer,parent_issuer,app,stage,hostname,ownership,registered_by)
+    VALUES ('https://id.other.example.test/api/auth','https://elsewhere.example.test/api/auth','other','production','id.other.example.test','owned','cli:test')`);
+  assert.equal((await call(t, "/fleet/instances", { session: "admin" })).status, 403);
+  t.env.NATHAN_FLEET_PARENT = "true";
+  t.env[managementEmail] = ADMIN.email;
+  const r = await call(t, "/fleet/instances", { session: "admin" });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.deepEqual(r.json.data.instances.map(i => i.hostname), ["id.fab.example.test"]);
+  assert.equal(r.json.data.instances[0].ownership, "owned");
+  assert.equal((await call(t, "/fleet/instances", { session: "user" })).status, 403);
+  // The schema refuses a mismatched hostname and a self-registration.
+  assert.throws(() => t.run(`INSERT INTO nathan_fleet_instances(child_issuer,parent_issuer,app,stage,hostname,ownership,registered_by)
+    VALUES ('https://id.x.example.test/api/auth',?,'x','production','id.y.example.test','owned','cli')`, parent));
+  assert.throws(() => t.run(`INSERT INTO nathan_fleet_instances(child_issuer,parent_issuer,app,stage,hostname,ownership,registered_by)
+    VALUES (?,?,'self','production','login.example.test','owned','cli')`, parent, parent));
+});
