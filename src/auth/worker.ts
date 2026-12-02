@@ -621,8 +621,9 @@ export default {
 /**
  * RPC callers can set their own headers, so a peer's request uses the shared unknown-address rate
  * bucket. A host Worker that serves Nathan on its own public origin (NATH-58) opts in with the
- * binding prop `forwardsClientIp: true`, which only its deploy config can set: Cloudflare's edge
- * overwrites CF-Connecting-IP on that origin, so the forwarded address is the browser's.
+ * binding prop `forwardsClientIp: true`, which only a binding's deploy config can set. Cloudflare's
+ * edge sets CF-Connecting-IP for internet requests to that origin. A subrequest from another Worker
+ * in the same zone can choose it, so this keeps rate limits per browser but is not an identity.
  */
 function peerRequest(request: Request, props: unknown): Request {
   const headers = new Headers(request.headers);

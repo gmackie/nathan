@@ -169,9 +169,14 @@ test("a host serving Nathan on its own origin forwards the browser address only 
   assert.equal(await bucket("192.0.2.44"), 1);
   assert.equal(await bucket("198.51.100.9"), 0);
   // A malformed address falls back to the shared bucket rather than a caller-chosen key.
-  response = await register(edge, "not-an-ip");
+  for (const malformed of ["not-an-ip", "::::", "ffff", "999.1.1.1"]) {
+    response = await register(edge, malformed);
+    assert.equal(response.status, 201, await response.text());
+    assert.equal(await bucket(malformed), 0, malformed);
+  }
+  response = await register(edge, "2001:db8::7");
   assert.equal(response.status, 201, await response.text());
-  assert.equal(await bucket("not-an-ip"), 0);
+  assert.equal(await bucket("2001:db8::7"), 1);
   const before = await bucket("unknown");
   response = await register(await mf.getWorker("standalone-peer"), "192.0.2.45");
   assert.equal(response.status, 201, await response.text());
