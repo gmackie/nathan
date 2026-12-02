@@ -1,0 +1,139 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MCP client registration</title>
+<style>
+  /* Consume T3 tokens; never override them. Fallbacks support local viewing. */
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--foreground, #202124); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); }
+  main { width: 100%; min-width: 0; }
+  h1 { font-size: 1.2rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+  h3 { font-size: .9rem; margin: 0 0 .25rem; }
+  p { max-width: 75ch; margin: .5rem 0; }
+  a { color: var(--accent-surface-foreground, #2458ac); }
+  .meta, .muted { color: var(--muted-foreground, #606773); }
+  :focus-visible { outline: 2px solid var(--ring, #2458ac); outline-offset: 3px; }
+  code, pre { font-family: var(--font-mono, Menlo, Consolas, monospace); background: var(--code-background, #f1f3f5); color: var(--code-foreground, #202124); }
+  pre, .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; vertical-align: top; padding: .5rem; border-bottom: 1px solid var(--border, #d8dce2); }
+  svg { max-width: 100%; }
+
+  /* Chips: status and badges */
+  .badge, .chip { display: inline-block; border-radius: 999px; padding: .1rem .5rem; font-size: .72rem; font-weight: 600; white-space: nowrap; }
+  .badge { background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #2458ac); }
+  .chip.done { background: color-mix(in srgb, var(--success, #1e8e3e) 18%, transparent); color: var(--success, #1e8e3e); }
+  .chip.active { background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #2458ac); }
+  .chip.todo { background: var(--muted, #f1f3f5); color: var(--muted-foreground, #606773); }
+  .chip.risk { background: var(--warning-surface, #fff4d6); color: var(--warning-foreground, #7a5200); }
+
+  /* Recommendation callout */
+  .callout { border-left: 3px solid var(--accent, #2458ac); background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #1a2b4d); border-radius: 0 var(--radius, .625rem) var(--radius, .625rem) 0; padding: .65rem .85rem; margin: .75rem 0; }
+
+  /* Option cards */
+  .options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: .75rem; }
+  .card { border: 1px solid var(--border, #d8dce2); border-radius: var(--radius, .625rem); background: var(--card, #f7f8fa); color: var(--card-foreground, #202124); padding: .75rem; }
+  .card.recommended { border-color: var(--accent, #2458ac); box-shadow: 0 0 0 1px var(--accent, #2458ac); }
+  .card ul { margin: .4rem 0 0; padding-left: 1.1rem; }
+
+  /* Progress bar */
+  .progress { display: flex; gap: 3px; height: 8px; margin: .5rem 0 1rem; }
+  .progress span { flex: 1; border-radius: 3px; background: var(--muted, #e6e8eb); transform-origin: left; }
+  .progress span.done { background: var(--success, #1e8e3e); }
+  .progress span.active { background: var(--accent, #2458ac); }
+
+  /* Phase timeline */
+  .timeline { list-style: none; margin: 0; padding: 0; position: relative; }
+  .timeline::before { content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 2px; background: var(--border, #d8dce2); }
+  .timeline li { position: relative; padding: 0 0 1rem 1.75rem; }
+  .timeline li::before { content: ""; position: absolute; left: 0; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--background, #fff); border: 2px solid var(--border, #d8dce2); }
+  .timeline li.done::before { background: var(--success, #1e8e3e); border-color: var(--success, #1e8e3e); }
+  .timeline li.active::before { background: var(--accent, #2458ac); border-color: var(--accent, #2458ac); }
+  .timeline .head { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; }
+
+  details { border: 1px solid var(--border, #d8dce2); border-radius: var(--radius, .625rem); background: var(--card, #f7f8fa); padding: .6rem .75rem; margin: .75rem 0; }
+  summary { cursor: pointer; font-weight: 600; }
+
+  /* Motion: explains order and state; disabled for reduced-motion readers.
+     Elements use --i for stagger; fill-mode both keeps the end state visible. */
+  @media (prefers-reduced-motion: no-preference) {
+    .reveal { animation: rise .45s cubic-bezier(.2,.7,.3,1) both; animation-delay: calc(var(--i, 0) * 70ms); }
+    .progress span { animation: grow .5s ease-out both; animation-delay: calc(300ms + var(--i, 0) * 60ms); }
+    .timeline li.active::before { animation: pulse 1.8s ease-in-out infinite; }
+    @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+    @keyframes grow { from { transform: scaleX(0); } }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent, #2458ac) 25%, transparent); } }
+  }
+</style>
+</head><body>
+<main>
+  <h1 class="reveal">MCP client registration with sealed secret delivery <span class="badge">Draft</span></h1>
+  <p class="meta reveal" style="--i:1">2026-12-01 · nathan @ feat/NATH-57-mcp-client-registration · NATH-57 (for NATH-23, LVLFG-78)</p>
+
+  <div class="callout reveal" style="--i:2"><strong>Recommendation:</strong> add confirmed MCP write tools that drive Better Auth's own client endpoints as the administrator's live session. Have the server encrypt each new or rotated secret to a one-time public key the caller supplies (a P-256 ECDH-ES JWE) and hold the ciphertext for a single pickup. A local <code>nathan.mjs client deliver</code> decrypts it and pipes it into <code>forge secret set --stdin</code>, using the same piping as <code>child deliver</code> in nathan#48. No secret appears in any tool result, and Nathan never holds a ForgeGraph credential.</div>
+
+  <h2 class="reveal" style="--i:3">Delivery options</h2>
+  <div class="options">
+    <section class="card recommended reveal" style="--i:4"><h3>A. Sealed handoff <span class="badge">Recommended</span></h3><ul>
+      <li>The tool result carries only <code>clientId</code>, a handoff ID and a key thumbprint.</li>
+      <li>The ciphertext is useless without the private key, which stays in a local 0600 file. The pickup is one-time and expires after 10 minutes.</li>
+      <li>Works for any target (ForgeGraph, Wrangler, a file), and the IdP gets no new outbound credential.</li>
+      <li>Cost: three steps (key, tool call, deliver), and <code>forge</code> must be available locally.</li></ul></section>
+    <section class="card reveal" style="--i:5"><h3>B. Nathan writes ForgeGraph secrets</h3><ul>
+      <li>One step for the agent.</li>
+      <li>The IdP Worker would need a ForgeGraph token that can write secrets across apps, so an IdP compromise could tamper with other apps' secrets.</li>
+      <li>It ties the open-source kit to ForgeGraph. Possible later as a sink behind the same handoff.</li></ul></section>
+  </div>
+
+  <h2 class="reveal" style="--i:6">Flow</h2>
+  <figure class="reveal" style="--i:7;margin:0">
+  <svg viewBox="0 0 700 250" role="img" aria-label="Sequence: agent CLI makes a key; agent calls MCP register with the public key; Nathan creates a disabled client, seals the secret and stores the handoff; agent runs deliver, which picks up, decrypts and calls forge secret set">
+    <style>.l{stroke:var(--border,#ccc);stroke-width:2}.t{fill:var(--foreground,#222);font:12px var(--font-sans,sans-serif)}.h{font-weight:600}.a{stroke:var(--primary,#2458ac);stroke-width:2;fill:none;marker-end:url(#m)}</style>
+    <defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--primary,#2458ac)"/></marker></defs>
+    <text class="t h" x="40" y="18">Agent CLI</text><text class="t h" x="250" y="18">Agent (MCP)</text><text class="t h" x="440" y="18">Nathan /mcp</text><text class="t h" x="600" y="18">ForgeGraph</text>
+    <line class="l" x1="70" y1="26" x2="70" y2="245"/><line class="l" x1="280" y1="26" x2="280" y2="245"/><line class="l" x1="470" y1="26" x2="470" y2="245"/><line class="l" x1="630" y1="26" x2="630" y2="245"/>
+    <path class="a" d="M70 50H276"/><text class="t" x="80" y="44">client key → public JWK (private 0600)</text>
+    <path class="a" d="M280 90H466"/><text class="t" x="290" y="84">register {app, stage, sealTo, confirm}</text>
+    <text class="t" x="478" y="110">create disabled, seal, park</text>
+    <path class="a" d="M470 135H284"/><text class="t" x="290" y="129">{clientId, handoff, thumbprint}</text>
+    <path class="a" d="M70 175H466"/><text class="t" x="80" y="169">deliver --handoff: one-time pickup of JWE</text>
+    <path class="a" d="M70 220H626"/><text class="t" x="80" y="214">decrypt locally → forge secret set --stdin (×3)</text>
+  </svg></figure>
+
+  <h2 class="reveal" style="--i:8">Tools</h2>
+  <div class="table-scroll reveal" style="--i:9"><table>
+    <thead><tr><th>Tool</th><th>Confirm string</th><th>Returns</th></tr></thead>
+    <tbody>
+      <tr><td><code>nathan_client_register</code></td><td><code>CONFIRM REGISTER app/stage</code></td><td>clientId, disabled, created, handoff (no secret). A retry with the same app/stage returns the existing client.</td></tr>
+      <tr><td><code>nathan_client_update_redirects</code></td><td><code>CONFIRM REDIRECTS clientId</code></td><td>The new redirect list</td></tr>
+      <tr><td><code>nathan_client_rotate_secret</code></td><td><code>CONFIRM ROTATE clientId</code></td><td>A new handoff (no secret)</td></tr>
+      <tr><td><code>nathan_client_set_disabled</code> (existing)</td><td><code>CONFIRM ENABLE|DISABLE clientId</code></td><td>The new state</td></tr>
+      <tr><td><code>nathan_client_delete</code></td><td><code>CONFIRM DELETE clientId</code></td><td>deleted: true; the tokens and consents go with it (cascade)</td></tr>
+    </tbody></table></div>
+
+  <h2 class="reveal" style="--i:10">Security decisions</h2>
+  <details open><summary>How an MCP caller proves owner or admin rights</summary><p>The existing gate stays unchanged: <code>NATHAN_MCP_WRITE_ENABLED=true</code>, a JWT for the <code>/mcp</code> resource with the <code>nathan:admin</code> scope (5-minute expiry), and an account that is not banned and is a verified allowlisted admin. The token's <code>sid</code> must name a live session of that admin, and admin assurance must pass, which includes passkey or TOTP step-up within 15 minutes when the policy requires it. On top of that, every write needs its own exact confirm string. Better Auth is then called with a server-side session cookie for that same <code>sid</code>, so its <code>clientPrivileges</code> check runs a second time.</p></details>
+  <details><summary>Redirect rules</summary><p>1 to 5 URIs, each an exact absolute URL. HTTPS is required, except <code>http://127.0.0.1</code> or <code>http://[::1]</code> on public (PKCE) clients. Not allowed: <code>localhost</code>, <code>*</code> or <code>%2a</code>, fragments, userinfo, whitespace, or a URL that changes when normalized. Hosts on the issuer's own hostname are refused. Hosts inside a verified domain realm are routed to the realm registration flow.</p></details>
+  <details><summary>Owner approval trade-off</summary><p>Clients start <strong>disabled</strong>, which matches realm clients and the Start-disabled default in #48. Enabling is a separate confirmed write, through MCP or Studio. There is no extra approve-in-Studio step, because the step-up-bound admin session already is a human approval within the last 15 minutes. Requiring Studio would bring back the manual step this work removes. The cost is that an agent holding a fresh admin token can bring a client online without anyone seeing it. Mitigations: an audit row for every attempt, exact redirects only, and the disabled-first two-phase flow.</p></details>
+  <details><summary>Secret handling</summary><p>The plaintext secret exists only in Worker memory between creation and sealing. <code>nathan_mcp_handoffs</code> stores the JWE, its thumbprint, an expiry (600 s) and nothing else. Pickup is <code>DELETE … RETURNING</code>, so it works once. Error messages never include the secret. A test serializes every tool response and checks that the secret is absent.</p></details>
+
+  <h2 class="reveal" style="--i:11">Phases</h2>
+  <ol class="timeline">
+    <li class="active reveal" style="--i:12"><div class="head"><h3>1. Server tools</h3><span class="chip active">In progress</span></div>
+      <details><summary>Tasks</summary><div class="table-scroll"><table><thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead><tbody>
+        <tr><td>Tool schemas, confirm strings, redirect validator</td><td><code>src/mcp/protocol.mjs</code>, <code>src/mcp/clients.mjs</code></td><td><code>tests/mcp-clients.test.mjs</code></td><td><span class="chip todo">Todo</span></td></tr>
+        <tr><td>Handlers, sealing, idempotency, audit</td><td><code>src/auth/mcp-clients.ts</code>, <code>src/auth/mcp.ts</code></td><td>Unit tests with a fake D1 and auth</td><td><span class="chip todo">Todo</span></td></tr>
+        <tr><td>Handoff and registration tables, pickup route</td><td><code>migrations/0035_mcp_client_handoffs.sql</code>, <code>src/auth/worker.ts</code></td><td>Schema test, pickup test</td><td><span class="chip todo">Todo</span></td></tr>
+      </tbody></table></div></details></li>
+    <li class="reveal" style="--i:13"><div class="head"><h3>2. CLI key and deliver</h3><span class="chip todo">Todo</span></div><p class="muted"><code>nathan.mjs client key|deliver</code> uses <code>scripts/lib/forge-secrets.mjs</code>, which #48 can reuse after it rebases. Tests cover decryption, issuer and stage binding, and forge piping with no output.</p></li>
+    <li class="reveal" style="--i:14"><div class="head"><h3>3. Docs, review, PR</h3><span class="chip todo">Todo</span></div><p class="muted"><code>docs/mcp.md</code> and the threat model, an independent security review, and a draft PR linked to NATH-57.</p></li>
+    <li class="reveal" style="--i:15"><div class="head"><h3>4. id.gmac.io rollout</h3><span class="chip todo">Todo</span></div><p class="muted">Migrate and deploy, then turn on <code>NATHAN_MCP_WRITE_ENABLED</code>. Register the two LevelForge clients and deliver to staging and production. Hand the calls to the LVLFG-78 thread.</p></li>
+  </ol>
+
+  <h2 class="reveal" style="--i:16">Risks</h2>
+  <p><span class="chip risk">Medium</span> Driving Better Auth with a cookie forged on the server. <span class="muted">Mitigation: the cookie is built only for the token's live, assurance-checked <code>sid</code>, inside the Worker, and is never returned.</span></p>
+  <p><span class="chip risk">Medium</span> Rotation and deletion bypass Better Auth's owner-only endpoints, which refuse admins who did not create the client. <span class="muted">Mitigation: hash the secret with the same SHA-256 base64url scheme, test that it matches Better Auth's token-endpoint verification at runtime, and rely on foreign-key cascades on delete.</span></p>
+  <p><span class="chip risk">Low</span> The secret is lost if delivery fails after registration. <span class="muted">Mitigation: rotate. A retried register returns <code>created:false</code> and points to rotation.</span></p>
+
+  <h2>Open questions</h2>
+  <p>Deploying to id.gmac.io and turning on <code>NATHAN_MCP_WRITE_ENABLED</code> is a production change that needs the owner's approval. The LevelForge thread also needs an MCP client with <code>nathan:admin</code> and a passkey step-up by the owner.</p>
+</main>
+</body></html>

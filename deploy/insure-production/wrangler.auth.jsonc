@@ -1,6 +1,8 @@
-// Insure's dedicated production identity Worker at insure-id.gmac.io (NATH-50), deployed through ForgeGraph
-// (app "insure-id", stage "production"). AUTH_MODE=single-app (NATH-52): Insure draws sign-in and calls this
-// worker over a service binding. This hostname stays the instance's IdP management UI.
+// Insure's dedicated production identity Worker (NATH-50), deployed through ForgeGraph (app "insure-id",
+// stage "production"). It has no hostname of its own (NATH-58): insure-web serves it on insure.gmac.io,
+// handing Nathan's routes (/api/auth, /studio, /sign-in, ...) to the NathanService entrypoint over a service
+// binding (INSU-13), so the issuer, cookies and passkey RP ID are insure.gmac.io. AUTH_MODE=single-app
+// (NATH-52): Insure draws end-user sign-in and calls NathanVerifier over a second binding.
 // Not a template for customer installs. Secrets (BETTER_AUTH_SECRET, NATHAN_CONFIG_KEY,
 // NATHAN_ADMIN_EMAILS, RESEND_API_KEY, EMAIL_FROM) come from ForgeGraph's production secret store for
 // insure-id and are uploaded with the Worker; none are written here.
@@ -26,7 +28,7 @@
     }
   ],
   "vars": {
-    "NATHAN_ISSUER": "https://insure-id.gmac.io",
+    "NATHAN_ISSUER": "https://insure.gmac.io",
     "NATHAN_SECURITY_PROFILE": "business",
     "NATHAN_BOOTSTRAP_REQUIRED": "true",
     "NATHAN_INSTALL_ACTIVE": "true",
@@ -39,7 +41,6 @@
     "NATHAN_ADMIN_STEPUP_REQUIRED": "true",
     "NATHAN_INSTANCE_NAME": "insure"
   },
-  "routes": [{ "pattern": "insure-id.gmac.io", "custom_domain": true }],
   "triggers": { "crons": ["17 5 * * *"] },
   "durable_objects": {
     "bindings": [{ "name": "SCIM_DIRECTORY", "class_name": "NathanScimDirectory" }]
