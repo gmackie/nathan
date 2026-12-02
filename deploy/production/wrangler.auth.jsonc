@@ -29,7 +29,9 @@
     "NATHAN_ADMIN_STEPUP_METHOD": "passkey-or-totp",
     "NATHAN_BOOTSTRAP_REQUIRED": "true",
     "NATHAN_INSTALL_ACTIVE": "true",
-    "NATHAN_MCP_WRITE_ENABLED": "false",
+    // NATH-57: agents register fleet app clients over MCP (docs/mcp.md, "Registering app clients").
+    // Writes still need nathan:admin, a live stepped-up owner session and a confirm string per call.
+    "NATHAN_MCP_WRITE_ENABLED": "true",
     "NATHAN_REALM_APEX": "",
     "ENABLE_PASSWORD": "false",
     "ENABLE_EMAIL_OTP": "false",

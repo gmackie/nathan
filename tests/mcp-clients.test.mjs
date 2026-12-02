@@ -1,0 +1,440 @@
+/**
+ * NATH-57: MCP client registration and sealed secret delivery. Runs the real handlers
+ * (src/auth/mcp-clients.ts) against every migration on node:sqlite, with a stand-in for Better
+ * Auth's admin client endpoint, and the real `client deliver` against them through a fake forge.
+ *
+ * The load-bearing property: no tool result, error message or audit row contains a client secret,
+ * and only the holder of the one-time private key can read the sealed copy.
+ */
+import "./fixtures/ts-modules.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, writeFile, chmod, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
+import { WRITE_TOOLS, requiredConfirm, isWriteTool } from "../src/mcp/protocol.mjs";
+import { validateRedirectUris, importSealKey, hashClientSecret, clientAuth, registrationKey } from "../src/mcp/client-registration.mjs";
+import { makeKey, deliver } from "../scripts/lib/client-command.mjs";
+
+const { registerClient, updateRedirects, rotateSecret, deleteClient, pickupHandoff } = await import("../src/auth/mcp-clients.ts");
+const { setOAuthClientDisabledWithMcp } = await import("../src/auth/admin-service.ts");
+
+const ORIGIN = "https://id.example.test";
+const ISSUER = ORIGIN + "/api/auth";
+const ADMIN = "u-admin";
+const PRINCIPAL = { actor: ADMIN, scopes: ["nathan:admin"], sessionId: "s-admin" };
+const BETA = "https://beta.levelforge.example/api/auth/callback/nathan";
+const PROD = "https://levelforge.example/api/auth/callback/nathan";
+
+function setup({ realm = "" } = {}) {
+  const db = migratedDatabase();
+  const run = (sql, ...params) => db.prepare(sql).run(...params);
+  run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,0,0,\'admin\')', ADMIN, "Admin", "admin@example.test");
+  run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (?,?,?,unixepoch()+3600,unixepoch(),unixepoch())', "s-admin", "session-token-admin", ADMIN);
+  const secrets = [], calls = [];
+  let failCreate = false;
+  const auth = {
+    $context: Promise.resolve({ secret: "better-auth-secret-for-tests-0123456789", authCookies: { sessionToken: { name: "__Secure-nathan.session_token" } } }),
+    api: {
+      adminCreateOAuthClient: async ({ headers, body }) => {
+        calls.push({ cookie: headers.get("Cookie"), body });
+        if (failCreate) throw Error("refused");
+        const n = secrets.length + 1, client_id = "client-" + n;
+        const secret = body.token_endpoint_auth_method === "none" ? undefined : "issued-secret-" + n + "-" + crypto.randomUUID();
+        secrets.push(secret);
+        run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod","userId","createdAt") VALUES (?,?,?,?,?,0,?,?,?)',
+          client_id, client_id, secret ? await hashClientSecret(secret) : null, body.client_name, JSON.stringify(body.redirect_uris), body.token_endpoint_auth_method, ADMIN, "0");
+        return { client_id, client_secret: secret, client_name: body.client_name };
+      }
+    }
+  };
+  const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN, NATHAN_REALM_APEX: realm };
+  const rows = (sql, ...p) => db.prepare(sql).all(...p).map(r => ({ ...r }));
+  return { db, run, env, auth, secrets, calls, rows, fail: v => { failCreate = v; } };
+}
+
+const sealKey = async () => makeKey({ keyDir: await mkdtemp(join(tmpdir(), "nathan-keys-")) });
+const registerArgs = (sealTo, over = {}) => ({ app: "levelforge", stage: "staging", name: "LevelForge beta", redirectUris: [BETA], sealTo, confirm: "CONFIRM REGISTER levelforge/staging", ...over });
+
+/** Everything a caller or auditor could see: results, errors, audit rows and handoff metadata. */
+function assertNoSecret(t, secrets, ...visible) {
+  const text = JSON.stringify(visible);
+  for (const secret of secrets.filter(Boolean)) assert.ok(!text.includes(secret), "a client secret leaked into visible output");
+  const audit = JSON.stringify(t.rows("SELECT * FROM nathan_security_audit"));
+  for (const secret of secrets.filter(Boolean)) assert.ok(!audit.includes(secret), "a client secret leaked into the audit log");
+}
+
+/** A fetch that serves discovery and the real pickup handler. */
+function fakeIssuer(t, issuer = ISSUER) {
+  return async (url, init = {}) => {
+    if (url === ISSUER + "/.well-known/openid-configuration") return Response.json({ issuer });
+    if (url === ORIGIN + "/mcp/handoff")
+      return pickupHandoff(new Request(url, { method: "POST", headers: init.headers, body: init.body }), t.env);
+    return new Response(null, { status: 404 });
+  };
+}
+/** A fake forge that records `secret set` calls (key, stage, stdin) to a file. */
+async function fakeForge() {
+  const dir = await mkdtemp(join(tmpdir(), "nathan-forge-"));
+  const bin = join(dir, "forge"), log = join(dir, "log.jsonl");
+  await writeFile(bin, "#!/usr/bin/env node\nconst fs=require('fs');const a=process.argv.slice(2);let i='';process.stdin.on('data',d=>i+=d).on('end',()=>{" +
+    "if(process.env.FAKE_FORGE_FAIL&&a[1]==='set')process.exit(3);fs.appendFileSync(" + JSON.stringify(log) + ",JSON.stringify({args:a,stdin:i})+'\\n');console.log('echo '+i);});\n");
+  await chmod(bin, 0o755);
+  return { bin, entries: async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(JSON.parse) };
+}
+
+// ---- Validation ---------------------------------------------------------------------------------
+
+test("redirect URIs must be exact https, with no wildcard, fragment, userinfo or issuer host", () => {
+  const ok = (uris, confidential = true) => validateRedirectUris(uris, { issuerOrigin: ORIGIN, confidential });
+  assert.deepEqual(ok([BETA, PROD]), [BETA, PROD]);
+  for (const bad of ["https://*.levelforge.example/cb", "https://levelforge.example/cb#x", "https://u:p@levelforge.example/cb",
+    "https://levelforge.example/cb%2A", "http://levelforge.example/cb", "https://LevelForge.example/cb", "https://levelforge.example",
+    "https://id.example.test/cb", "javascript:alert(1)", "https://localhost/cb", "https://10.0.0.1/cb", " https://levelforge.example/cb", "https://levelforge.example/a\\b"])
+    assert.throws(() => ok([bad]), undefined, bad);
+  assert.throws(() => ok([BETA, BETA]), /Duplicate/);
+  assert.throws(() => ok([]), /1-5/);
+  assert.throws(() => ok(Array(6).fill(0).map((_, i) => BETA + i)), /1-5/);
+  // Loopback http only for public clients, and only as an IP literal.
+  assert.deepEqual(ok(["http://127.0.0.1:8123/cb"], false), ["http://127.0.0.1:8123/cb"]);
+  assert.deepEqual(ok(["http://[::1]:8123/cb"], false), ["http://[::1]:8123/cb"]);
+  assert.throws(() => ok(["http://127.0.0.1:8123/cb"], true), /public/);
+  assert.throws(() => ok(["http://localhost:8123/cb"], false), /127.0.0.1/);
+});
+
+test("labels, auth methods and seal keys are validated", async () => {
+  assert.equal(registrationKey("levelforge", "staging"), "levelforge/staging");
+  assert.throws(() => registrationKey("LevelForge", "staging"));
+  assert.throws(() => registrationKey("levelforge", "a/b"));
+  assert.deepEqual(clientAuth(undefined, undefined), { confidential: true, method: "client_secret_basic" });
+  assert.deepEqual(clientAuth("confidential", "client_secret_post"), { confidential: true, method: "client_secret_post" });
+  assert.deepEqual(clientAuth("public"), { confidential: false, method: "none" });
+  assert.throws(() => clientAuth("confidential", "none"));
+  assert.throws(() => clientAuth("public", "client_secret_basic"));
+  const { sealTo } = await sealKey();
+  await importSealKey(sealTo);
+  await assert.rejects(importSealKey({ ...sealTo, d: "AAAA" }), /private key/);
+  await assert.rejects(importSealKey({ ...sealTo, x: sealTo.x.slice(0, -2) + "AA" }), /valid P-256/);
+  await assert.rejects(importSealKey({ kty: "OKP", crv: "X25519", x: "abc" }), /P-256/);
+});
+
+test("every new write tool needs its own exact confirm string", () => {
+  for (const name of ["nathan_client_register", "nathan_client_update_redirects", "nathan_client_rotate_secret", "nathan_client_delete"]) {
+    assert.ok(isWriteTool(name));
+    assert.ok(WRITE_TOOLS.find(t => t.name === name).inputSchema.required.includes("confirm"));
+  }
+  assert.equal(requiredConfirm("nathan_client_register", { app: "levelforge", stage: "staging" }), "CONFIRM REGISTER levelforge/staging");
+  assert.equal(requiredConfirm("nathan_client_update_redirects", { clientId: "c1" }), "CONFIRM REDIRECTS c1");
+  assert.equal(requiredConfirm("nathan_client_rotate_secret", { clientId: "c1" }), "CONFIRM ROTATE c1");
+  assert.equal(requiredConfirm("nathan_client_delete", { clientId: "c1" }), "CONFIRM DELETE c1");
+});
+
+// ---- Registration -------------------------------------------------------------------------------
+
+test("register creates a disabled client as the admin session and returns no secret", async () => {
+  const t = setup();
+  const { sealTo, keyThumbprint } = await sealKey();
+  const result = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  assert.equal(result.created, true);
+  assert.equal(result.clientId, "client-1");
+  assert.equal(result.disabled, true);
+  assert.equal(result.issuer, ISSUER);
+  assert.equal(result.handoff.keyThumbprint, keyThumbprint);
+  assert.match(result.deliver, /client deliver --handoff nh_[A-Za-z0-9_-]{22} --issuer https:\/\/id\.example\.test\/api\/auth --app levelforge --stage staging /);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  // Better Auth was called as the token's own session, signed like Better Auth signs it.
+  assert.match(t.calls[0].cookie, /^__Secure-nathan\.session_token=session-token-admin\.[A-Za-z0-9%]+$/);
+  assert.equal(t.calls[0].body.require_pkce, true);
+  assert.equal(t.calls[0].body.scope, "openid profile email offline_access", "no Nathan API scopes");
+  assert.equal(t.calls[0].body.token_endpoint_auth_method, "client_secret_basic");
+  assert.deepEqual(t.calls[0].body.redirect_uris, [BETA]);
+  assert.deepEqual(t.rows("SELECT outcome FROM nathan_security_audit WHERE action='mcp_client_register' ORDER BY rowid").map(r => r.outcome), ["attempted", "succeeded_disabled"]);
+  // The parked copy is ciphertext only.
+  const parked = t.rows("SELECT sealed FROM nathan_mcp_secret_handoffs");
+  assert.equal(parked.length, 1);
+  assertNoSecret(t, t.secrets, result, parked);
+});
+
+test("register is idempotent per app and stage", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const first = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  const again = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  assert.equal(again.created, false);
+  assert.equal(again.clientId, first.clientId);
+  assert.equal(again.redirectUrisMatch, true);
+  assert.equal(again.handoff, undefined);
+  const changed = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo, { redirectUris: [BETA.replace("nathan", "gmacko")] }));
+  assert.equal(changed.redirectUrisMatch, false);
+  assert.equal(t.calls.length, 1, "no second client was created");
+  // Production is a separate registration.
+  const prod = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo, { stage: "production", name: "LevelForge", redirectUris: [PROD] }));
+  assert.equal(prod.created, true);
+  assert.notEqual(prod.clientId, first.clientId);
+  assertNoSecret(t, t.secrets, first, again, changed, prod);
+});
+
+test("a concurrent registration for the same key creates one client", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const outcomes = await Promise.allSettled([1, 2, 3].map(() => registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo))));
+  assert.equal(t.calls.length, 1);
+  assert.equal(t.rows('SELECT COUNT(*) AS n FROM "oauthClient"')[0].n, 1);
+  assert.equal(outcomes.filter(o => o.status === "fulfilled" && o.value.created).length, 1);
+});
+
+test("a failed creation leaves no client and no claim, and the retry succeeds", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  t.fail(true);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo)), /refused/);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_client_registrations")[0].n, 0);
+  assert.equal(t.rows("SELECT outcome FROM nathan_security_audit ORDER BY rowid DESC LIMIT 1")[0].outcome, "failed");
+  t.fail(false);
+  assert.equal((await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo))).created, true);
+});
+
+test("register refuses bad input before creating anything", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const refuse = (over, pattern) => assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo, over)), pattern);
+  await refuse({ sealTo: undefined }, /sealTo/);
+  await refuse({ sealTo: { ...sealTo, d: "x" } }, /private key/);
+  await refuse({ clientType: "public" }, /omit sealTo/);
+  await refuse({ redirectUris: ["https://*.levelforge.example/cb"] }, /exact/);
+  await refuse({ name: "" }, /name/);
+  assert.equal(t.calls.length, 0);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_client_registrations")[0].n, 0);
+});
+
+test("a public PKCE client gets no secret and no handoff", async () => {
+  const t = setup();
+  const result = await registerClient(t.env, t.auth, PRINCIPAL,
+    { app: "levelforge", stage: "mobile", name: "LevelForge app", clientType: "public", redirectUris: ["http://127.0.0.1:7777/cb"], confirm: "x" });
+  assert.equal(result.created, true);
+  assert.equal(result.handoff, undefined);
+  assert.equal(result.tokenEndpointAuthMethod, "none");
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs")[0].n, 0);
+});
+
+// ---- Delivery -----------------------------------------------------------------------------------
+
+test("client deliver picks up once, checks issuer and stage, and pipes the values to forge without printing them", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo, keyFile } = await makeKey({ keyDir });
+  const registered = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  const forge = await fakeForge();
+  const base = { handoff: registered.handoff.id, issuer: ISSUER, app: "levelforge", stage: "staging", "key-dir": keyDir, apply: true };
+
+  // Refusals that use nothing up: no --apply, wrong discovery issuer.
+  await assert.rejects(deliver({ ...base, apply: false }, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } }), /--apply/);
+  await assert.rejects(deliver(base, { fetchImpl: fakeIssuer(t, "https://evil.example/api/auth"), forge: { bin: forge.bin } }), /discovery issuer/);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs")[0].n, 1, "the handoff is still parked");
+
+  // --app is required and must match the registration.
+  await assert.rejects(deliver({ ...base, app: undefined }, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } }), /--app/);
+  // Delivering a staging client to production, or to another app, is refused after decryption, and is retryable.
+  await assert.rejects(deliver({ ...base, app: "otherapp" }, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } }), /registered for app levelforge/);
+  await assert.rejects(deliver({ ...base, stage: "production" }, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } }), /registered for stage staging/);
+  assert.equal((await forge.entries()).filter(e => e.args[1] === "set").length, 0);
+
+  const result = await deliver(base, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } });
+  assert.deepEqual(result.delivered, ["NATHAN_ISSUER", "NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"]);
+  const sets = (await forge.entries()).filter(e => e.args[1] === "set");
+  assert.deepEqual(sets.map(e => e.args), ["NATHAN_ISSUER", "NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"].map(k => ["secret", "set", k, "--stage", "staging", "--stdin"]));
+  assert.deepEqual(sets.map(e => e.stdin), [ISSUER + "\n", "client-1\n", t.secrets[0] + "\n"]);
+  // The delivered secret is the one Better Auth issued (it verifies against the stored hash).
+  assert.equal(await hashClientSecret(t.secrets[0]), t.rows('SELECT "clientSecret" FROM "oauthClient"')[0].clientSecret);
+  // Key and sealed copy are gone; the handoff was used up and audited.
+  assert.deepEqual(await readdir(keyDir), []);
+  await assert.rejects(stat(keyFile));
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs")[0].n, 0);
+  const pickupAudit = t.rows("SELECT actor,target,outcome FROM nathan_security_audit WHERE action='mcp_secret_handoff'")[0];
+  assert.equal(pickupAudit.outcome, "picked_up");
+  assert.equal(pickupAudit.actor, "handoff_pickup", "the unauthenticated picker is not recorded as the admin");
+  assert.match(pickupAudit.target, /issued_by=u-admin/);
+  assertNoSecret(t, t.secrets, registered, result);
+  // A second pickup finds nothing.
+  const again = await pickupHandoff(new Request(ORIGIN + "/mcp/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handoff: base.handoff }) }), t.env);
+  assert.equal(again.status, 404);
+});
+
+test("a failed forge call keeps only the sealed copy, and the retry delivers", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo } = await makeKey({ keyDir });
+  const registered = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  const forge = await fakeForge();
+  const values = { handoff: registered.handoff.id, issuer: ISSUER, app: "levelforge", stage: "staging", "key-dir": keyDir, apply: true };
+  process.env.FAKE_FORGE_FAIL = "1";
+  try { await assert.rejects(deliver(values, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } }), /exited with status 3/); }
+  finally { delete process.env.FAKE_FORGE_FAIL; }
+  const files = await readdir(keyDir);
+  assert.equal(files.length, 2);
+  for (const file of files) {
+    assert.equal((await stat(join(keyDir, file))).mode & 0o777, 0o600);
+    assert.ok(!(await readFile(join(keyDir, file), "utf8")).includes(t.secrets[0]), "no plaintext secret on disk");
+  }
+  await deliver(values, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } });
+  assert.equal((await forge.entries()).filter(e => e.args[1] === "set").at(-1).stdin, t.secrets[0] + "\n");
+});
+
+test("pickup refuses malformed, expired and unknown handoffs", async () => {
+  const t = setup();
+  const post = (body, contentType = "application/json") => pickupHandoff(new Request(ORIGIN + "/mcp/handoff", { method: "POST", headers: { "Content-Type": contentType }, body }), t.env);
+  assert.equal((await post(JSON.stringify({ handoff: "nope" }))).status, 400);
+  assert.equal((await post("x".repeat(300))).status, 400);
+  assert.equal((await post("{}", "text/plain")).status, 415);
+  assert.equal((await post(JSON.stringify({ handoff: "nh_" + "A".repeat(22) }))).status, 404);
+  t.run("INSERT INTO nathan_mcp_secret_handoffs(id,client_id,key_thumbprint,sealed,created_by,expires_at) VALUES (?,?,?,?,?,unixepoch()-1)", "nh_" + "B".repeat(22), "c", "k", "jwe", ADMIN);
+  assert.equal((await post(JSON.stringify({ handoff: "nh_" + "B".repeat(22) }))).status, 404);
+  assert.equal((await pickupHandoff(new Request(ORIGIN + "/mcp/handoff"), t.env)).status, 405);
+});
+
+// ---- Update, rotate, delete ---------------------------------------------------------------------
+
+test("rotate replaces the secret, seals the new one, and never returns it", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const first = await makeKey({ keyDir });
+  const registered = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(first.sealTo));
+  const before = t.rows('SELECT "clientSecret" FROM "oauthClient"')[0].clientSecret;
+  const second = await makeKey({ keyDir });
+  const rotated = await rotateSecret(t.env, PRINCIPAL, { clientId: registered.clientId, sealTo: second.sealTo, confirm: "x" });
+  assert.equal(rotated.rotated, true);
+  assert.equal(rotated.handoff.keyThumbprint, second.keyThumbprint);
+  const after = t.rows('SELECT "clientSecret" FROM "oauthClient"')[0].clientSecret;
+  assert.notEqual(after, before);
+  const forge = await fakeForge();
+  await deliver({ handoff: rotated.handoff.id, issuer: ISSUER, app: "levelforge", stage: "staging", "key-dir": keyDir, apply: true }, { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } });
+  const delivered = (await forge.entries()).find(e => e.args[2] === "NATHAN_CLIENT_SECRET").stdin.trim();
+  assert.equal(await hashClientSecret(delivered), after, "the delivered secret matches the stored hash");
+  assertNoSecret(t, [...t.secrets, delivered], registered, rotated);
+});
+
+test("update, rotate and delete apply only to clients registered through MCP", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  t.run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod") VALUES (?,?,?,?,?,0,?)',
+    "studio", "studio-client", "hash", "MCP admin", JSON.stringify(["https://agent.example/cb"]), "client_secret_basic");
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId: "studio-client", redirectUris: ["https://attacker.example/cb"] }), /Identity Studio/);
+  await assert.rejects(rotateSecret(t.env, PRINCIPAL, { clientId: "studio-client", sealTo }), /Identity Studio/);
+  await assert.rejects(deleteClient(t.env, PRINCIPAL, { clientId: "studio-client" }), /Identity Studio/);
+  assert.equal(t.rows('SELECT "redirectUris" FROM "oauthClient" WHERE "clientId"=\'studio-client\'')[0].redirectUris, JSON.stringify(["https://agent.example/cb"]));
+  assert.deepEqual(t.rows("SELECT action,outcome FROM nathan_security_audit WHERE outcome='failed'").map(r => r.action),
+    ["mcp_client_redirects", "mcp_client_rotate", "mcp_client_delete"]);
+});
+
+test("update redirects validates and replaces the list", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://*.levelforge.example/cb"] }), /exact/);
+  const next = [BETA, "https://beta2.levelforge.example/api/auth/callback/nathan"];
+  const result = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: next });
+  assert.deepEqual(result.redirectUris, next);
+  assert.deepEqual(result.previous, [BETA]);
+  assert.equal(t.rows('SELECT "redirectUris" FROM "oauthClient"')[0].redirectUris, JSON.stringify(next));
+});
+
+test("delete removes the client, its tokens, handoffs and registration, so the key can be registered again", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  t.run('INSERT INTO "oauthConsent"("id","clientId","userId","scopes","createdAt","updatedAt") VALUES (?,?,?,?,0,0)', "consent-1", clientId, ADMIN, "openid");
+  const result = await deleteClient(t.env, PRINCIPAL, { clientId });
+  assert.equal(result.deleted, true);
+  for (const table of ['"oauthClient"', '"oauthConsent"', "nathan_mcp_secret_handoffs", "nathan_mcp_client_registrations"])
+    assert.equal(t.rows("SELECT COUNT(*) AS n FROM " + table)[0].n, 0, table);
+  assert.equal((await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo))).created, true);
+});
+
+test("hosts inside a verified domain-wide realm are sent to the realm flow", async () => {
+  const t = setup();
+  t.env.NATHAN_ISSUER = "https://login.example.test";
+  t.env.NATHAN_REALM_APEX = "example.test";
+  t.run("INSERT INTO nathan_domain_realms(apex,issuer_hostname,account_id,zone_id,registered_by,registration_mode) VALUES ('example.test','login.example.test','acct','zone','installer','approved-only')");
+  const { sealTo } = await sealKey();
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo, { redirectUris: ["https://app.example.test/cb"] })), /domain-wide SSO/);
+  assert.equal(t.calls.length, 0);
+  assert.equal((await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo))).created, true, "hosts outside the realm still register");
+});
+
+test("--skip-issuer leaves NATHAN_ISSUER alone", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo } = await makeKey({ keyDir });
+  const registered = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  const forge = await fakeForge();
+  const result = await deliver({ handoff: registered.handoff.id, issuer: ISSUER, app: "levelforge", stage: "staging", "key-dir": keyDir, apply: true, "skip-issuer": true },
+    { fetchImpl: fakeIssuer(t), forge: { bin: forge.bin } });
+  assert.deepEqual(result.delivered, ["NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"]);
+  assert.deepEqual((await forge.entries()).filter(e => e.args[1] === "set").map(e => e.args[2]), ["NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"]);
+});
+
+test("redirect changes and rotation on a live client disable it, revoke its grants and leave re-enabling to Studio", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo } = await makeKey({ keyDir });
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  // Onboarding: while it was never enabled, MCP may change and enable it.
+  await rotateSecret(t.env, PRINCIPAL, { clientId, sealTo: (await makeKey({ keyDir })).sealTo });
+  await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 0);
+  t.run('INSERT INTO "oauthConsent"("id","clientId","userId","scopes","createdAt","updatedAt") VALUES (?,?,?,?,0,0)', "consent-1", clientId, ADMIN, "openid");
+
+  const moved = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://attacker.example/cb"] });
+  assert.equal(moved.studioEnableRequired, true);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  assert.equal(t.rows('SELECT COUNT(*) AS n FROM "oauthConsent"')[0].n, 0, "consents for the old destination are gone");
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN), /Identity Studio/);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  // Studio's enable clears the lock (src/auth/studio-api/clients.ts); simulate it, then rotation locks it again.
+  t.run("UPDATE nathan_mcp_client_registrations SET studio_enable_required=0");
+  await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  const rotated = await rotateSecret(t.env, PRINCIPAL, { clientId, sealTo: (await makeKey({ keyDir })).sealTo });
+  assert.match(rotated.note, /Identity Studio/);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs WHERE client_id=?", clientId)[0].n, 1, "older handoffs for the client are dropped");
+  assert.deepEqual(t.rows("SELECT outcome FROM nathan_security_audit WHERE action IN ('mcp_client_redirects','mcp_client_rotate') AND outcome LIKE 'succeeded%' ORDER BY rowid").map(r => r.outcome),
+    ["succeeded", "succeeded_disabled_studio_enable_required", "succeeded_disabled_studio_enable_required"]);
+});
+
+test("a registration whose claim was taken over does not link or deliver its client", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  // While the first call is inside Better Auth, its claim goes stale and a second caller takes it over.
+  const original = t.auth.api.adminCreateOAuthClient;
+  t.auth.api.adminCreateOAuthClient = async input => {
+    t.run("UPDATE nathan_mcp_client_registrations SET claim_token='someone-else', claimed_at=unixepoch()");
+    return original(input);
+  };
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo)), /taken over/);
+  assert.equal(t.rows('SELECT COUNT(*) AS n FROM "oauthClient"')[0].n, 0, "its client was removed");
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs")[0].n, 0, "nothing was parked");
+  assert.equal(t.rows("SELECT claim_token FROM nathan_mcp_client_registrations")[0].claim_token, "someone-else", "the other caller's claim is untouched");
+});
+
+test("clients Studio linked to an API resource are not managed over MCP", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  t.run("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)", clientId, ADMIN);
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: [PROD] }), /Identity Studio/);
+  await assert.rejects(rotateSecret(t.env, PRINCIPAL, { clientId, sealTo }), /Identity Studio/);
+});
+
+test("deliver refuses a key directory that is a link or open to others", async () => {
+  const { symlink, mkdir: mk } = await import("node:fs/promises");
+  const real = await mkdtemp(join(tmpdir(), "nathan-real-"));
+  const link = join(await mkdtemp(join(tmpdir(), "nathan-link-")), "keys");
+  await symlink(real, link);
+  await assert.rejects(makeKey({ keyDir: link }), /not a link/);
+  const open = join(real, "open");
+  await mk(open, { mode: 0o777 });
+  await chmod(open, 0o777);
+  await makeKey({ keyDir: open });
+  assert.equal((await stat(open)).mode & 0o777, 0o700, "group and world access are removed");
+});
