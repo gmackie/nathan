@@ -282,7 +282,7 @@ function d1(db) {
 function storeEnv() {
   const db = new DatabaseSync(":memory:");
   for (const f of ["0002_better_auth.sql", "0003_security_audit.sql", "0006_control_plane.sql", "0012_social_providers.sql",
-    "0017_admission_provider_health.sql", "0033_nathan_upstream.sql"])
+    "0017_admission_provider_health.sql", "0037_nathan_upstream.sql"])
     db.exec(readFileSync("migrations/" + f, "utf8"));
   const events = [];
   const grants = new Set(["admin"]);
@@ -382,7 +382,7 @@ test("migration 0033 keeps provider rows and state, and admits only the nathan i
   db.prepare("INSERT INTO nathan_oauth_providers(id,client_id,config,secret_fields,updated_at,updated_by) VALUES ('discord','c1','{}','{\"clientSecret\":\"v2.a.b\"}',5,'a')").run();
   db.prepare("INSERT INTO nathan_provider_state(id,enabled,updated_at,updated_by,tested_at,tested_by,tested_user,tested_version) VALUES ('discord',0,6,'a',7,'a','u','ver')").run();
   assert.throws(() => db.prepare("INSERT INTO nathan_provider_state(id,updated_by) VALUES ('nathan','a')").run(), /CHECK/);
-  db.exec(readFileSync("migrations/0033_nathan_upstream.sql", "utf8"));
+  db.exec(readFileSync("migrations/0037_nathan_upstream.sql", "utf8"));
   assert.deepEqual({ ...db.prepare("SELECT * FROM nathan_oauth_providers").get() },
     { id: "discord", client_id: "c1", secret_cipher: null, config: "{}", secret_fields: '{"clientSecret":"v2.a.b"}', updated_at: 5, updated_by: "a" });
   assert.deepEqual({ ...db.prepare("SELECT * FROM nathan_provider_state").get() },

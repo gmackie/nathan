@@ -303,7 +303,7 @@ function d1(db) {
 }
 function storeEnv(vars = {}) {
   const db = new DatabaseSync(":memory:");
-  for (const f of ["0002_better_auth.sql", "0003_security_audit.sql", "0006_control_plane.sql", "0012_social_providers.sql", "0033_nathan_upstream.sql"])
+  for (const f of ["0002_better_auth.sql", "0003_security_audit.sql", "0006_control_plane.sql", "0012_social_providers.sql", "0037_nathan_upstream.sql"])
     db.exec(readFileSync("migrations/" + f, "utf8"));
   const events = [];
   const audit = async (_env, actor, action, target, outcome) => { events.push({ actor, action, target, outcome }); };
