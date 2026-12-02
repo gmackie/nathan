@@ -40,7 +40,7 @@ import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, r
   listClients, recentAudit } from "./admin-service";
 import { resolveAccess, directoryPrincipal, directoryChanges, pruneRbacChanges, rbacOverview, listGroups, groupMembers, applyRbacOperation } from "./rbac";
 import { handleDirectory, createDirectoryClient } from "./directory";
-import { tokenOverview, applyTokenOperation } from "./tokens";
+import { tokenOverview, applyTokenOperation, pruneRefreshReplays } from "./tokens";
 import { isMcpOAuthPath, handleMcpOAuth, mcpReturnRedirect, MCP_RETURN_COOKIE, mcpGrantStatus, mcpOverview, applyMcpOperation, pruneMcp } from "./mcp-oauth";
 import { updateScimSettings, changeScimMapping, scimConnectionView, SCIM_ADMIN_ERRORS } from "./scim/lifecycle-admin";
 import { deliverLogouts } from "./logout-queue";
@@ -609,6 +609,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   ]);
   await pruneRbacChanges(env);
   await pruneMcp(env);
+  await pruneRefreshReplays(env);
   await pruneSamlIdp(env);
   await expireFleetInvitations(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
