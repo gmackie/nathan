@@ -53,6 +53,10 @@ node scripts/nathan.mjs child verify $H
 # 5. The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
 #    Configure the child's upstream first: gmacko through NATH-51 once it lands, or a child-specific
 #    Google/GitHub client delivered by Llavero (as for NATH-55).
+#    If the owner's only sign-in is the parent ("Sign in with gmacko"), they first enroll a passkey or
+#    authenticator app at /security. Promote lists the account's sign-in methods, authenticators and
+#    sessions, refuses a parent-only account with no authenticator, and asks to type PROMOTE <email>:
+#    otherwise a compromised parent could sign in as the owner and enroll the first factor.
 #    Then bind the reserved owner (the 0030 trigger checks the reservation and audits the grant):
 node scripts/nathan.mjs child promote $H --apply
 #    The owner enrolls a passkey or TOTP at /security and completes Studio verification.
@@ -101,7 +105,8 @@ This prints the exact redirect URI, the Studio path and the equivalent Studio AP
 Deliver the credentials without printing them:
 
 - **ForgeGraph secrets:** from the app's repository, run `node <nathan>/scripts/nathan.mjs child deliver --stage <stage> --issuer https://id.<app host>/api/auth --cwd <app repo> --apply`. It asks for the client ID and the secret (hidden input) and pipes each value to `forge secret set <KEY> --stage <stage> --stdin`. The keys are `NATHAN_ISSUER`, `NATHAN_CLIENT_ID` and `NATHAN_CLIENT_SECRET`; override them with `--issuer-key`, `--client-id-key` and `--client-secret-key`.
-- **A child provisioned before the kit** at a host other than `id.<app host>` (such as Kanbanger's beta child at `kanbanger-id-beta.gmac.io`): add `--legacy-host <that exact hostname>`. It must equal the issuer's hostname, and the issuer must still be `https://<host>/api/auth`. It checks the Cloudflare inventory first, so set `CLOUDFLARE_API_TOKEN` and `--account <the account that owns the zone>`. The hostname must be attached to exactly one Worker as a Custom Domain and have a DNS record of its own, so a wildcard never answers for it. The discovery issuer check still runs. New children always use `id.<app host>`. The flag is refused for those hostnames.
+- **What deliver checks first:** the issuer is exactly `https://<host>/api/auth` and the child's discovery names exactly that issuer. In Cloudflare, the hostname is the Custom Domain of exactly one Worker and has a DNS record of its own, so no wildcard record or route answers for it. For an `id.<app host>` child, deliver finds the committed manifest (`deploy/children/*/child.json`) with that issuer and requires that Worker to be the manifest's `workerName` in the manifest's account. So run it from the Nathan repository root with `CLOUDFLARE_API_TOKEN` set. The confirmation names the Worker it found.
+- **A child provisioned before the kit** at a host other than `id.<app host>` (such as Kanbanger's beta child at `kanbanger-id-beta.gmac.io`) has no manifest. Add `--legacy-host <that exact hostname>`, which must equal the issuer's hostname, and `--account <the account that owns the zone>`. The same Custom Domain and DNS checks run. New children always use `id.<app host>`, and the flag is refused for those hostnames.
 - **Llavero:** register the credential and its Worker bindings in Llavero's registry, as for `nathan-kanbanger-beta-google-oauth` (LLAV-45). The owner then approves the delivery policy at keys.gmac.io. Values never appear in the thread.
 
 Deploy the app with the provider configured, then enable the client: Studio → Applications → Re-enable, or `POST /studio/api/v1/clients/status` with `{"clientId","disabled":false}`. Audited as `oauth_client_enable`. A client that is still disabled receives no authorization code.

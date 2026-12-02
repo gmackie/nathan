@@ -205,6 +205,26 @@ export async function coveringWildcards(api, zone, hostname) {
   }
 }
 
+/**
+ * What `child promote` shows before binding the reserved owner, and what it demands.
+ * A child's first sign-in is often "Sign in with gmacko" (provider `nathan`, the parent). If the
+ * parent were compromised, a session it asserts for the owner's verified email could be promoted
+ * and then enroll the first authenticator, locking the real owner out. So when the parent is the
+ * user's only sign-in method, promotion needs an authenticator the owner already enrolled (a later
+ * "first" enrollment is then impossible) and a typed confirmation.
+ */
+export function promotionReview({ email, providers = [], passkeys = 0, totp = 0, sessions = 0 }) {
+  const methods = [...new Set(providers)].sort();
+  const parentOnly = methods.length > 0 && methods.every(p => p === "nathan");
+  const factors = passkeys + totp;
+  const summary = email + ": sign-in methods " + (methods.join(", ") || "none") + "; " + passkeys + " passkey(s), " + totp +
+    " verified authenticator app(s); " + sessions + " active session(s)";
+  if (!methods.length) return { summary, refuse: "No linked sign-in method for " + email + "." };
+  if (parentOnly && !factors)
+    return { summary, refuse: email + " signs in only through the parent. Enroll a passkey or authenticator app at /security first, then promote." };
+  return { summary, typed: parentOnly ? "PROMOTE " + email : null };
+}
+
 export async function loadManifest(plan, fs = { readFile }) {
   let text;
   try { text = await fs.readFile(manifestPath(plan), "utf8"); }
