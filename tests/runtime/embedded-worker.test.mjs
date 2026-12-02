@@ -16,10 +16,10 @@ const identity = (name, scriptPath, vars = {}) => ({
   name, modules: true, ...COMPAT, scriptPath, bindings: { ...bindings, ...vars },
   d1Databases: { DB: name }, durableObjects: { SCIM_DIRECTORY: { className: "NathanScimDirectory", useSQLite: true } }
 });
-const peer = target => ({
-  name: target + "-peer", modules: true, ...COMPAT,
+const peer = (target, props, name = target + "-peer") => ({
+  name, modules: true, ...COMPAT,
   scriptPath: bundle("embedded-peer"),
-  serviceBindings: { IDENTITY: { name: target, entrypoint: "NathanService" } }
+  serviceBindings: { IDENTITY: { name: target, entrypoint: "NathanService", ...(props ? { props } : {}) } }
 });
 
 let mf, app, rpc, db, admin, ordinaryAdminSession;
@@ -30,6 +30,7 @@ before(async () => {
     { ...identity("library", mounted, { ENABLE_PASSWORD: "true" }), routes: [origin + "/*", "https://alias.example.test/*"] },
     peer("library"), identity("inactive", mounted, { NATHAN_INSTALL_ACTIVE: "false" }),
     identity("standalone", bundle("auth"), { NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_STEPUP_REQUIRED: "true" }), peer("standalone"),
+    peer("standalone", { forwardsClientIp: true }, "standalone-edge-peer"),
     identity("dedicated", bundle("auth"), {
       NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_STEPUP_REQUIRED: "true",
       NATHAN_APP_ID: "library", NATHAN_APP_ORIGIN: "https://app.example.test",
@@ -150,6 +151,52 @@ test("an RPC request uses Nathan's shared network rate limit", async () => {
   const hash = createHash("sha256").update("unknown").digest("base64url").slice(0, 22);
   const row = await db.prepare("SELECT count(*) AS n FROM nathan_mcp_limits WHERE id GLOB ?").bind("mcp-oauth:register:" + hash + ":*").first();
   assert.equal(row.n, 1);
+});
+
+test("a host serving Nathan on its own origin forwards the browser address only when its binding opts in (NATH-58)", async () => {
+  const standalone = await mf.getD1Database("DB", "standalone");
+  const register = (worker, ip) => worker.fetch(origin + "/mcp-oauth/register", {
+    method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, "X-Forwarded-For": "198.51.100.9" },
+    body: JSON.stringify({ redirect_uris: ["https://reader.example.test/callback"] })
+  });
+  const bucket = async ip => {
+    const hash = createHash("sha256").update(ip).digest("base64url").slice(0, 22);
+    return (await standalone.prepare("SELECT COALESCE(SUM(request_count),0) AS n FROM nathan_mcp_limits WHERE id GLOB ?").bind("mcp-oauth:register:" + hash + ":*").first()).n;
+  };
+  const edge = await mf.getWorker("standalone-edge-peer");
+  let response = await register(edge, "192.0.2.44");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("192.0.2.44"), 1);
+  assert.equal(await bucket("198.51.100.9"), 0);
+  // A malformed address falls back to the shared bucket rather than a caller-chosen key.
+  for (const malformed of ["not-an-ip", "::::", "ffff", "999.1.1.1"]) {
+    response = await register(edge, malformed);
+    assert.equal(response.status, 201, await response.text());
+    assert.equal(await bucket(malformed), 0, malformed);
+  }
+  response = await register(edge, "2001:db8::7");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("2001:db8::7"), 1);
+  const before = await bucket("unknown");
+  response = await register(await mf.getWorker("standalone-peer"), "192.0.2.45");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("192.0.2.45"), 0);
+  assert.equal(await bucket("unknown"), before + 1);
+});
+
+test("a host that owns its home page resumes a pending sign-in through the RPC entrypoint (NATH-58)", async () => {
+  const peer = await mf.getWorker("standalone-peer");
+  const pending = "__Host-nathan-mcp-return=" + Buffer.from("/connections").toString("base64url");
+  // No Nathan session yet: the host serves its own page.
+  assert.equal(await (await peer.fetch(origin + "/", { headers: { Cookie: pending } })).text(), "peer /");
+  assert.equal(await (await peer.fetch(origin + "/")).text(), "peer /");
+  const standalone = await mf.getD1Database("DB", "standalone");
+  const { cookie: session } = await enrollAdmin(standalone, secret, { id: "resume-1", email: "resume@example.test" });
+  const resumed = await peer.fetch(origin + "/", { headers: { Cookie: session + "; " + pending }, redirect: "manual" });
+  assert.equal(resumed.headers.get("Location"), origin + "/connections");
+  assert.match(resumed.headers.get("Set-Cookie"), /Max-Age=0/);
+  // Another origin is not the issuer's home page.
+  assert.equal(await (await peer.fetch("https://alias.example.test/", { headers: { Cookie: session + "; " + pending } })).text(), "peer /");
 });
 
 test("the full RPC entrypoint enforces a dedicated instance's management ingress", async () => {

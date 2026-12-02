@@ -2,7 +2,7 @@ import { serveUiAsset } from "../ui/assets.ts";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
-import { beginEmailSignIn as beginSingleAppSignIn, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
+import { beginEmailSignIn as beginSingleAppSignIn, clientIp, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
 import { isEmailSession } from "./email-sign-in-policy";
 import { emailSignInPage } from "./email-sign-in-page";
 import { pruneEmailOtpLimits } from "./email-otp-policy.mjs";
@@ -11,7 +11,7 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { parseCookie } from "../shared/security.mjs";
-import { managementIngress } from "./management-ingress";
+import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
 import { providerTestResultPage } from "./provider-ui.mjs";
@@ -618,12 +618,37 @@ export default {
 };
 
 /** Protocol and Studio routes for a trusted peer, with the same ingress and credentials as HTTPS. */
+/**
+ * RPC callers can set their own headers, so a peer's request uses the shared unknown-address rate
+ * bucket. A host Worker that serves Nathan on its own public origin (NATH-58) opts in with the
+ * binding prop `forwardsClientIp: true`, which only a binding's deploy config can set. Cloudflare's
+ * edge sets CF-Connecting-IP for internet requests to that origin. A subrequest from another Worker
+ * in the same zone can choose it, so this keeps rate limits per browser but is not an identity.
+ */
+function peerRequest(request: Request, props: unknown): Request {
+  const headers = new Headers(request.headers);
+  const forwarded = (props as { forwardsClientIp?: unknown } | undefined)?.forwardsClientIp === true
+    ? clientIp(headers.get("CF-Connecting-IP")) : "unknown";
+  for (const name of ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For", "X-Real-IP"]) headers.delete(name);
+  if (forwarded !== "unknown") headers.set("CF-Connecting-IP", forwarded);
+  return new Request(request, { headers });
+}
+
 export class NathanService extends WorkerEntrypoint<AuthEnv> {
   handle(request: Request): Promise<Response> {
-    // RPC callers can set their own headers, so use the shared unknown-address rate bucket.
-    const headers = new Headers(request.headers);
-    for (const name of ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For", "X-Real-IP"]) headers.delete(name);
-    return handleNathanRequest(new Request(request, { headers }), this.env, this.ctx);
+    return handleNathanRequest(peerRequest(request, this.ctx.props), this.env, this.ctx);
+  }
+
+  /**
+   * A pending MCP or SAML sign-in to finish at "/", for a host Worker that owns its home page and
+   * forwards Nathan's other routes through handle(). Null when there is nothing to resume, the
+   * installation is inactive, or the request is not for the issuer's origin.
+   */
+  async resume(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (this.env.NATHAN_INSTALL_ACTIVE === "false" || request.method !== "GET" || url.pathname !== "/" ||
+        url.origin !== new URL(this.env.NATHAN_ISSUER).origin || hasManagementIngress(this.env)) return null;
+    return resumeSignIn(peerRequest(request, this.ctx.props), this.env);
   }
 }
 
