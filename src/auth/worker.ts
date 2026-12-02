@@ -17,7 +17,7 @@ import { proveInvitation } from "./fleet/enrollment-proof";
 import { isFleetOperator } from "./env";
 import { managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
-import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
+import { enabledProviderIds, providerLabels, beginProviderTest, completeProviderTest } from "./provider-store";
 import { providerTestResultPage } from "./provider-ui.mjs";
 import {bootstrapStatus,completeBootstrap,mayAdminister} from "./bootstrap";
 import { totpQrResponse } from "./totp-qr";
@@ -138,7 +138,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const query = signedOAuthQuery(url.search);
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
     return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
-      { issuer: issuer.host, error: url.searchParams.get("error"), emailHref });
+      { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders) });
   }
   if (url.pathname === "/consent" && request.method === "GET") {
     const { secret } = await auth.$context;

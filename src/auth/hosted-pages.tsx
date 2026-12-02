@@ -24,7 +24,7 @@ import { AuthLayout } from "../ui/layouts/AuthLayout.tsx";
 import { RefusalPage } from "../ui/layouts/RefusalPage.tsx";
 import { NathanIcon, ProviderIcon } from "../ui/icons.tsx";
 import type { ResolvedAppearance } from "../ui/appearance.ts";
-import { displayName } from "../shared/providers.mjs";
+import { signInLabel } from "../shared/providers.mjs";
 
 export interface HostedPageOptions {
   /** Issuer host for the fixed footer (for example id.example.com). */
@@ -37,6 +37,8 @@ export interface SignInOptions extends HostedPageOptions {
   /** The ?error= code a refused sign-in returned with (NATH-16/19). */
   error?: string | null;
   emailHref?: string;
+  /** Button text per provider id (providerLabels); otherwise signInLabel's default. NATH-51. */
+  labels?: Readonly<Record<string, string>>;
 }
 
 /** Fixed explanations for refusal codes a sign-in can return with. The code is always shown too. */
@@ -83,7 +85,8 @@ export function signInPage(providers: string[], passwordEnabled: boolean, enterp
   const providerButtons = providers.length ? (
     <div className={iconButtons ? "nathan-providers-icons" : "nathan-providers"} key="providers">
       {providers.map(p => {
-        const label = "Continue with " + displayName(p);
+        // NATH-51: "Sign in with <name>" for the Nathan upstream; "Continue with <provider>" otherwise.
+        const label = opts.labels?.[p] ?? signInLabel(p);
         const variant = primary === "provider:" + p ? "primary" : "secondary";
         return iconButtons ? (
           <Button key={p} type="button" variant={variant} shape="square" size="lg" aria-label={label} title={label}
