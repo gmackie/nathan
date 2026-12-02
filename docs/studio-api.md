@@ -159,7 +159,7 @@ The Identity Studio SPA (NATH-39, `src/ui/pages/studio/`) uses only this API.
 
 ### Parent enrollment invitations
 
-Set `NATHAN_FLEET_PARENT=true` on the intended parent. Fleet enrollment is visible to a Nathan administrator whose session matches the identity verified by management ingress. In **Fleet enrollment**, enter the exact child issuer to obtain a ten-minute invitation. The parent stores the code digest and seals a separate ES256 private key under its instance encryption key. Studio shows the code once. Canceling the invitation clears the digest and sealed key. An expired invitation can be replaced.
+Set `NATHAN_FLEET_PARENT=true` on the intended parent. Fleet enrollment is available to a current, verified Nathan administrator whose email is on `NATHAN_ADMIN_EMAILS` and who has verified an administrator authenticator in the last 15 minutes, whatever the step-up policy. On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN`) and on dedicated installations, the session must also match the identity verified by management ingress. The parent audits every enrollment proof it signs or refuses for a child (`fleet_invitation_proof`, actor `fleet-child:<child issuer>`, target the invitation id), never the code or key material. In **Fleet enrollment**, enter the exact child issuer to obtain a ten-minute invitation. The parent stores the code digest and seals a separate ES256 private key under its instance encryption key. Studio shows the code once. Canceling the invitation clears the digest and sealed key. An expired invitation can be replaced.
 
 This endpoint prepares a parent-side offer. The child’s local consent and authenticated redemption are required before a parent can read child data or manage roles.
 
