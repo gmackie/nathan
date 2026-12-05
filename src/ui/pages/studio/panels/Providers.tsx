@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
+import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
 import { apiGet, apiPost } from "../api.ts";
@@ -30,7 +31,7 @@ export function Providers() {
   const enabled = providers.data?.providers?.filter((p: any) => p.enabled).length;
   return (
     <Panel title="Social login providers" description={<>
-      <Prose>Configure Google, GitHub, Apple, Discord, Twitch and X without redeploying. None of these services lets Nathan create the OAuth app for
+      <Prose>Configure Google, GitHub, Apple, Discord, Twitch and X, or a parent Nathan instance (“Sign in with Nathan”), without redeploying. None of these services lets Nathan create the OAuth app for
         you, so each card links straight to the right console page, gives the exact callback URL to paste, and checks your credentials before saving.
         Secrets are encrypted in your own D1 database and are never shown again.</Prose>
       <Prose>Each provider has one credential source: a <Code>NATHAN_PROVIDER_&lt;ID&gt;</Code> Worker secret set by the CLI wins over credentials saved
@@ -61,7 +62,8 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
   function collect(): Record<string, string> {
     const out: Record<string, string> = {}, errors: string[] = [];
     for (const field of p.fields) {
-      const v = normalize(field, values[field.name] ?? "");
+      const v = field.checkbox ? (values[field.name] === "true" ? "true" : "") : normalize(field, values[field.name] ?? "");
+      if (field.optional && v === "") continue;
       if (v.length < field.min || v.length > field.max || !new RegExp(field.pattern).test(v)) errors.push(field.label + (field.hint ? " (" + field.hint + ")" : ""));
       out[field.name] = v;
     }
@@ -108,7 +110,11 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
         <Collapsible.DefaultTrigger>{"Guided setup for " + p.name}</Collapsible.DefaultTrigger>
         <Collapsible.Panel>
           <div className="nathan-stack">
-            {consoleUrl ? <p className="nathan-text"><a className="nathan-studio-link" href={consoleUrl} target="_blank" rel="noopener noreferrer">Open the {p.name} developer console ↗</a></p> : null}
+            {/* NATH-51: the Nathan upstream's client lives in the parent's Studio (known once an issuer is saved). */}
+            {consoleUrl
+              ? <p className="nathan-text"><a className="nathan-studio-link" href={consoleUrl} target="_blank" rel="noopener noreferrer">
+                  {p.id === "nathan" ? "Open the parent Identity Studio" : "Open the " + p.name + " developer console"} ↗</a></p>
+              : p.consoleHint ? <Prose>{p.consoleHint}</Prose> : null}
             <ol className="nathan-studio-list">{p.steps.map((s: string, i: number) => <li key={i}>{s}</li>)}</ol>
             <Prose>Callback URL ({p.responseMode === "form_post" ? "Apple posts the response to it" : "paste exactly"}):</Prose>
             <pre className="nathan-studio-json"><code>{p.callbackUrl}</code></pre>
@@ -127,7 +133,10 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
           const id = "prov-" + p.id + "-" + field.name;
           return (
             <div key={field.name} className="nathan-stack">
-              {field.multiline
+              {field.checkbox
+                ? <Checkbox label={field.label} checked={values[field.name] === "true"}
+                    onCheckedChange={c => set(field.name, c === true ? "true" : "")} />
+                : field.multiline
                 ? <InputArea id={id} label={field.label} rows={6} value={values[field.name] ?? ""} placeholder={placeholder} spellCheck={false}
                     autoComplete="off" description={field.hint} onValueChange={v => set(field.name, v)} />
                 : <Input id={id} label={field.label} type={field.secret ? "password" : "text"} value={values[field.name] ?? ""} placeholder={placeholder}
