@@ -6,9 +6,41 @@ Nathan exposes a stateless, OAuth-protected Model Context Protocol endpoint at \
 
 **Security:** Never supply Better Auth cookies to MCP. MCP requires a resource-bound JWT access token issued to \`https://login.example.com/mcp\`, with \`nathan:read\` or \`nathan:admin\` scopes. The resource metadata is discoverable at \`/.well-known/oauth-protected-resource\`. All requests are checked against the current Nathan identity store: email must be verified, user must be in the admin role and in \`NATHAN_ADMIN_EMAILS\`, and account must not be suspended.
 
+## The nathan-mcp client (NATH-59)
+
+Every Nathan has a built-in public client, **`nathan-mcp`**, for its own admin MCP server, so an agent can reach `/mcp` on a fresh issuer without anyone registering a client in Identity Studio.
+
+| | |
+| --- | --- |
+| `client_id` | `nathan-mcp` |
+| Type | Public, PKCE `S256` required, no secret |
+| Redirect URIs | `https://<issuer host>/oauth/agent-callback`, `http://localhost/callback`, `http://127.0.0.1/callback`. For the loopback forms any port is accepted (RFC 8252 section 7.3); the path must be exactly `/callback`. |
+| Resource and scopes | `resource=https://<issuer host>/mcp`, `openid nathan:read nathan:admin`. Authorization code grant only, no refresh tokens: an administrator token lasts 5 minutes, then the agent asks again. |
+| Consent | Always shown. For this client Nathan accepts authorization by GET only, adds `prompt=consent`, refuses `prompt=none` and deletes any stored consent on each new authorization, so no path can reuse a remembered consent. The screen warns that this is administrator access and names where the code will go. |
+
+The row is created from `NATHAN_ISSUER` on the first authorization request that names `nathan-mcp`, and put back into this shape if it is changed. Each change is audited as `first_party_client` (`created`, `linked`, `reconciled`). Reconciling also clears outbound URLs, keys, an owner, principal kinds and other resource links that someone added to it.
+
+**Turning it off.** Disable it in Studio (it stays disabled), or set `NATHAN_MCP_FIRST_PARTY_CLIENT=false` on the deployment to refuse it entirely. Deleting the row is not enough, because the next authorization creates it again. A `nathan-mcp` client that an administrator created themselves (without Nathan's first-party marker) is left alone.
+
+The client grants nothing by itself. A token is issued only after a signed-in user consents, and `/mcp` still requires everything below: a verified, allowlisted administrator whose token `sid` is a live session passing admin assurance, plus step-up and a confirm string for writes.
+
+**Agent sign-in without a local listener.** The agent creates a PKCE verifier and sends the owner to:
+
+```text
+https://<issuer host>/api/auth/oauth2/authorize?response_type=code&client_id=nathan-mcp
+  &redirect_uri=https://<issuer host>/oauth/agent-callback&scope=openid%20nathan:admin
+  &resource=https://<issuer host>/mcp&state=<random>&code_challenge=<S256 of verifier>&code_challenge_method=S256
+```
+
+The owner signs in, approves, and lands on a page that asks them to copy the address back to the agent, and only to an agent they started themselves: like a device code, a pasted code is phishable, and whoever redeems it acts as that administrator for 5 minutes. The page has no script and shows no query value. The agent then redeems the code at `/api/auth/oauth2/token` with its verifier. Agents that can listen locally use `http://127.0.0.1:<port>/callback` instead.
+
+**Why not dynamic client registration?** Open registration on the issuer would let anyone create lookalike clients that request `nathan:admin`, and would need its own rate limits, pruning and consent rules. A single fixed first-party client gives every agent the same path with nothing to register. Remote MCP servers for apps keep their own DCR ([remote-mcp.md](remote-mcp.md)).
+
+**MCP host compatibility.** `/mcp` speaks only the stateless MCP 2026-07-28 protocol (below). MCP hosts that start with an `initialize` handshake from an older protocol version cannot use it directly yet; they get a 400. Until then, use the agent sign-in above and call `/mcp` with the 2026-07-28 headers.
+
 ## Client registration
 
-From Identity Studio register a **MCP administrator** application with an exact HTTPS redirect URI, such as an agent's OAuth callback. Public clients require PKCE and do not receive a client secret. Ask for the \`resource=https://login.example.com/mcp\` authorization parameter and the \`nathan:read\` scope.
+Use the built-in `nathan-mcp` client above, or from Identity Studio register a **MCP administrator** application with an exact HTTPS redirect URI, such as an agent's OAuth callback. Public clients require PKCE and do not receive a client secret. Ask for the \`resource=https://login.example.com/mcp\` authorization parameter and the \`nathan:read\` scope.
 
 In **Access tokens for Gatekeeper and APIs**, set each agent's client to principal kind **agent**. Its tokens then say `principal_kind: agent` even while acting for an administrator. The MCP endpoint still checks the administrator behind the token on every call.
 

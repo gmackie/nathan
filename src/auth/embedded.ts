@@ -11,7 +11,7 @@ const namespaces = [
   "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/mcp-oauth", "/__nathan/ui"
 ];
 const exactPaths = new Set([
-  "/consent", "/mcp", "/__nathan/healthz", "/.well-known/oauth-authorization-server/api/auth",
+  "/consent", "/mcp", "/mcp/handoff", "/oauth/agent-callback", "/__nathan/healthz", "/.well-known/oauth-authorization-server/api/auth",
   "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"
 ]);
 

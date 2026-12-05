@@ -2,13 +2,14 @@
 import { readFile, writeFile, access } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { loadConfig, validateConfig, buildPlan } from "./lib/config.mjs";
-import { CloudflareClient, inspectDeployment, ensureIdpSecrets } from "./lib/cloudflare.mjs";
+import { CloudflareClient, inspectDeployment, ensureIdpSecrets, publishIdentityDomains } from "./lib/cloudflare.mjs";
 import { ask, yesNo, secretPrompt } from "./lib/prompts.mjs";
-import { discoverWrangler, runCli, createGeneratedConfig } from "./lib/wrangler.mjs";
+import { discoverWrangler, runCli, createGeneratedConfig, uploadIdentityWorker } from "./lib/wrangler.mjs";
 import { providerCommand } from "./lib/provider-wizard.mjs";
 import { FIRST_ADMIN_PROVIDER_IDS, firstAdminProvider } from "../src/shared/providers.mjs";
 import { protectCommand } from "./lib/protect-wizard.mjs";
 import { rbacCommand } from "./lib/rbac-wizard.mjs";
+import { inspectStudioHostname, inspectStudioInstallation, rememberStudioDatabase, reconcileStudioAccess, verifyIdentityUpload, verifyStudioPolicy } from "./lib/studio-access.mjs";
 import { adminCommand, initializeBootstrapOwner } from "./lib/admin-wizard.mjs";
 import { domainCommand } from "./lib/domain-wizard.mjs";
 import { childCommand } from "./lib/child-command.mjs";
@@ -73,10 +74,19 @@ async function init() {
   }
   const profile = await ask("Security profile (standard/business/high)", existing?.securityProfile || "standard");
   const adminEmail = await ask("Admin allowlist email (requires verified account + admin role)", existing?.adminEmails?.[0] || "");
+  const adminEmails = [adminEmail, ...(existing?.adminEmails?.slice(1) ?? [])].filter(Boolean);
+  const mode = await ask("Studio authentication (nathan/access)", existing?.studioAccess ? "access" : "nathan");
+  if (!["nathan", "access"].includes(mode)) throw Error("Choose nathan or access");
+  let studioAccess;
+  if (mode === "access") {
+    const identityProviderId = await ask("Cloudflare Access Entra or GitHub identity provider ID", existing?.studioAccess?.identityProviderId);
+    const emails = await ask("Studio administrator emails, comma-separated", existing?.studioAccess?.emails?.join(",") || adminEmail);
+    studioAccess = { identityProviderId, emails: emails.split(",").map(email => email.trim().toLowerCase()) };
+  }
   const appName = await ask("Worker to protect (blank to skip)", existing?.applications?.[0]?.workerName || detected?.name || availableWorkers[0] || "");
   const cfg = {
     name, hostname, ...(realm?{realm}:{}), ...(accountId ? {accountId} : {}), securityProfile: profile,
-    adminEmails: adminEmail ? [adminEmail] : [],
+    adminEmails, ...(studioAccess ? { studioAccess } : {}),
     database: { type:"d1", name: existing?.database?.name || name + "-auth" },
     providers: existing?.providers || { google: { enabled:false }, github: { enabled:false } },
     applications: existing?.applications || (appName ? [{id: appName.replace(/[^a-z0-9-]/g,"-"), kind:"worker",workerName:appName,protection:"binding"}] : [])
@@ -93,7 +103,11 @@ async function planOrDoctor(live) {
   const result = { proposalOnly:true, resources: buildPlan(cfg) };
   if (process.env.CLOUDFLARE_API_TOKEN && cfg.accountId) {
     const client = new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN,cfg.accountId);
-    result.discovery = await inspectDeployment(client,cfg);
+    result.discovery = await inspectDeployment(client,cfg, { verifyDomain: true });
+    await inspectStudioInstallation(client, cfg, result.discovery);
+    if (cfg.studioAccess) {
+      result.studioAccess = await reconcileStudioAccess(client, cfg);
+    }
     if (result.discovery.dnsConflicts.length) result.warning = "DNS records exist. Review manually before deploy.";
   } else result.discovery = "Supply CLOUDFLARE_API_TOKEN and accountId for account/zone/DNS discovery";
   if (live) {
@@ -118,18 +132,21 @@ async function provision(forceApply=false) {
   if (!cfg.accountId) throw Error("accountId required for deploy");
   if (!apply && !forceApply) throw Error("Explicit --apply required. First run 'npm run plan'.");
   const client = new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN,cfg.accountId);
-  const snapshot = await inspectDeployment(client,cfg);
+  const snapshot = await inspectDeployment(client,cfg, { verifyDomain: true });
   if (!snapshot.zone || snapshot.zone.status !== "active") throw Error("Auth hostname is not in an active Cloudflare zone");
   if (snapshot.dnsConflicts.length) throw Error("Conflicting DNS records detected; resolve them manually before deploying");
   // The IdP is deployed independently. Per-application gateways are registered
   // and published in a separate step after their OIDC clients exist.
   out({notice:"This creates a D1 database, migrates schema and publishes the auth Worker", accountId:cfg.accountId, hostname:cfg.hostname});
   if (!(await yesNo("Apply changes to this account and hostname?"))) throw Error("Cancelled");
+  await inspectStudioInstallation(client, cfg, snapshot);
+  const studio = cfg.studioAccess ? await reconcileStudioAccess(client, cfg, true) : null;
   const name = cfg.database.name;
   const database = snapshot.existingDatabase || await client.createDatabase(name);
   const dbId = database.uuid || database.id;
   if (!/^[a-f0-9-]{36}$/.test(dbId)) throw Error("Cloudflare did not return a valid D1 database UUID");
-  const configPath = await createGeneratedConfig(cfg,dbId);
+  if (!snapshot.existingDatabase) await rememberStudioDatabase(cfg, dbId);
+  const configPath = await createGeneratedConfig(cfg,dbId,null,studio?.bindings);
   const liveConfig = JSON.parse(await readFile(configPath,"utf8"));
   console.log("Applying reviewed D1 migrations before publishing the identity hostname.");
   await runCli("npx",["wrangler","d1","migrations","apply",name,"--remote","--config",configPath]);
@@ -158,19 +175,24 @@ async function provision(forceApply=false) {
   // NATH-32: the identity Worker bundles its hashed UI assets (src/ui/assets.ts); build them now.
   await runCli(process.execPath, ["scripts/build-ui.mjs"]);
   const stagingPath = ".nathan/generated/" + liveConfig.name + ".staging.json";
-  const stagingConfig = { ...liveConfig, routes:[], workers_dev:false, preview_urls:false };
+  const stagingConfig = { ...liveConfig, keep_vars: true, routes:[], workers_dev:false, preview_urls:false };
   await writeFile(stagingPath,JSON.stringify(stagingConfig,null,2)+"\n",{mode:0o600});
-  if (!snapshot.existingAuthWorker) {
-    await runCli("npx",["wrangler","deploy","--config",stagingPath,"--dry-run"]);
-    await runCli("npx",["wrangler","deploy","--config",stagingPath]);
-  }
+  const upload = () => uploadIdentityWorker(client, stagingPath, stagingConfig,
+    () => verifyIdentityUpload(client, cfg, snapshot.existingAuthWorker, dbId, studio));
+  if (!snapshot.existingAuthWorker) await upload();
   await ensureIdpSecrets(client, liveConfig.name, async name => {
     const value = name === "BETTER_AUTH_SECRET"
       ? (await secretPrompt("BETTER_AUTH_SECRET (blank to generate securely)")) || randomBytes(48).toString("base64url")
       : randomBytes(32).toString("base64url");
+    await verifyIdentityUpload(client, cfg, true, dbId, studio);
     await runCli("npx",["wrangler","secret","put",name,"--config",stagingPath],{input:value});
   });
-  await runCli("npx",["wrangler","deploy","--config",configPath]);
+  if (snapshot.existingAuthWorker) await upload();
+  if (studio) {
+    await inspectStudioHostname(client, cfg);
+    await verifyStudioPolicy(client, cfg, studio);
+  }
+  await publishIdentityDomains(client, cfg, liveConfig.routes.map(route => route.pattern));
   console.log("Identity Worker published. Configure a trusted login provider and verify OIDC discovery.");
 }
 
@@ -221,7 +243,7 @@ async function wizard(){
       await adminCommand(["promote"],file,true);
     }
   }
-  console.log("\nIdentity Studio: https://"+cfg.hostname+"/studio");
+  console.log("\nIdentity Studio: https://"+(cfg.studioAccess ? "admin." : "")+cfg.hostname+"/studio");
   console.log("Self-service passkeys and TOTP: https://"+cfg.hostname+"/security");
   console.log("Admin MCP endpoint: https://"+cfg.hostname+"/mcp (read-only by default)");
   console.log("Register external and Worker OIDC clients in Studio. Copy the one-time secret to a secure manager.");
@@ -255,9 +277,17 @@ async function wizard(){
   if (command === "providers") return providerCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "protect") return protectCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "rbac") return rbacCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
+  if (command === "studio-access") {
+    if (args.some(a => a !== "--apply" && a !== file)) throw Error("Usage: studio-access [--apply] [config.json]");
+    const cfg = await loadConfig(file);
+    if (!cfg.accountId) throw Error("Select a Cloudflare account in the configuration");
+    const api = new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, cfg.accountId);
+    await inspectStudioHostname(api, cfg);
+    return out(await reconcileStudioAccess(api, cfg, apply));
+  }
   if (command === "admin") return adminCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "domains") return domainCommand(args.filter(a=>!a.endsWith(".json")),file);
   if (command === "child") return childCommand(args);
   if (command === "client") return clientCommand(args);
-  console.log("Nathan CLI\n  wizard               guided end-to-end installer\n  init                 guided local config\n  plan                 read-only plan + optional Cloudflare discovery\n  doctor [--live]      validate config and optionally OIDC discovery\n  deploy --apply       provision D1 and deploy Worker (requires Cloudflare token)\n  providers guide <id> console link, exact callback and steps (google, github, apple, discord, twitch, twitter)\n  providers add <id> --apply  store provider credentials as an encrypted Worker secret\n  rbac plan <app>          diff permissions/roles in nathan.config.json against Nathan\n  rbac sync <app> --apply  apply them (grants stay in Identity Studio; --prune removes undeclared)\n  protect <app>        plan a gateway for a private upstream\n  protect <app> --apply   deploy only after public-origin isolation\n  admin init [--apply]      reserve the first owner for an existing D1 install\n  admin promote --apply     elevate a verified allowlisted user\n  domains discover         Cloudflare DNS/Worker host inventory and exact OIDC callbacks\n  domains callback <host>  Exact root/subdomain OIDC callback\n  domains routes           Wildcard proxy routing preview (not applied)\n  client key               one-time key pair for an MCP client registration (sealTo)\n  client deliver --apply   pick up a sealed client secret and store it with forge secret set --stdin\n  child plan|provision|verify|promote|register|client|deliver  owned Nathan child at id.<app host> (docs/child-provisioning.md)\n\nNo password or OAuth client secret is accepted as a CLI flag.");
+  console.log("Nathan CLI\n  wizard               guided end-to-end installer\n  init                 guided local config\n  plan                 read-only plan + optional Cloudflare discovery\n  doctor [--live]      validate config and optionally OIDC discovery\n  deploy --apply       provision D1 and deploy Worker (requires Cloudflare token)\n  providers guide <id> console link, exact callback and steps (google, github, apple, discord, twitch, twitter)\n  providers add <id> --apply  store provider credentials as an encrypted Worker secret\n  rbac plan <app>          diff permissions/roles in nathan.config.json against Nathan\n  rbac sync <app> --apply  apply them (grants stay in Identity Studio; --prune removes undeclared)\n  protect <app>        plan a gateway for a private upstream\n  protect <app> --apply   deploy only after public-origin isolation\n  studio-access [--apply]    inspect or create the Studio Access application and report its Worker bindings\n  admin init [--apply]      reserve the first owner for an existing D1 install\n  admin promote --apply     elevate a verified allowlisted user\n  domains discover         Cloudflare DNS/Worker host inventory and exact OIDC callbacks\n  domains callback <host>  Exact root/subdomain OIDC callback\n  domains routes           Wildcard proxy routing preview (not applied)\n  client key               one-time key pair for an MCP client registration (sealTo)\n  client deliver --apply   pick up a sealed client secret and store it with forge secret set --stdin\n  child plan|provision|verify|promote|register|client|deliver  owned Nathan child at id.<app host> (docs/child-provisioning.md)\n\nNo password or OAuth client secret is accepted as a CLI flag.");
 })().catch(e => { console.error("Nathan error:",e.message); process.exitCode=1; });
