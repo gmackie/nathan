@@ -53,19 +53,19 @@ node scripts/nathan.mjs child verify $H
 # 5. The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
 #    Configure the child's upstream first: gmacko through NATH-51 once it lands, or a child-specific
 #    Google/GitHub client delivered by Llavero (as for NATH-55).
-#    The owner enrolls a passkey or authenticator app at /security on the child BEFORE promotion.
-#    If the owner's only sign-in is the parent ("Sign in with gmacko"), this is the only moment a
-#    parent session can add a factor: once the account is an administrator, the child refuses
-#    every credential change from a parent session (NATH-51, docs/nathan-upstream.md).
-#    Promote lists the account's sign-in methods, authenticators and sessions, refuses a parent-only
+#    If the account is linked to the parent ("Sign in with gmacko", provider nathan) at all, even
+#    alongside Google or a password, the owner first enrolls a passkey or authenticator app at
+#    /security on the child BEFORE promotion. For a parent-only owner this is the only moment a
+#    parent session can add a factor: once the account is an administrator, the child refuses every
+#    credential change from a parent session (NATH-51, docs/nathan-upstream.md).
+#    Promote lists the account's sign-in methods, authenticators and sessions, refuses a parent-linked
 #    account with no authenticator, and asks to type PROMOTE <email>: check that every listed
 #    authenticator is one you just enrolled yourself, since a compromised parent could also have
-#    signed in as the owner and enrolled one. Promotion revokes all of the account's sessions.
-#    Then bind the reserved owner (the 0030 trigger checks the reservation and audits the grant):
+#    signed in as the owner and enrolled one. Then bind the reserved owner (see "Owner promotion" below):
 node scripts/nathan.mjs child promote $H --apply
-#    The owner signs in again and verifies that passkey or authenticator app (a parent session alone
-#    can't manage credentials), then completes Studio verification. Adding or removing factors later
-#    needs step-up with an existing one.
+#    Promotion revokes every session. The owner signs in again, verifies that passkey or authenticator
+#    app (a parent session alone can't manage credentials), then completes Studio verification.
+#    Adding or removing factors later needs step-up with an existing one.
 
 # 6. Record the child in the parent's fleet registry (needs migration 0036 on the parent).
 node scripts/nathan.mjs child register $H            # proposal
@@ -73,6 +73,19 @@ node scripts/nathan.mjs child register $H --apply    # writes the row and its au
 ```
 
 `child register` finds the parent's Worker and D1 from the parent hostname's Custom Domain and the Worker's own `NATHAN_ISSUER` binding. It trusts no supplied names. It writes `nathan_fleet_instances` (ownership `owned`) and a `fleet_instance_register` audit row in one batch. A repeat is recorded as `already_registered`. A different database, Worker or hostname for the same app and stage is refused. **A registry row grants nothing.** Parent management of the child still needs the child owner's local consent (NATH-27). Parent Studio lists the registry under `GET /studio/api/v1/fleet/instances`.
+
+### Owner promotion
+
+`child promote` binds the reserved owner. Before it changes anything, it prints the account:
+
+- every linked sign-in method, with the time it was linked;
+- every passkey: name, created time, AAGUID, device type and whether it is backed up;
+- every verified authenticator app (Better Auth records no creation time for these);
+- every active session: created and expiry time, IP address and user agent. Nathan does not record which sign-in method created a session, so none is marked as coming from the parent.
+
+If the account is linked to the parent (`nathan`), promote treats the parent as able to sign in as the owner. That holds even when the owner signed up with Google or a password, because implicit linking attaches a verified parent email to the existing user. Without a passkey or verified authenticator app, promote refuses. Otherwise the operator types `PROMOTE <email>`, and should do so only after recognising every authenticator and session listed. Accounts linked only to the child's own methods get the ordinary yes/no.
+
+Promotion runs as one D1 batch. It revokes every session and OAuth token of the user, lets the 0030 trigger bind and audit the owner (`admin_bootstrap`), revokes everything again, and audits the revocation (`owner_promotion_sessions_revoked`). The order is safe even if the batch were not atomic. No session that existed before or during promotion survives, so any session the parent held is gone. Once the owner has an authenticator, a later parent session cannot enroll the first one. The server-side refusal of first-factor enrollment from a parent session comes with NATH-51 (#27).
 
 ### Group A targets
 

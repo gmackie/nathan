@@ -117,7 +117,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
 }
 export async function handleMcp(request:Request,env:AuthEnv,auth:any) {
   // Shared Access mode keeps the admin MCP, like Studio, off the public issuer (no verified Access marker).
-  if(!mayUseAdminSurface(env))return Response.json({error:"The admin MCP requires the administrator hostname"},{status:403,headers:{"Cache-Control":"no-store"}});
+  if(!mayUseAdminSurface(env))return Response.json({error:"The admin MCP is disabled on a shared issuer with Cloudflare Access"},{status:403,headers:{"Cache-Control":"no-store"}});
   if(request.method!=="POST")return new Response(null,{status:405,headers:{Allow:"POST"}});
   const expected=new URL(env.NATHAN_ISSUER).origin;
   const source=request.headers.get("Origin");

@@ -207,22 +207,56 @@ export async function coveringWildcards(api, zone, hostname) {
 
 /**
  * What `child promote` shows before binding the reserved owner, and what it demands.
- * A child's first sign-in is often "Sign in with gmacko" (provider `nathan`, the parent). If the
- * parent were compromised, a session it asserts for the owner's verified email could be promoted
- * and then enroll the first authenticator, locking the real owner out. So when the parent is the
- * user's only sign-in method, promotion needs an authenticator the owner already enrolled (a later
- * "first" enrollment is then impossible) and a typed confirmation.
+ * The parent (provider `nathan`, "Sign in with gmacko") vouches for an account as soon as it is
+ * linked to it, whatever else is linked: implicit linking attaches it to a user who first signed
+ * in with Google or a password. A compromised parent could then promote its own session and enroll
+ * the first authenticator, or enroll one before promotion. So for any account linked to `nathan`:
+ * promotion needs an authenticator, every authenticator and session is listed for the operator to
+ * recognise, and the operator types PROMOTE <email>. Promotion then revokes every session.
  */
-export function promotionReview({ email, providers = [], passkeys = 0, totp = 0, sessions = 0 }) {
-  const methods = [...new Set(providers)].sort();
-  const parentOnly = methods.length > 0 && methods.every(p => p === "nathan");
-  const factors = passkeys + totp;
-  const summary = email + ": sign-in methods " + (methods.join(", ") || "none") + "; " + passkeys + " passkey(s), " + totp +
-    " verified authenticator app(s); " + sessions + " active session(s)";
-  if (!methods.length) return { summary, refuse: "No linked sign-in method for " + email + "." };
-  if (parentOnly && !factors)
-    return { summary, refuse: email + " signs in only through the parent. Enroll a passkey or authenticator app at /security first, then promote." };
-  return { summary, typed: parentOnly ? "PROMOTE " + email : null };
+export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [] }) {
+  const text = value => (value === null || value === undefined || value === "" ? "?" : String(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120));
+  const methods = [...new Set(accounts.map(a => a.providerId))].sort();
+  const parentVouched = methods.includes("nathan");
+  const lines = [
+    "Account " + email,
+    "  Sign-in methods (" + accounts.length + "):",
+    ...accounts.map(a => "    " + text(a.providerId) + "  linked " + text(a.createdAt)),
+    "  Passkeys (" + passkeys.length + "):",
+    ...passkeys.map(k => "    " + text(k.name) + "  created " + text(k.createdAt) + "  aaguid " + text(k.aaguid) + "  " + text(k.deviceType) +
+      "  " + (k.backedUp ? "backed up" : "not backed up")),
+    "  Authenticator apps, verified (" + totp.length + "):",
+    ...totp.map(t => "    TOTP " + text(t.id).slice(0, 8) + "…  creation time not recorded"),
+    "  Active sessions (" + sessions.length + "; Nathan does not record which sign-in method created a session):",
+    ...sessions.map(x => "    created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
+      (x.impersonatedBy ? "  impersonated by " + text(x.impersonatedBy) : ""))
+  ];
+  if (!methods.length) return { lines, refuse: "No linked sign-in method for " + email + "." };
+  if (parentVouched && !passkeys.length && !totp.length)
+    return { lines, refuse: email + " is linked to the parent (nathan). Enroll a passkey or authenticator app at /security first, then promote." };
+  return { lines, parentVouched, typed: parentVouched ? "PROMOTE " + email : null };
+}
+
+/**
+ * The owner promotion batch: every session and token of the user is revoked, the 0030 trigger
+ * binds the owner and audits the grant, everything is revoked again (so nothing created during
+ * the batch survives), and the revocation is audited. The order is safe even if a D1 REST batch
+ * were not atomic: a failed claim leaves only signed-out sessions.
+ */
+export function ownerPromotionStatements({ userId, email, seed, now = new Date().toISOString(), uuid = () => crypto.randomUUID() }) {
+  const revoke = [
+    { sql: 'UPDATE "oauthAccessToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
+    { sql: 'UPDATE "oauthRefreshToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
+    { sql: 'UPDATE "oauthRefreshToken" SET rotationReplayResponse=NULL, rotationReplayExpiresAt=NULL WHERE userId=? AND rotationReplayExpiresAt IS NOT NULL', params: [userId] },
+    { sql: 'DELETE FROM "session" WHERE userId=?', params: [userId] }
+  ];
+  return [
+    ...revoke,
+    { sql: "INSERT INTO nathan_operator_owner_claim(user_id, email, seed, audit_id) VALUES (?, ?, ?, ?)", params: [userId, email, seed, uuid()] },
+    ...revoke,
+    { sql: "INSERT INTO nathan_security_audit(id, actor, action, target, outcome) VALUES (?, ?, 'owner_promotion_sessions_revoked', ?, 'succeeded')",
+      params: [uuid(), seed, userId] }
+  ];
 }
 
 export async function loadManifest(plan, fs = { readFile }) {
