@@ -87,7 +87,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // It never authorizes another client (which would make the code general SSO), never manages
         // credentials or sessions, and stops counting once its review login is revoked, expired,
         // rotated or re-added.
-        if (ctx.headers?.get("cookie")) {
+        // A session can also be attached without a cookie, e.g. the authorize re-dispatch after sign-in.
+        if (ctx.headers?.get("cookie") || (ctx.context as { session?: unknown })?.session) {
           const review = await reviewSession(env, (await getSessionFromCtx(ctx))?.session?.id);
           if (review && !REVIEW_SESSION_PATHS.has(ctx.path))
             throw new APIError("FORBIDDEN", { message: "An App Review sign-in can only be used in the app it was issued for." });
