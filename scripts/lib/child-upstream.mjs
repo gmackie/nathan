@@ -4,7 +4,8 @@
  * in Studio. The credential bundle goes to the child's Worker as the secret NATHAN_PROVIDER_NATHAN
  * (the CLI source in src/auth/provider-config.mjs), piped to wrangler on stdin. No value is printed.
  *
- * Order: provision → upstream → owner signs in → owner enrolls a factor on the child → promote.
+ * Order: provision → upstream → owner signs in → promote (wipes factors, revokes sessions, prints a
+ * one-time enrollment code) → owner signs in again and enrolls the first factor with that code.
  */
 import {
   NATHAN_UPSTREAM_ID, callbackUrl, envBundleName, getProvider, validateProviderCredentials
