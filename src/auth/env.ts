@@ -106,6 +106,9 @@ export function isFleetOperator(env: AuthEnv, email: unknown) {
   const marker = env[managementEmail];
   if (env.NATHAN_ADMIN_ORIGIN !== undefined || env.NATHAN_APP_ID !== undefined || env.NATHAN_APP_ORIGIN !== undefined)
     return marker === normalized;
+  // Nathan-admin-only mode relies on the forced step-up, which legacy manual installations
+  // (no completed bootstrap enrollment) cannot prove: they get no fleet rights at all.
+  if (env.NATHAN_BOOTSTRAP_REQUIRED !== "true") return false;
   if (marker !== undefined && marker !== normalized) return false;
   return (env.NATHAN_ADMIN_EMAILS ?? "").split(",").some(entry => entry.trim().toLowerCase() === normalized);
 }

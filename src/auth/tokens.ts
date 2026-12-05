@@ -174,9 +174,24 @@ export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, provide
     try { defaults = row.scopes ? JSON.parse(row.scopes) : null; } catch { defaults = null; }
     requested = Array.isArray(defaults) ? defaults : [...providerScopes];
   }
+  // A refresh grant with no scope or resource reissues the refresh token's stored scopes and
+  // resources, so check those too. Any token request carrying a refresh token is checked, whatever
+  // its grant_type says (hooks see the raw body; see guardRefreshReplay). Fails closed: an admin MCP
+  // refresh token is refused even when the request narrows its scopes.
+  if (path === "/oauth2/token" && source.refresh_token !== undefined) {
+    const token = source.refresh_token;
+    if (typeof token === "string" && token && token.length <= 4096) {
+      const row = await env.DB.prepare('SELECT "scopes","resources" FROM "oauthRefreshToken" WHERE "token"=? LIMIT 1')
+        .bind(await storedRefreshToken(token)).first<{ scopes: string | null; resources: string | null }>();
+      if (row) {
+        requested = [...(requested ?? []), ...(storedList(row.scopes) ?? [])];
+        resources.push(...(storedList(row.resources) ?? []));
+      }
+    }
+  }
   if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !resources.includes(mcpResource)) return;
   throw new APIError("BAD_REQUEST", { error: "invalid_scope",
-    error_description: "Nathan's admin MCP is only available through the administrator hostname" });
+    error_description: "Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access" });
 }
 
 /** Better Auth stores string lists as JSON arrays; tolerate a space-separated value too. */
@@ -187,6 +202,14 @@ function storedList(value: unknown): string[] | undefined {
     if (Array.isArray(parsed)) return parsed.filter((v): v is string => typeof v === "string");
   } catch { /* not JSON */ }
   return value.split(" ").filter(Boolean);
+}
+/**
+ * A refresh token as Better Auth stores it (storeTokens "hashed", no prefix or formatter): the
+ * unpadded base64url SHA-256 digest.
+ */
+async function storedRefreshToken(token: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+  return btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 /** A D1 date column as epoch milliseconds (ISO string, epoch number or numeric string); NaN when unreadable. */
 function storedTime(value: unknown): number {
@@ -215,8 +238,7 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
   if (typeof token !== "string" || !token || token.length > 4096) return;
   // Matches Better Auth's lookup for storeTokens "hashed" with no refresh-token prefix or formatter;
   // configuring either would stop this guard matching (the replay-after-ban test catches that).
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
-  const stored = btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const stored = await storedRefreshToken(token);
   const row = await env.DB.prepare('SELECT "clientId","userId","sessionId","resources","scopes","rotationReplayExpiresAt" FROM "oauthRefreshToken" ' +
     'WHERE "token"=? AND "revoked" IS NOT NULL AND "rotatedAt" IS NOT NULL AND "rotationReplayExpiresAt" IS NOT NULL LIMIT 1')
     .bind(stored).first<{ clientId: string; userId: string; sessionId: string | null; resources: string | null; scopes: string; rotationReplayExpiresAt: unknown }>();

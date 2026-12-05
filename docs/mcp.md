@@ -24,7 +24,7 @@ This initial implementation uses Nathan's own strict stateless JSON-RPC adapter 
 
 ## Write tools
 
-On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN` set), the admin MCP follows Studio onto the administrator hostname: the public issuer refuses `/mcp` and any authorization, consent or token request for `nathan:read`, `nathan:admin` or the `/mcp` resource. Without `NATHAN_ADMIN_ORIGIN`, nothing changes.
+On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN` set), the admin MCP is **disabled**. It does not move to the administrator hostname: management ingress routes neither `/mcp` nor `/api/auth/oauth2/*`, and the public issuer refuses `/mcp` and any authorization, consent or token request for `nathan:read`, `nathan:admin` or the `/mcp` resource. That includes a refresh grant whose stored scopes or resources include them, even when the request names none. Without `NATHAN_ADMIN_ORIGIN`, nothing changes.
 
 By default, the server **does not advertise write tools**. To opt in, deploy the IdP with \`NATHAN_MCP_WRITE_ENABLED=true\`, grant a registered client \`nathan:admin\` on the MCP resource, and authenticate an existing administrator session. Every call must provide the operation's exact confirmation string.
 
