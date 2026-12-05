@@ -27,7 +27,15 @@ import { admissionBeforeEmailVerification, withInviteeSupersession } from "./adm
 
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
 import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
+import { linkedResources, reviewSession } from "./review-login";
 
+// The only Better Auth endpoints a session completed with an App Review code may use: signing in and
+// out, and the OIDC flow of its one native client. Everything else (credentials, accounts, session
+// management, organizations, JWT minting) treats it as unauthorized.
+const REVIEW_SESSION_PATHS = new Set(["/get-session", "/sign-out", "/sign-in/email-otp", "/oauth2/authorize", "/oauth2/continue",
+  "/oauth2/consent", "/oauth2/token", "/oauth2/revoke", "/oauth2/introspect", "/oauth2/userinfo", "/oauth2/end-session",
+  "/oauth2/public-client", "/oauth2/public-client-prelogin"]);
+const REVIEW_AUTHORIZATION_PATHS = new Set(["/oauth2/authorize", "/oauth2/continue", "/oauth2/consent"]);
 const ADMIN_CREDENTIAL_PATHS = new Set(["/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/set-password", "/change-password", "/change-email", "/link-social", "/unlink-account", "/delete-user"]);
 // NATH-51: what an administrator's parent session may not do without local step-up. Review N2: ending
@@ -103,6 +111,38 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
         await guardRefreshReplay(env, ctx);
+        // A session completed with an App Review code is bound to its one native client's OIDC flow.
+        // It never authorizes another client (which would make the code general SSO), never manages
+        // credentials or sessions, and stops counting once its review login is revoked, expired,
+        // rotated or re-added.
+        // A session can also be attached without a cookie, e.g. the authorize re-dispatch after sign-in.
+        if (ctx.headers?.get("cookie") || (ctx.context as { session?: unknown })?.session) {
+          const review = await reviewSession(env, (await getSessionFromCtx(ctx))?.session?.id);
+          if (review && !REVIEW_SESSION_PATHS.has(ctx.path))
+            throw new APIError("FORBIDDEN", { message: "An App Review sign-in can only be used in the app it was issued for." });
+          if (review && REVIEW_AUTHORIZATION_PATHS.has(ctx.path)) {
+            // Read client_id and resource exactly where Better Auth will: /oauth2/authorize uses the
+            // form body for a direct POST and the query otherwise (including its internal re-dispatch
+            // from consent and continue, which runs this hook again). Consent and continue are checked
+            // against their signed oauth_query or OAuth state. Sources are never merged. Each resource
+            // must be linked to the client, so every grant is a JWT grant that accessTokenClaims re-checks.
+            const values = (value: unknown) => (Array.isArray(value) ? value : [value]).filter(v => v !== undefined && v !== null).map(String);
+            let params: { client_id?: unknown; resource?: unknown } = {};
+            if (ctx.path === "/oauth2/authorize") {
+              const settings = (ctx as { authorizeSettings?: { isAuthorize?: boolean } }).authorizeSettings ?? { isAuthorize: true };
+              params = (ctx.method === "POST" && settings.isAuthorize === true ? ctx.body : ctx.query) ?? {};
+            } else {
+              const signed = typeof ctx.body?.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
+              const query = new URLSearchParams(typeof signed === "string" ? signed : "");
+              params = { client_id: query.getAll("client_id"), resource: query.getAll("resource") };
+            }
+            const clients = values(params.client_id), resources = values(params.resource);
+            if (!review.active || clients.length !== 1 || clients[0] !== review.client ||
+                (ctx.path === "/oauth2/authorize" && !await linkedResources(env, review.client, resources)))
+              throw new APIError("FORBIDDEN", { error: "access_denied",
+                error_description: "This App Review sign-in only works in the app it was issued for. Sign out to use another account." });
+          }
+        }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (UPSTREAM_GUARDED_PATHS.has(ctx.path) && !ctx.path.startsWith("/two-factor/") && !ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {

@@ -6,7 +6,7 @@
  * adds, through the supported oauth-provider `extensions[].claims.accessToken` hook:
  *   - `principal_kind` (user / machine / agent), on every JWT access token;
  *   - `roles`, an optional hint from NATH-13's evaluator for the app bound to the token's audience;
- *   - `nathan_amr` from verified email or passkey sign-in. Only passkeys add `nathan_acr` and `nathan_auth_time`.
+ *   - `nathan_amr` from verified email, App Review code or passkey sign-in. Only passkeys add `nathan_acr` and `nathan_auth_time`.
  * Better Auth strips the reserved names `acr`, `amr` and `auth_time` from every claim source, so
  * Nathan cannot and does not emit them on access tokens. See docs/gatekeeper.md.
  *
@@ -72,7 +72,8 @@ export async function accessTokenClaims(env: AuthEnv, input: ClaimInput): Promis
       ? env.DB.prepare("SELECT identifier, app_id FROM nathan_token_audiences WHERE identifier IN (" + resources.map(() => "?").join(",") + ")").bind(...resources)
       : env.DB.prepare("SELECT identifier, app_id FROM nathan_token_audiences WHERE 0"));
     // The grant's session, and authentication evidence that counts only while that session exists.
-    statements.push(env.DB.prepare('SELECT s."id" AS id, s."userId" AS userId, s."expiresAt" AS expiresAt, a.session_id, a.user_id, a.method, a.verified_at, e.session_id AS email_session_id ' +
+    statements.push(env.DB.prepare('SELECT s."id" AS id, s."userId" AS userId, s."expiresAt" AS expiresAt, a.session_id, a.user_id, a.method, a.verified_at, e.session_id AS email_session_id, e.method AS email_method, e.review_client_id, ' +
+      '(SELECT 1 FROM nathan_review_logins r JOIN "user" ru ON ru."id"=s."userId" AND ru.email=r.email WHERE r.client_id=e.review_client_id AND r.revoked_at IS NULL AND r.expires_at>unixepoch() AND r.code_hash=e.review_code_hash) AS review_active ' +
       'FROM "session" s LEFT JOIN nathan_admin_assurance a ON a.session_id=s."id" AND a.user_id=s."userId" LEFT JOIN nathan_email_otp_sessions e ON e.session_id=s."id" AND e.user_id=s."userId" AND e.hosted=1 WHERE s."id"=? LIMIT 1').bind(sessionId ?? ""));
   }
   const [kindRows, userRows, audiences, sessionRows] = (await env.DB.batch(statements)).map(r => (r.results ?? []) as any[]);
@@ -86,6 +87,12 @@ export async function accessTokenClaims(env: AuthEnv, input: ClaimInput): Promis
   if (!apiScopeAllowed({ hasUser: true, clientKind, scopes: input.scopes }))
     throw tokenError("invalid_scope", API_SCOPE + " is only for client credentials and agent clients");
   const session = liveSession(sessionRows[0], { userId, sessionId: sessionId ?? undefined, now }) ? sessionRows[0] : null;
+  // A grant from an App Review code session is for its one native client, and only while that
+  // review login is unrevoked, unexpired and still has the code that created the session. Authorization-code and refresh grants both stop here.
+  const reviewRow = sessionRows[0];
+  if (reviewRow?.email_method === "review_code" && reviewRow.email_session_id === sessionId &&
+      (reviewRow.review_client_id !== input.client.clientId || reviewRow.review_active !== 1))
+    throw tokenError("invalid_grant", "This App Review sign-in is not valid for this application");
   if (kind === "user" && audiences.length > 0 && !session)
     throw tokenError("invalid_grant", "The sign-in session for this grant has ended");
 

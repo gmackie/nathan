@@ -38,7 +38,8 @@ export function principalKind({ hasUser, clientKind } = {}) {
 }
 
 /**
- * A verified email session carries only nathan_amr ["email"]. For a passkey, Nathan uses
+ * A verified email session carries only nathan_amr ["email"]; one completed with an App Review
+ * code carries only ["review_code"], never acr or auth_time. For a passkey, Nathan uses
  * a nathan_admin_assurance row, written
  * only after Better Auth verified a passkey assertion and created this session. Enrollment alone
  * never produces a row. Returns {} without matching evidence.
@@ -48,7 +49,9 @@ export function principalKind({ hasUser, clientKind } = {}) {
  */
 export function evidenceClaims(row, { userId, sessionId } = {}) {
   if (!row || typeof row !== "object" || typeof userId !== "string" || typeof sessionId !== "string") return {};
-  if (row.email_session_id === sessionId && row.userId === userId) return { nathan_amr: ["email"] };
+  // An App Review code is an operator-issued standing credential, not mailbox proof.
+  if (row.email_session_id === sessionId && row.userId === userId)
+    return { nathan_amr: [row.email_method === "review_code" ? "review_code" : "email"] };
   if (row.session_id !== sessionId || row.user_id !== userId || row.method !== "passkey") return {};
   if (!Number.isSafeInteger(row.verified_at) || row.verified_at <= 0) return {};
   return { nathan_amr: ["pop"], nathan_acr: PASSKEY_ACR, nathan_auth_time: row.verified_at };

@@ -24,6 +24,7 @@
  *   GET/POST /connections        the user's MCP connections: edit scopes, disconnect
  */
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
+import { withoutReviewSession } from "./review-login";
 import { signJWT } from "better-auth/plugins/jwt";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { AuthEnv } from "./env";
@@ -492,7 +493,7 @@ function signInRedirect(env: AuthEnv, returnPath: string) {
 export async function mcpReturnRedirect(request: Request, env: AuthEnv, auth: any): Promise<Response | null> {
   const value = parseCookie(request.headers.get("Cookie"), MCP_RETURN_COOKIE);
   if (!value || !/^[A-Za-z0-9_-]{1,3000}$/.test(value)) return null;
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (!session?.user?.id) return null;
   let path = "/";
   try { path = safeReturnPath(atob(value.replaceAll("-", "+").replaceAll("_", "/"))); } catch { path = "/"; }
@@ -542,7 +543,7 @@ async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL)
   const requested = parseRequestedScopes(catalog, params.get("scope"));
   if (!requested) return errorRedirect(env, redirectUri, state, "invalid_scope", "A requested scope is not offered by this MCP server");
 
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (!session?.user?.id || !session.session?.id) return signInRedirect(env, url.pathname + url.search);
   if (!await allow(env, "consent", session.user.id, 30)) return mcpErrorPage("Too many requests", "Wait a minute and try again.", 429);
   const { access, permissions, admin } = await userPermissions(env, catalog, resource.app_id, session.user.id);
@@ -564,7 +565,7 @@ async function authorizePost(request: Request, env: AuthEnv, auth: any) {
     return mcpErrorPage("Request refused", "Consent must be answered on this sign-in page.", 403);
   let form: URLSearchParams;
   try { form = await formParams(request); single(form, ["scope"]); } catch { return mcpErrorPage("Invalid request", "The consent form was malformed."); }
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (!session?.user?.id || !session.session?.id) return mcpErrorPage("Signed out", "Sign in again and restart the connection from your client.", 401);
   if (!await allow(env, "consent", session.user.id, 30)) return mcpErrorPage("Too many requests", "Wait a minute and try again.", 429);
   const ticket = form.get("ticket") ?? "";
@@ -734,7 +735,7 @@ async function connectionViews(env: AuthEnv, userId: string) {
   return views;
 }
 async function connections(request: Request, env: AuthEnv, auth: any) {
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (!session?.user?.id || !session.session?.id) {
     if (request.method === "GET") return signInRedirect(env, "/connections");
     return mcpErrorPage("Signed out", "Sign in again.", 401);

@@ -5,6 +5,7 @@ import { admissionUserCreateGuard, admissionUserCreated } from "./admission";
 import { scimSessionGuard } from "./scim/session-guard";
 import { claimInvitationStatement } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
+import { reviewSubject } from "./review-login";
 import { NATHAN_UPSTREAM_ID } from "../shared/providers.mjs";
 import { isUpstreamSession } from "./bootstrap";
 
@@ -71,6 +72,7 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
     user: {
       create: {
         before: async (user: any, ctx: any) => {
+          if (flow?.review) throw refuseEmail();
           if (env[managementEmail] && user.email?.toLowerCase() !== env[managementEmail])
             throw new APIError("FORBIDDEN", { message: "Sign in with the identity verified by Cloudflare Access." });
           const invitation = flow?.invitation_id ?? null;
@@ -85,6 +87,8 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
         // The management mailbox hook already committed verification for the exact subject.
         // Skip Better Auth's second write by email, which could otherwise touch a replaced user.
         if (env[managementEmail] && ctx?.path === "/verify-email" && update.emailVerified) return false as const;
+        // A review code is not mailbox proof. Review subjects are verified before configuration.
+        if (flow?.review && update.emailVerified) throw refuseEmail();
         if (flow && ctx?.path === "/sign-in/email-otp" && update.emailVerified) await promoteEmailSubject(env, flow);
       } }
     },
@@ -99,6 +103,8 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
             throw new APIError("FORBIDDEN", { message: "Sign in with the identity verified by Cloudflare Access." });
           await scimSessionGuard(env, session);
           if (flow && !await emailSessionAllowed(env, flow, session.userId)) throw refuseEmail();
+          // Re-evaluate review eligibility against the subject Better Auth is actually signing in.
+          if (flow?.review && await reviewSubject(env, flow.review.clientId, flow.email, session.userId) !== session.userId) throw refuseEmail();
         },
         after: async (session: any, ctx: any) => {
           if (createdByUpstream(ctx) || await replacesUpstream(env, ctx, session)) {
@@ -114,7 +120,8 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           }
           if (!flow) return;
           try {
-            await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted) VALUES (?,?,1)").bind(session.id, session.userId).run();
+            await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted,method,review_client_id,review_code_hash) VALUES (?,?,1,?,?,?)")
+              .bind(session.id, session.userId, flow.review ? "review_code" : "email", flow.review?.clientId ?? null, flow.review?.codeHash ?? null).run();
             flow.issuedSessionId = session.id;
           } catch (error) {
             await env.DB.prepare('DELETE FROM "session" WHERE id=?').bind(session.id).run();
