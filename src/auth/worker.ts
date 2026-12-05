@@ -1,4 +1,5 @@
 import { serveUiAsset } from "../ui/assets.ts";
+import { withoutReviewSession } from "./review-login";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
@@ -631,7 +632,8 @@ export class NathanService extends WorkerEntrypoint<AuthEnv> {
 async function cookieSubject(env: AuthEnv, cookie: unknown): Promise<string | null> {
   if (env.NATHAN_INSTALL_ACTIVE === "false" || typeof cookie !== "string" || !cookie || cookie.length > 8192) return null;
   const auth = createAuth(env, await loadSocialCredentials(env));
-  const session = await auth.api.getSession({ headers: new Headers({ Cookie: cookie }) });
+  // An App Review session is only for its native client's OIDC flow, never an app Worker's cookie principal.
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: new Headers({ Cookie: cookie }) }));
   return typeof session?.user?.id === "string" ? session.user.id : null;
 }
 
