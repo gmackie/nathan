@@ -11,6 +11,8 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { parseCookie } from "../shared/security.mjs";
+import { expireFleetInvitations } from "./fleet/invitations";
+import { isFleetOperator } from "./env";
 import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
@@ -185,7 +187,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       return reject(403, "Admin session required");
     }
     if (!await mayAdminister(env,session!.user.id,session!.session.id)) return Response.redirect(issuer.origin+"/security?setup=admin",302);
-    return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin);
+    return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin, isFleetOperator(env, session!.user.email));
   }
   if (url.pathname === STUDIO_API_V1 || url.pathname.startsWith(STUDIO_API_V1 + "/")) return handleStudioApiV1(request, env, auth);
   if (["/studio/api/clients", "/studio/api/status", "/studio/api/plugins", "/studio/api/audit", "/studio/api/apps", "/studio/api/sso", "/studio/api/users", "/studio/api/realm", "/studio/api/realm/clients", "/studio/api/providers", "/studio/api/scim/connections", "/studio/api/admins", "/studio/api/security-policy"].includes(url.pathname) && request.method === "GET") {
@@ -608,6 +610,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await pruneMcp(env);
   await pruneRefreshReplays(env);
   await pruneSamlIdp(env);
+  await expireFleetInvitations(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
   await deliverLogouts(env,{limit:100}).catch(()=>{});
 }

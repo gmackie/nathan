@@ -200,7 +200,7 @@ test("incomplete standalone setup fails closed; an existing hosted deployment ke
 test("a shared issuer keeps public OIDC on the login host and admits Studio operators on its Access host", async () => {
   const adminOrigin = "https://admin." + host;
   const worker = await authWorker(host, {
-    NATHAN_ADMIN_ORIGIN: adminOrigin, NATHAN_ACCESS_TEAM_DOMAIN: team, NATHAN_ACCESS_AUD: audience,
+    NATHAN_ADMIN_ORIGIN: adminOrigin, NATHAN_ACCESS_TEAM_DOMAIN: team, NATHAN_ACCESS_AUD: audience, NATHAN_FLEET_PARENT: "true",
     BETTER_AUTH_SECRET: secret, NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp"
   }, { outboundService(request) {
     assert.equal(request.url, "https://" + team + "/cdn-cgi/access/certs");
@@ -252,6 +252,22 @@ test("a shared issuer keeps public OIDC on the login host and admits Studio oper
     const result = await register(adminOrigin);
     assert.equal(result.status, 200);
     assert.ok((await result.json()).data.client_id);
+    const childIssuer = "https://child.example.test/api/auth";
+    const fleet = api + "/fleet/invitations";
+    const post = (path, body) => fetcher.dispatchFetch(path, {
+      method: "POST", headers: { ...headers, Origin: adminOrigin, "Content-Type": "application/json" }, body: JSON.stringify(body)
+    });
+    const issue = await post(fleet, { childIssuer });
+    assert.equal(issue.status, 200);
+    const invitation = (await issue.json()).data;
+    assert.equal(invitation.parentIssuer, origin + "/api/auth");
+    assert.equal(invitation.childIssuer, childIssuer);
+    assert.ok(invitation.code);
+    assert.equal((await post(fleet + "/cancel", { id: invitation.id, childIssuer })).status, 200);
+    const list = await fetcher.dispatchFetch(fleet, { headers });
+    const stored = (await list.json()).data.invitations.find(row => row.id === invitation.id);
+    assert.equal(stored.state, "closed");
+    assert.equal(stored.code, undefined);
     await operator(database, "another-admin", "peer@example.test");
     await database.prepare("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('another-admin','peer@example.test','admin-1')").run();
     assert.equal((await worker.dispatchFetch(adminOrigin + "/healthz", { headers: assertion(await accessJwt({ email: "peer@example.test" })) })).status, 403);

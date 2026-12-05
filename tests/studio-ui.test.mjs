@@ -82,7 +82,12 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
   assert.equal(container.length, 1);
   assert.deepEqual(JSON.parse(container[0].attrs["data-props"]), { email: "admin@example.com", issuerOrigin: "https://id.example.com" });
   // Server-rendered navigation for every panel, with real links.
-  for (const group of ui.STUDIO_NAV) for (const p of group.panels) assert.ok(html.includes('href="#/' + p.id + '"'), "nav link for " + p.id);
+  const parentHtml = await ui.studioPage("admin@example.com", "https://id.example.com", true).text();
+  for (const group of ui.STUDIO_NAV) for (const p of group.panels) {
+    const link = 'href="#/' + p.id + '"';
+    assert.equal(html.includes(link), p.id !== "fleet", "ordinary Studio: " + p.id);
+    assert.ok(parentHtml.includes(link), "parent Studio: " + p.id);
+  }
   assert.match(html, /Overview/);
 });
 
@@ -217,7 +222,7 @@ test("/studio stays admin-only in the Worker and the legacy string-built Studio 
   assert.match(route, /if \(!await isAdmin\(session, env\)\) \{/);
   assert.match(route, /return reject\(403, "Admin session required"\);/);
   assert.match(route, /if \(!await mayAdminister\(env,session!\.user\.id,session!\.session\.id\)\) return Response\.redirect\(issuer\.origin\+"\/security\?setup=admin",302\);/);
-  assert.match(route, /return studioPage\(session!\.user\.email, new URL\(env\.NATHAN_ISSUER\)\.origin\);/);
+  assert.match(route, /return studioPage\(session!\.user\.email, new URL\(env\.NATHAN_ISSUER\)\.origin, isFleetOperator\(env, session!\.user\.email\)\);/);
   assert.match(worker, /import \{ studioPage \} from "\.\.\/ui\/pages\/studio\/StudioPage\.tsx";/);
   for (const gone of ["src/auth/ui.ts", "src/auth/mcp-ui.ts", "src/auth/saml-idp-ui.mjs", "src/auth/rbac-ui.ts", "src/auth/tokens-ui.ts", "src/auth/scim-ui.ts", "src/auth/saml-ui.mjs", "src/auth/admission-ui.ts"])
     assert.equal(existsSync(gone), false, gone + " (string-built Studio section) is removed");

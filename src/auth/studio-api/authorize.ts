@@ -12,7 +12,7 @@
  *   - NATH-27: a parent Nathan's scoped client_credentials token (fleet management).
  * Each route passes its `action`, so a scoped principal can be limited to named actions.
  */
-import { browserOrigin, type AuthEnv } from "../env";
+import { browserOrigin, isFleetOperator, type AuthEnv } from "../env";
 import { isAdminPrincipal } from "../admin-service";
 import { adminAssurance } from "../bootstrap";
 import { StudioApiError, studioError } from "./http";
@@ -61,5 +61,7 @@ export async function authorizeStudioRequest(request: Request, env: AuthEnv, aut
     return assurance.reason === "step_up_required"
       ? deny(403, "step_up_required", "Verify your administrator authenticator again to continue. Verification lasts 15 minutes.")
       : deny(403, "enrollment_incomplete", "Complete admin setup and authenticator enrollment first");
+  if (options.action.startsWith("fleet.") && !isFleetOperator(env, user.email))
+    return deny(403, "not_admin", "Fleet enrollment requires the configured parent’s Access-protected Studio.");
   return { ok: true, principal: { kind: "nathan-admin", userId: user.id, email: user.email, sessionId } };
 }

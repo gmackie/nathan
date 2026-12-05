@@ -15,6 +15,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
 
 const { handleStudioApiV1, STUDIO_API_V1_ROUTES, STUDIO_API_V1 } = await import("../src/auth/studio-api/index.ts");
+const { managementEmail } = await import("../src/auth/env.ts");
 const schemas = await import("../src/auth/studio-api/schemas.ts");
 const { grantAdmin, createOAuthClient } = await import("../src/auth/admin-service.ts");
 const { setOAuthClientStatus } = await import("../src/auth/studio-api/clients.ts");
@@ -261,6 +262,8 @@ test("reverifying a changed or reset TOTP row cannot restore an earlier session'
 
 test("a stepped-up administrator reads every GET route with the ok envelope", async () => {
   const t = setup();
+  t.env.NATHAN_FLEET_PARENT = "true";
+  t.env[managementEmail] = ADMIN.email;
   const query = { "/rbac": "?app=demo", "/rbac/group": "?id=team", "/scim/connection": "?id=acme", "/scim/outbox": "?id=acme" };
   t.run("INSERT INTO nathan_applications(id,hostname) VALUES ('demo','demo.example.test')");
   for (const route of STUDIO_API_V1_ROUTES.filter(r => r.method === "GET")) {
@@ -301,6 +304,8 @@ test("schema failures give 400 validation_failed with issue paths and no submitt
   assert.doesNotMatch(JSON.stringify(r.json), /s3cr3t-value/);
   assert.equal(t.created.length, 0, "the service refused it too: no client was created");
 
+  t.env.NATHAN_FLEET_PARENT = "true";
+  t.env[managementEmail] = ADMIN.email;
   for (const route of STUDIO_API_V1_ROUTES.filter(r => r.method === "POST")) {
     const bad = await call(t, route.path, { method: "POST", session: "admin", body: [] });
     assert.equal(bad.status, 400, route.action + " " + JSON.stringify(bad.json));
@@ -452,4 +457,44 @@ test("schema-refused input never reaches the service (array redirectUri), and wi
   const env = { DB: { prepare: () => ({ bind: () => ({ run: async () => ({}) }) }) }, NATHAN_ISSUER: "https://login.example.test" };
   for (const redirectUri of [["https://ok.example.test/a"], "https://*.example.test/cb", "https://a_b.example.test/cb"])
     await assert.rejects(createOAuthClient({ api: {} }, env, new Headers(), { name: "x", kind: "external", redirectUri }, "a"), /redirect/i, String(redirectUri));
+});
+
+test("fleet enrollment confines pending invitations to the verified parent and selected child", async () => {
+  const t = setup();
+  t.env.NATHAN_CONFIG_KEY = Buffer.alloc(32, 1).toString("base64url");
+  const childIssuer = "https://login.child.example/api/auth";
+  const post = (path, body) => call(t, path, { method: "POST", session: "admin", body });
+  const path = "/fleet/invitations";
+  assert.equal((await post(path, { childIssuer })).status, 403);
+  t.env.NATHAN_FLEET_PARENT = "true";
+  assert.equal((await post(path, { childIssuer })).status, 403);
+  t.env[managementEmail] = PLAIN.email;
+  assert.equal((await post(path, { childIssuer })).status, 403);
+  t.env[managementEmail] = ADMIN.email;
+  assert.equal((await post(path, { childIssuer: childIssuer + "/" })).status, 409);
+  const responses = await Promise.all([post(path, { childIssuer }), post(path, { childIssuer })]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+  const offer = responses.find(r => r.status === 200).json.data;
+  const row = t.db.prepare("SELECT * FROM nathan_fleet_invitations").get();
+  assert.equal(offer.parentIssuer, ISSUER + "/api/auth");
+  assert.equal(row.id, offer.id);
+  assert.equal(row.child_issuer, childIssuer);
+  assert.equal(row.expires_at - row.created_at, 600);
+  assert.equal(row.fingerprint, offer.fingerprint);
+  assert.equal(JSON.parse(row.public_jwk).d, undefined);
+  assert.match(row.sealed_private_key, /^v1\./);
+  assert.ok(!JSON.stringify(row).includes(offer.code));
+  const overview = await call(t, path, { session: "admin" });
+  assert.equal(overview.json.data.invitations[0].state, "pending");
+  assert.ok(!JSON.stringify(overview.json).includes(offer.code));
+  assert.equal((await post(path + "/cancel", { id: offer.id, childIssuer: "https://other.example/api/auth" })).status, 409);
+  assert.equal((await post(path + "/cancel", { id: offer.id, childIssuer })).status, 200);
+  assert.deepEqual({ ...t.db.prepare("SELECT code_digest,sealed_private_key FROM nathan_fleet_invitations WHERE id=?").get(offer.id) },
+    { code_digest: null, sealed_private_key: null });
+  const second = (await post(path, { childIssuer })).json.data;
+  t.run("UPDATE nathan_fleet_invitations SET expires_at=unixepoch()-1 WHERE id=?", second.id);
+  assert.equal((await post(path, { childIssuer })).status, 200);
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_fleet_invitations WHERE closed_at IS NULL").get().n, 1);
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM oauthClient").get().n, 0);
+  assert.equal(t.auditRows().filter(r => r.action === "fleet_invitation_issue" && r.outcome === "succeeded").length, 3);
 });

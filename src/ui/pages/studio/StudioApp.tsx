@@ -32,6 +32,7 @@ import { apiGet } from "./api.ts";
 import { ConfirmProvider } from "./kit.tsx";
 import { Admins } from "./panels/Admins.tsx";
 import { Applications } from "./panels/Applications.tsx";
+import { Fleet } from "./panels/Fleet.tsx";
 import { Domains } from "./panels/Domains.tsx";
 import { Mcp } from "./panels/Mcp.tsx";
 import { Overview } from "./panels/Overview.tsx";
@@ -46,6 +47,7 @@ export interface StudioAppProps {
   /** The signed-in administrator (display only). */
   email: string;
   issuerOrigin: string;
+  fleet?: boolean;
 }
 
 type IconType = ComponentType<{ className?: string }>;
@@ -56,6 +58,7 @@ interface PanelDef { id: string; label: string; icon: IconType; render: (p: Stud
 export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
   { group: "Instance", panels: [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} origin={p.issuerOrigin} /> },
+    { id: "fleet", label: "Fleet enrollment", icon: ic(Buildings), render: () => <Fleet /> },
     { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: () => <Admins /> },
     { id: "audit", label: "Audit log", icon: ic(ClipboardText), render: () => <Audit /> }
   ] },
@@ -88,7 +91,7 @@ export function panelFromHash(hash: string): string | null {
   return m && PANELS.has(m[1]) ? m[1] : null;
 }
 
-export function StudioApp({ email, issuerOrigin }: StudioAppProps) {
+export function StudioApp({ email, issuerOrigin, fleet = false }: StudioAppProps) {
   const [panel, setPanel] = useState(DEFAULT_PANEL);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -102,7 +105,8 @@ export function StudioApp({ email, issuerOrigin }: StudioAppProps) {
     apiGet("/admission").then((v: any) => setNotice(typeof v?.upgradeNotice === "string" ? v.upgradeNotice : null)).catch(() => setNotice(null));
   };
   useEffect(refreshNotice, []);
-  const current = PANELS.get(panel) ?? PANELS.get(DEFAULT_PANEL)!;
+  const visible = (p: PanelDef) => p.id !== "fleet" || fleet;
+  const current = PANELS.get(panel === "fleet" && !fleet ? DEFAULT_PANEL : panel) ?? PANELS.get(DEFAULT_PANEL)!;
   return (
     <ConfirmProvider>
       <Sidebar.Provider defaultOpen collapsible="offcanvas" mobileBreakpoint={768}>
@@ -115,7 +119,7 @@ export function StudioApp({ email, issuerOrigin }: StudioAppProps) {
               <Sidebar.Group key={g.group}>
                 <Sidebar.GroupLabel>{g.group}</Sidebar.GroupLabel>
                 <Sidebar.Menu>
-                  {g.panels.map(p => (
+                  {g.panels.filter(visible).map(p => (
                     <Sidebar.MenuItem key={p.id}>
                       <Sidebar.MenuButton href={"#/" + p.id} icon={p.icon} active={p.id === current.id}
                         aria-current={p.id === current.id ? "page" : undefined}>{p.label}</Sidebar.MenuButton>

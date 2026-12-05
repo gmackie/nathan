@@ -156,3 +156,9 @@ The Identity Studio SPA (NATH-39, `src/ui/pages/studio/`) uses only this API.
 - RBAC `grant.revoke` requires the selected application ID in `app` and the grant ID in `id`. The grant must belong to that application.
 - Body limits count bytes and are enforced while reading (`readBoundedText`). Legacy routes count
   characters after reading.
+
+### Parent enrollment invitations
+
+Set `NATHAN_FLEET_PARENT=true` on the intended parent. Fleet enrollment is visible to a Nathan administrator whose session matches the identity verified by management ingress. In **Fleet enrollment**, enter the exact child issuer to obtain a ten-minute invitation. The parent stores the code digest and seals a separate ES256 private key under its instance encryption key. Studio shows the code once. Canceling the invitation clears the digest and sealed key. An expired invitation can be replaced.
+
+This endpoint prepares a parent-side offer. The child’s local consent and authenticated redemption are required before a parent can read child data or manage roles.
