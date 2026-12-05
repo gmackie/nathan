@@ -170,8 +170,9 @@ const OIDC_SCOPES: Readonly<Record<string, string>> = {
   offline_access: "Keep access while you are away (refresh tokens)"
 };
 
-export function consentPage(verified: boolean, clientName: string, scope: string, opts: HostedPageOptions = {}): Response {
-  const { issuer, appearance } = opts;
+export function consentPage(verified: boolean, clientName: string, scope: string,
+  opts: HostedPageOptions & { adminAgent?: { redirectUri: string } } = {}): Response {
+  const { issuer, appearance, adminAgent } = opts;
   if (!verified) {
     return renderPage(
       <RefusalPage title="Consent request not valid" message="Invalid or expired consent request. Start again from the application."
@@ -183,6 +184,12 @@ export function consentPage(verified: boolean, clientName: string, scope: string
   return renderPage(
     <AuthLayout title={clientName + " wants to access your account"} issuer={issuer} route={clientName} appearance={appearance}>
       <div className="nathan-stack" data-nathan-oauth-consent="">
+        {adminAgent ? (
+          <Banner variant="alert" icon={<NathanIcon name="warning" />}
+            description={"An AI agent or tool is asking for administrator access to this Nathan. Allow only if you started it yourself, just now. " +
+              "The sign-in code will go to " + (adminAgent.redirectUri || "an unknown address") +
+              (/\/oauth\/agent-callback$/.test(adminAgent.redirectUri) ? ", and you will be asked to paste the address into that agent." : ".")} />
+        ) : null}
         <p className="nathan-text">{"Client " + clientName + " requests access."}</p>
         <p className="nathan-text">{"Requested scopes: " + scope}</p>
         {scopes.length ? (

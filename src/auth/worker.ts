@@ -32,6 +32,8 @@ import type { AuthEnv } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
 import { pickupHandoff } from "./mcp-clients";
+import { ensureNathanMcpClient, firstPartyMcpClientEnabled, NATHAN_MCP_CLIENT_ID, AGENT_CALLBACK_PATH } from "./first-party-mcp-client";
+import { agentCallbackPage } from "./agent-callback";
 import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, requestEnterpriseVerification, verifyEnterpriseDomain,
   createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant,
   listClients, recentAudit } from "./admin-service";
@@ -111,8 +113,31 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
   const samlIdp = await handleSamlIdp(request, env, auth, url);
   if (samlIdp) return samlIdp;
+  // NATH-59: copy-back page for the first-party nathan-mcp client (./agent-callback.ts).
+  if (url.pathname === AGENT_CALLBACK_PATH) return agentCallbackPage(request);
   if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/.well-known/")) {
     if(isRawManagementEndpoint(url.pathname))return reject(404,"Management route unavailable; use the protected Identity Studio");
+    // NATH-59: the first-party admin MCP client (./first-party-mcp-client.ts).
+    if (url.pathname === "/api/auth/oauth2/authorize") {
+      const named = url.searchParams.getAll("client_id").includes(NATHAN_MCP_CLIENT_ID) ||
+        (request.method === "POST" && (await request.clone().text().catch(() => "")).includes(NATHAN_MCP_CLIENT_ID));
+      if (named) {
+        // GET only: the prompt rule below reads the query, and Better Auth would read a POST's form body instead.
+        if (request.method !== "GET") return reject(400, "nathan-mcp authorizes by GET only");
+        if (!firstPartyMcpClientEnabled(env)) return reject(400, "The nathan-mcp client is turned off on this issuer");
+        // An admin-scoped client always shows the consent screen. Better Auth would otherwise reuse a
+        // remembered consent, and prompt=none could then mint an administrator code without the owner
+        // seeing it. Stored consents for it are also dropped, so no resume path can find one.
+        const prompts = (url.searchParams.get("prompt") ?? "").split(" ").filter(Boolean);
+        if (prompts.includes("none")) return reject(400, "nathan-mcp requires interactive consent");
+        await env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(NATHAN_MCP_CLIENT_ID).run();
+        if (!prompts.includes("consent")) {
+          url.searchParams.set("prompt", [...prompts, "consent"].join(" "));
+          return Response.redirect(url.href, 302);
+        }
+        await ensureNathanMcpClient(env, auth);
+      }
+    }
     const samlGate=await samlProtocolGate(request,env,url);
     if(samlGate)return samlGate;
     return auth.handler(request);
@@ -142,8 +167,11 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === "/consent" && request.method === "GET") {
     const { secret } = await auth.$context;
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
-    return consentPage(Boolean(verified), url.searchParams.get("client_id") ?? "Application", url.searchParams.get("scope") ?? "",
-      { issuer: issuer.host });
+    const clientId = url.searchParams.get("client_id") ?? "Application";
+    return consentPage(Boolean(verified), clientId, url.searchParams.get("scope") ?? "",
+      { issuer: issuer.host,
+        // NATH-59: say plainly that this is administrator access and where the code will go.
+        ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
   if (url.pathname === "/security" && request.method === "GET") {
     const session=await auth.api.getSession({headers:request.headers});
