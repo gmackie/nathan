@@ -64,8 +64,8 @@ export async function withoutReviewSession<T extends { session?: { id?: string }
  * the client. Every grant is then a JWT grant that accessTokenClaims re-checks on issue and refresh;
  * an opaque grant without a resource would skip that check and outlive the review login.
  */
-async function linkedResources(env: AuthEnv, clientId: string, query: string | null) {
-  const resources = [...new Set(new URLSearchParams(query ?? "").getAll("resource"))];
+export async function linkedResources(env: AuthEnv, clientId: string, requested: string | null | readonly string[]) {
+  const resources = [...new Set(typeof requested === "string" || requested === null ? new URLSearchParams(requested ?? "").getAll("resource") : requested)];
   if (!resources.length || resources.length > 8) return false;
   const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM "oauthClientResource" WHERE "clientId"=? AND "resourceId" IN (' +
     resources.map(() => "?").join(",") + ")").bind(clientId, ...resources).first<{ n: number }>();

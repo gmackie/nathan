@@ -62,9 +62,13 @@ function authorization(client, redirect, scope = "openid email", resource = RESO
  * An ineligible address gets the same neutral reply and a published challenge but no mail. */
 async function begin(client, redirect, email, { expectMail = true, scope, resource } = {}) {
   const flow = authorization(client, redirect, scope, resource);
-  const start = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + flow.params, { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
+  // Each simulated browser gets its own address, so Better Auth's per-IP limit (100 a minute) never
+  // throttles this file's many flows.
+  const ip = "203.0.113." + (++sequence % 250);
+  const start = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + flow.params, { redirect: "manual",
+    headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate", "CF-Connecting-IP": ip } });
   const login = new URL(start.headers.get("location") ?? (await start.json()).url, ORIGIN);
-  const hosted = await (await mf.dispatchFetch(login.href)).text();
+  const hosted = await (await mf.dispatchFetch(login.href, { headers: { "CF-Connecting-IP": ip } })).text();
   const href = hosted.match(/href="([^"]*\/sign-in\/email[^"]*)"/)?.[1];
   assert.ok(href, "hosted sign-in offers email");
   const query = new URL(href.replaceAll("&amp;", "&"), ORIGIN).search.slice(1);
@@ -97,7 +101,7 @@ async function tokensFor(flow, response) {
   }
   assert.equal(next.href.split("?")[0], flow.redirect);
   assert.equal(next.searchParams.get("state"), flow.state);
-  const exchanged = await mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  const exchanged = await mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", "CF-Connecting-IP": "203.0.113." + (++sequence % 250) },
     body: new URLSearchParams({ grant_type: "authorization_code", client_id: flow.client.client_id, redirect_uri: flow.redirect,
       code: next.searchParams.get("code"), code_verifier: flow.verifier, resource: RESOURCE }) });
   assert.equal(exchanged.status, 200, await exchanged.clone().text());
@@ -236,7 +240,7 @@ test("owner, operator, administrator, banned and unprovisioned accounts are refu
   assert.equal((await audits("review_code_sign_in", "refused_ineligible")).length, before + cases.length);
 });
 
-const refresh = (client, token) => mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+const refresh = (client, token) => mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", "CF-Connecting-IP": "203.0.113." + (++sequence % 250) },
   body: new URLSearchParams({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: token, resource: RESOURCE }) });
 
 test("a review session authorizes, consents and refreshes only for its own client, and only while its login is active", async () => {
@@ -302,6 +306,30 @@ test("a review session stops counting when its login expires or its code is re-a
   await (await mf.getWorker()).scheduled({ cron: "0 5 * * *" });
   assert.equal(await one("SELECT 1 FROM session WHERE id=?", sessionId), null);
   assert.equal(await one("SELECT 1 FROM oauthRefreshToken WHERE sessionId=? AND revoked IS NULL", sessionId), null);
+});
+
+test("a review session cannot smuggle a resource past authorize, and its grants end with the session", async () => {
+  const email = "smuggle@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email, { scope: "openid email offline_access" });
+  const { session, tokens } = await tokensFor(flow, await submit(flow, code));
+  // Better Auth reads a POSTed authorization from the form body only; a resource in the URL does not count.
+  const smuggled = authorization(parent, PARENT, "openid email offline_access", null);
+  const posted = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?resource=" + encodeURIComponent(RESOURCE), { method: "POST", redirect: "manual",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "text/html", Origin: ORIGIN, Cookie: session }, body: smuggled.params });
+  assert.equal(posted.status, 403);
+  assert.ok(!/[?&]code=/.test(posted.headers.get("location") ?? ""));
+  // A resource that is not linked to the client does not count either.
+  const unlinked = authorization(parent, PARENT, "openid email", "https://unlinked.review.test/api");
+  const r = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + unlinked.params,
+    { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate", Cookie: session } });
+  assert.equal(r.status, 403);
+  // Signing out ends the session, and the trigger revokes every token issued under it.
+  const sid = (await one("SELECT session_id FROM nathan_email_otp_sessions WHERE method='review_code' AND user_id=(SELECT id FROM \"user\" WHERE email=?)", email)).session_id;
+  assert.ok((await post("/api/auth/sign-out", {}, session)).status < 400);
+  assert.equal(await one("SELECT 1 FROM oauthRefreshToken WHERE sessionId=? AND revoked IS NULL", sid), null);
+  assert.notEqual((await refresh(parent, tokens.refresh_token)).status, 200);
 });
 
 test("a review code only completes an authorization that names a resource linked to its client", async () => {
