@@ -15,6 +15,10 @@ import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
 import {isAdminPrincipal} from "./admin-service";
+import { managementAllowsTotp } from "./security-policy";
+import { mailManagementPassword, ownerPasswordSnapshot } from "./management-password";
+import { managementPasskeyEndpoint } from "./management-passkey";
+import { managementTotpEndpoint } from "./management-totp";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
@@ -45,6 +49,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       ? { github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET } } : {})
   });
 
+  const twoFactor = hostedTwoFactor(instanceName(env));
+  const passkeys = passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env) });
+  if (managementAllowsTotp(env)) {
+    twoFactor.endpoints.verifyTOTP = managementTotpEndpoint(env, twoFactor.endpoints.verifyTOTP);
+    passkeys.endpoints.verifyPasskeyRegistration = managementPasskeyEndpoint(env, passkeys.endpoints.verifyPasskeyRegistration);
+  }
   return betterAuth({
     // NATH-43: the name users see (TOTP issuer fallback, emails); "gmacko" at id.gmac.io.
     appName: instanceName(env),
@@ -75,6 +85,10 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        if (operator && ctx.path === "/sign-in/email") {
+          const original = await ownerPasswordSnapshot(env);
+          if (original) return { context: { ownerPasswordAtStart: original } };
+        }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
@@ -153,8 +167,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     emailAndPassword: {
       enabled: env.ENABLE_PASSWORD === "true",
       requireEmailVerification: true,
-      sendResetPassword: async ({ user, url }) =>
-        sendAuthEmail(env, user.email, "Reset your Nathan password", url)
+      sendResetPassword: async ({ user, url, token }) => managementAllowsTotp(env)
+        ? mailManagementPassword(env,user,token) : sendAuthEmail(env, user.email, "Reset your Nathan password", url)
     },
     emailVerification: {
       // A pending owner can resend verification by presenting the original management password.
@@ -178,9 +192,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       admin(),
       organization(),
       // NATH-43: authenticator apps label the TOTP entry with this issuer (Better Auth's default is "Better Auth").
-      hostedTwoFactor(instanceName(env)),
+      twoFactor,
       ...(email ? [hostedEmailOTP(email.browser + "." + email.flow.generation)] : []),
-      passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env) }),
+      passkeys,
       jwt({disableSettingJwtHeader:true,jwks:{rotationInterval:30*24*60*60,gracePeriod:30*24*60*60}}),
       oauthProvider({
         loginPage: "/sign-in",

@@ -84,7 +84,7 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/plugins` | plugins.read | — | | plugin catalog (candidates) |
 | GET | `/bootstrap` | bootstrap.read | — | | `bootstrapStatus` (the administrator's own setup state; NATH-39) |
 | GET | `/audit` | audit.read | — | | `recentAudit` (latest 75) |
-| GET | `/users` | users.read | — | | `listUsers` |
+| GET | `/users` | users.read | optional `q` (name or email, up to 254 characters) | | `listUsers` |
 | GET | `/admins` | admins.read | — | | `listAdminGrants` |
 | POST | `/admins/grant` | admins.grant | `adminGrantInput` | 4 KB | `grantAdmin` |
 | POST | `/admins/revoke` | admins.revoke | `adminRevokeInput` | 4 KB | `revokeAdminGrant` |

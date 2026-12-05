@@ -95,10 +95,10 @@ async function ok(response) {
 // Better Auth rate-limits /sign-in/* per client IP; give each simulated browser its own.
 let client = 0;
 const ip = () => "198.51.100." + (++client % 250);
-async function startLogin(email = "jane@" + DOMAIN) {
+async function startLogin(email = "jane@" + DOMAIN, intent = {}) {
   const response = await mf.dispatchFetch(ORIGIN + "/sign-in/sso/start", {
     method: "POST", headers: { "Content-Type": "application/json", Origin: ORIGIN, "cf-connecting-ip": ip() },
-    body: JSON.stringify({ email })
+    body: JSON.stringify({ email, ...intent })
   });
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));
@@ -280,6 +280,15 @@ test("SP-initiated SAML login creates a session in workerd", async () => {
   assert.equal(user.v, 1, "just-in-time users inside the verified domain have a verified email");
   const account = await db.prepare('SELECT "providerId" AS p FROM "account" WHERE "providerId"=?').bind(PID).first();
   assert.ok(account, "SAML account linked to the connection");
+});
+
+test("shared enterprise sign-in honors the Studio destination and keeps passkey setup on the management host", async () => {
+  for (const [intent, destination] of [[{ studio: true }, "/studio"], [{ setup: "passkey" }, "/"]]) {
+    const { id, relayState } = await startLogin("jane@" + DOMAIN, intent);
+    const response = await post(samlResponse(good({ inResponseTo: id })), relayState);
+    assert.ok(sessionCookie(response));
+    assert.equal(new URL(response.headers.get("location"), ORIGIN).href, ORIGIN + destination);
+  }
 });
 
 test("tampered signed response is rejected", async () => {

@@ -19,6 +19,8 @@ export interface AuthEnv {
   NATHAN_BOOTSTRAP_REQUIRED?: string;
   NATHAN_ADMIN_STEPUP_REQUIRED?: string;
   NATHAN_ADMIN_STEPUP_METHOD?: string;
+  /** Enables authenticator app verification on the dedicated Access-protected management host. */
+  NATHAN_MANAGEMENT_AUTHENTICATORS?: "passkey-or-totp";
   NATHAN_ISSUER: string;
   /** Dedicated installation. NATHAN_ISSUER is the management origin; the named app binding serves NATHAN_APP_ORIGIN. */
   NATHAN_APP_ORIGIN?: string;

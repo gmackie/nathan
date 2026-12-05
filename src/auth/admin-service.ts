@@ -1,6 +1,7 @@
 import { resolveAppearance } from "../ui/appearance.ts";
 import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import { allowsAdminTotp, type AuthEnv } from "./env.ts";
+import { userBanned } from "../shared/token-claims.mjs";
 
 export type AdminActor = { id:string; email:string; role:"admin"; emailVerified:true };
 export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
@@ -9,6 +10,9 @@ export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
   const emails=(env.NATHAN_ADMIN_EMAILS||"").split(",").map(e=>e.trim().toLowerCase()).filter(Boolean);
   return Boolean(u.emailVerified===true && u.role==="admin" && typeof u.id==="string"
     && typeof u.email==="string" && emails.includes(u.email.toLowerCase()));
+}
+function isManualAdmin(user: unknown, env: AuthEnv) {
+  return env.NATHAN_BOOTSTRAP_REQUIRED !== "true" && isAdminUser(user, env);
 }
 export async function audit(env:AuthEnv,actor:string,action:string,target:string,outcome:string) {
   await env.DB.prepare("INSERT INTO nathan_security_audit (id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
@@ -170,12 +174,25 @@ export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,
   return {clientId,disabled,note:"Existing bearer access tokens may remain valid until expiration; revoke tokens separately if required."};
 }
 
-/** Read-only administrative user directory. Never expose credentials or sessions. */
-export async function listUsers(env:AuthEnv) {
+export type DirectoryUser = {id:string;name:string;email:string;emailVerified:number;role:string|null;banned:number|null;
+  banExpires:string|number|null;createdAt:string;owner:number;adminGrant:number;deprovisioned:number};
+
+/** Search the full directory, including accounts older than the recent-users list. */
+export async function listUsers(env:AuthEnv, query = "", offset = 0, limit = 100) {
   const rows=await env.DB.prepare(
-    'SELECT "id","name","email","emailVerified","role","banned","createdAt" FROM "user" ORDER BY "createdAt" DESC LIMIT 100'
-  ).all();
-  return rows.results;
+    `SELECT u.id,u.name,u.email,u.emailVerified,u.role,u.banned,u.banExpires,u.createdAt,
+      EXISTS(SELECT 1 FROM nathan_bootstrap_status b WHERE b.id='primary' AND b.admin_user_id=u.id) AS owner,
+      EXISTS(SELECT 1 FROM nathan_admin_grants g WHERE g.user_id=u.id AND g.email=lower(u.email) AND g.enabled=1) AS adminGrant,
+      EXISTS(SELECT 1 FROM nathan_scim_users d WHERE d.user_id=u.id AND d.link_state='deprovisioned' AND d.override_cause IS NULL) AS deprovisioned
+     FROM "user" u WHERE ?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.name),lower(?1))>0
+     ORDER BY u.createdAt DESC,u.id LIMIT ?2 OFFSET ?3`
+  ).bind(query,limit,offset).all<DirectoryUser>();
+  return rows.results.map(({banExpires,...u}) => {
+    const blocked = userBanned({...u,banExpires});
+    const administrator = !blocked && !u.deprovisioned && u.emailVerified === 1 && u.role === "admin" &&
+      (u.adminGrant === 1 || isManualAdmin({...u,emailVerified:true},env));
+    return {...u,blocked,administrator};
+  });
 }
 
 function validatedProviderId(value:any):string{
@@ -233,8 +250,8 @@ export async function verifyEnterpriseDomain(auth:any,env:AuthEnv,headers:Header
  * require a verified account, an admin role and an explicit current D1 grant.
  */
 export async function isBootstrapOwner(user:unknown,env:AuthEnv):Promise<boolean>{
+  if(env.NATHAN_BOOTSTRAP_REQUIRED!=="true")return isManualAdmin(user,env);
   if(!isAdminUser(user,env))return false;
-  if(env.NATHAN_BOOTSTRAP_REQUIRED!=="true")return true;
   const u=user as AdminActor;
   const row=await env.DB.prepare(
     "SELECT admin_user_id,admin_email,state FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
@@ -278,35 +295,39 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
   if(input?.confirm!=="CONFIRM GRANT ADMIN "+email)
     throw Error("Explicit admin grant confirmation required");
   const users=await env.DB.prepare(
-    'SELECT "id" AS id,"emailVerified" AS verified,"banned" AS banned FROM "user" WHERE lower("email")=? LIMIT 2'
-  ).bind(email).all<{id:string;verified:number;banned:number}>();
-  if(users.results.length!==1||users.results[0].verified!==1||users.results[0].banned===1)
+    'SELECT id,emailVerified AS verified,banned,banExpires FROM "user" WHERE lower(email)=? LIMIT 2'
+  ).bind(email).all<{id:string;verified:number;banned:number|null;banExpires:string|number|null}>();
+  const [selected] = users.results;
+  if(users.results.length!==1 || selected.verified!==1 || userBanned(selected))
     throw Error("User must exist, have a verified email and not be suspended");
-  const id=users.results[0].id;
+  const id=selected.id;
+  if (input.id !== undefined && input.id !== id) throw Error("The selected account has changed");
   const original=await env.DB.prepare(
     "SELECT admin_user_id FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
   ).first<{admin_user_id:string|null}>();
   if(id===original?.admin_user_id)throw Error("Initial bootstrap owner already has administrator authority");
   await audit(env,actor,"admin_grant",id,"attempted");
   try {
-    // Check policy and insert the grant atomically with respect to tightening or factor removal.
+    // Recheck the selected account and shared-issuer passkey policy in the same transaction as the grant.
     const sharedPolicy = Number(allowsAdminTotp(env));
     const [grant] = await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled) "+
-        "SELECT id,lower(email),?,1 FROM user WHERE id=? AND lower(email)=? AND emailVerified=1 AND COALESCE(banned,0)=0 "+
-        "AND (?=0 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1) "+
-        "OR EXISTS(SELECT 1 FROM passkey WHERE userId=user.id)) "+
-        "ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch() "+
-        "RETURNING user_id"
-      ).bind(actor,id,email,sharedPolicy),
+      env.DB.prepare(`INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled)
+        SELECT u.id,lower(u.email),?1,1 FROM user u WHERE u.id=?2 AND lower(u.email)=?3 AND u.emailVerified=1
+        AND u.banned IS ?4 AND u.banExpires IS ?5 AND (SELECT count(*) FROM user WHERE lower(email)=?3)=1
+        AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id)
+        AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL)
+        AND (?6=0 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
+          OR EXISTS(SELECT 1 FROM passkey WHERE userId=u.id))
+        ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch()
+        RETURNING user_id`).bind(actor,id,email,selected.banned,selected.banExpires,sharedPolicy),
       env.DB.prepare("UPDATE user SET role='admin' WHERE id=? AND changes()=1").bind(id),
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+        "SELECT ?,?,'admin_grant',?,'succeeded' WHERE changes()=1").bind(crypto.randomUUID(),actor,id),
       // A deletion started as an ordinary user must see last-key protection once promotion commits.
       env.DB.prepare("UPDATE nathan_security_overrides SET protect_last_passkey=1 WHERE id='primary' " +
         "AND ?=1 AND changes()=1 AND require_recent_admin_passkey=1 AND protect_last_passkey=0").bind(sharedPolicy)
     ]);
     if (!grant.results.length) throw Error("Check the verified user and their required passkey enrollment");
-    await audit(env,actor,"admin_grant",id,"succeeded");
     return {id,email,enabled:true,
       note:"Administrator added. Their session must meet the installation's enrollment and verification requirements."};
   }catch(e){await audit(env,actor,"admin_grant",id,"failed");throw e;}
@@ -324,12 +345,13 @@ export async function revokeAdminGrant(env:AuthEnv,input:any,actor:string){
     .bind(id).first<{enabled:number}>();
   if(!grant||grant.enabled!==1)throw Error("Active admin grant not found");
   await env.DB.batch([
-    env.DB.prepare("UPDATE nathan_admin_grants SET enabled=0,updated_at=unixepoch() WHERE user_id=?")
+    env.DB.prepare("UPDATE nathan_admin_grants SET enabled=0,grant_generation=grant_generation+1,updated_at=unixepoch() WHERE user_id=?")
       .bind(id),
     env.DB.prepare('UPDATE "user" SET "role"=? WHERE "id"=?')
       .bind("user",id),
     env.DB.prepare('DELETE FROM "session" WHERE "userId"=?').bind(id),
-    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id)
+    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id),
+    env.DB.prepare("DELETE FROM verification WHERE value=? AND identifier GLOB 'reset-password:*'").bind(id)
   ]);
   await audit(env,actor,"admin_revoke",id,"succeeded");
   return {id,enabled:false,note:"Better Auth sessions were revoked; existing external JWTs need expiry/online introspection."};

@@ -26,9 +26,10 @@ const NL = "\n\n";
 // ---- Administrators and policy ----------------------------------------------------------------
 
 export const admins = {
-  grant: (email: string): Confirmation => ({
+  grant: (email: string, classCheck = false): Confirmation => ({
     title: "Grant administrator", phrase: "CONFIRM GRANT ADMIN " + email, confirmLabel: "Grant administrator",
-    question: "Grant administrator rights to verified Nathan account " + email + "?"
+    question: "Grant administrator rights to verified Nathan account " + email + "?" +
+      (classCheck ? " This address will be reserved for Studio and its ClassCheck customer sign-in will stop." : "")
   }),
   revoke: (id: string): Confirmation => ({
     title: "Revoke administrator", phrase: "CONFIRM REVOKE ADMIN " + id, destructive: true, confirmLabel: "Revoke",

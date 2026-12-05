@@ -58,7 +58,7 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_rbac_feed_user_ban ON user", "nathan_rbac_feed_user_delete ON user",
       "nathan_realm_client_link_disabled ON nathan_realm_clients", "nathan_realm_client_starts_disabled ON oauthClient",
       "nathan_reconcile_app_grants ON nathan_app_provisions", "nathan_retire_app_provision ON nathan_app_provisions",
-      "nathan_scim_ban_changed ON user"]);
+      "nathan_scim_ban_changed ON user", "nathan_totp_protect_enrollment ON twoFactor", "nathan_totp_single_enrollment ON twoFactor"]);
 });
 
 test("Better Auth's admin banUser and unbanUser write user.banned and user.unbanned to the change feed", async () => {

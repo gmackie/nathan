@@ -6,6 +6,7 @@ import { scimSessionGuard } from "./scim/session-guard";
 import { claimInvitationStatement } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
 import { reviewSubject } from "./review-login";
+import { ownerPasswordUnchanged, type OwnerPasswordSnapshot } from "./management-password";
 
 const refuseEmail = () => new APIError("FORBIDDEN", { message: "Email sign-in unavailable" });
 
@@ -88,7 +89,19 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           // Re-evaluate review eligibility against the subject Better Auth is actually signing in.
           if (flow?.review && await reviewSubject(env, flow.review.clientId, flow.email, session.userId) !== session.userId) throw refuseEmail();
         },
-        after: async (session: any) => {
+        after: async (session: any, ctx: any) => {
+          const original = ctx?.ownerPasswordAtStart as OwnerPasswordSnapshot | undefined;
+          if (original) {
+            // A reset can commit after password verification and before session insertion.
+            // Check here before Better Auth sets the session cookie or returns its token.
+            try {
+              if (!await ownerPasswordUnchanged(env, original, session.userId))
+                throw new APIError("UNAUTHORIZED", { message: "Your password changed. Sign in again with your new password." });
+            } catch (error) {
+              await env.DB.prepare('DELETE FROM "session" WHERE id=?').bind(session.id).run();
+              throw error;
+            }
+          }
           if (!flow) return;
           try {
             await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted,method,review_client_id) VALUES (?,?,1,?,?)")

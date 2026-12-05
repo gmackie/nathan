@@ -45,6 +45,7 @@ import { Tokens } from "./panels/Tokens.tsx";
 export interface StudioAppProps {
   /** The signed-in administrator (display only). */
   email: string;
+  classCheck?: boolean;
 }
 
 type IconType = ComponentType<{ className?: string }>;
@@ -55,7 +56,7 @@ interface PanelDef { id: string; label: string; icon: IconType; render: (p: Stud
 export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
   { group: "Instance", panels: [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} /> },
-    { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: () => <Admins /> },
+    { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: p => <Admins classCheck={p.classCheck} /> },
     { id: "audit", label: "Audit log", icon: ic(ClipboardText), render: () => <Audit /> }
   ] },
   { group: "Applications", panels: [
@@ -87,7 +88,7 @@ export function panelFromHash(hash: string): string | null {
   return m && PANELS.has(m[1]) ? m[1] : null;
 }
 
-export function StudioApp({ email }: StudioAppProps) {
+export function StudioApp({ email, classCheck }: StudioAppProps) {
   const [panel, setPanel] = useState(DEFAULT_PANEL);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -125,6 +126,7 @@ export function StudioApp({ email }: StudioAppProps) {
             ))}
           </Sidebar.Content>
           <Sidebar.Footer>
+            <LinkButton href="/studio/users" variant="secondary" size="sm">Manage users</LinkButton>
             <LinkButton href="/security" variant="ghost" size="sm">My security</LinkButton>
             <LinkButton href="/sign-in" variant="ghost" size="sm">Switch identity</LinkButton>
           </Sidebar.Footer>
@@ -139,7 +141,7 @@ export function StudioApp({ email }: StudioAppProps) {
             <Banner variant="alert" icon={<Info size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />} title="Account admission changed"
               description={notice} action={<LinkButton href="#/admission" variant="secondary" size="sm">Choose the admission mode</LinkButton>} />
           ) : null}
-          {current.render({ email, refreshNotice })}
+          {current.render({ email, classCheck, refreshNotice })}
         </main>
       </Sidebar.Provider>
     </ConfirmProvider>
