@@ -122,7 +122,7 @@ async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: 
   const review = !isFactor && REVIEW_CODE.test(digits);
   const reviewed = review && await checkReviewCode(env, flow, clientId, digits);
   if (reviewed) {
-    flow.review = { clientId: clientId! };
+    flow.review = { clientId: clientId!, codeHash: reviewed.codeHash };
     await env.DB.prepare("DELETE FROM verification WHERE identifier IN (?,?)").bind(canonical, record?.identifier ?? canonical).run();
   }
   const auth = createAuth(env, undefined, { browser, flow, proofIdentifier: reviewed ? canonical : record?.identifier });
@@ -174,16 +174,16 @@ async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: 
   const sessionId = flow.issuedSessionId;
   if (!sessionId) return invalid();
   const reviewClient = flow.review?.clientId;
-  // A review login revoked or expired during redemption loses the same completion claim.
+  // A review login revoked, expired or given a new code during redemption loses the same completion claim.
   const stillReviewable = reviewClient ? " AND EXISTS(SELECT 1 FROM nathan_review_logins r WHERE r.client_id=? " +
-    "AND r.email=nathan_email_sign_ins.email AND r.revoked_at IS NULL AND r.expires_at>unixepoch())" : "";
+    "AND r.email=nathan_email_sign_ins.email AND r.revoked_at IS NULL AND r.expires_at>unixepoch() AND r.code_hash=?)" : "";
   const [, audit, used] = await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE id=? AND generation=? AND expires_at>unixepoch() " +
       'AND EXISTS(SELECT 1 FROM session s JOIN "user" u ON u.id=s.userId WHERE s.id=? AND u.email=nathan_email_sign_ins.email ' +
       "AND (NOT EXISTS(SELECT 1 FROM nathan_app_provisions WHERE user_id=u.id) OR EXISTS(SELECT 1 FROM nathan_active_app_provisions WHERE user_id=u.id)) " +
       "AND COALESCE(u.twoFactorEnabled,0)=EXISTS(SELECT 1 FROM twoFactor WHERE userId=u.id AND COALESCE(verified,1)=1) " +
       "AND (COALESCE(u.twoFactorEnabled,0)=0 OR (?=1 AND second_factor IS NOT NULL)))" + stillReviewable)
-      .bind(flow.id, flow.generation, sessionId, Number(isFactor), ...(reviewClient ? [reviewClient] : [])),
+      .bind(flow.id, flow.generation, sessionId, Number(isFactor), ...(reviewClient ? [reviewClient, flow.review!.codeHash] : [])),
     reviewClient
       ? env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
         "SELECT ?,user_id,'review_code_sign_in',?,'succeeded' FROM nathan_email_otp_sessions WHERE session_id=? AND method='review_code' AND changes()=1")

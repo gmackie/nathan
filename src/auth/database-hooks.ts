@@ -104,8 +104,8 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           }
           if (!flow) return;
           try {
-            await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted,method,review_client_id) VALUES (?,?,1,?,?)")
-              .bind(session.id, session.userId, flow.review ? "review_code" : "email", flow.review?.clientId ?? null).run();
+            await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted,method,review_client_id,review_code_hash) VALUES (?,?,1,?,?,?)")
+              .bind(session.id, session.userId, flow.review ? "review_code" : "email", flow.review?.clientId ?? null, flow.review?.codeHash ?? null).run();
             flow.issuedSessionId = session.id;
           } catch (error) {
             await env.DB.prepare('DELETE FROM "session" WHERE id=?').bind(session.id).run();

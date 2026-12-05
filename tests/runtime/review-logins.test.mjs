@@ -51,17 +51,17 @@ async function reviewLogin(clientId, email, code, { expires = "+86400", revoked 
     "VALUES (?,?,?,'test',unixepoch()-10,unixepoch()" + expires + ",?)", clientId, email, await reviewCodeHash(clientId, email, code), revoked);
 }
 
-function authorization(client, redirect, scope = "openid email") {
+function authorization(client, redirect, scope = "openid email", resource = RESOURCE) {
   const verifier = randomKey(), state = randomKey(), nonce = randomKey();
   const params = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirect,
-    scope, state, nonce, resource: RESOURCE,
+    scope, state, nonce, ...(resource ? { resource } : {}),
     code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
   return { params, verifier, state, nonce };
 }
 /** Start a hosted OIDC sign-in for the client and request the email code; returns the flow.
  * An ineligible address gets the same neutral reply and a published challenge but no mail. */
-async function begin(client, redirect, email, { expectMail = true, scope } = {}) {
-  const flow = authorization(client, redirect, scope);
+async function begin(client, redirect, email, { expectMail = true, scope, resource } = {}) {
+  const flow = authorization(client, redirect, scope, resource);
   const start = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + flow.params, { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
   const login = new URL(start.headers.get("location") ?? (await start.json()).url, ORIGIN);
   const hosted = await (await mf.dispatchFetch(login.href)).text();
@@ -288,14 +288,36 @@ test("a review session stops counting when its login expires or its code is re-a
       : await post("/api/auth" + path, {}, session);
     assert.equal(r.status, 403, path);
   }
-  // A re-added (newer) code makes sessions from the earlier code stop counting.
-  await sql("UPDATE nathan_review_logins SET created_at=unixepoch()+5 WHERE client_id=? AND email=?", parent.client_id, email);
+  // A re-added or rotated code makes sessions from the earlier code stop counting.
+  const original = (await one("SELECT code_hash FROM nathan_review_logins WHERE client_id=? AND email=?", parent.client_id, email)).code_hash;
+  await sql("UPDATE nathan_review_logins SET code_hash=? WHERE client_id=? AND email=?", await reviewCodeHash(parent.client_id, email, newCode()), parent.client_id, email);
   await noCode(await authorize(authorization(parent, PARENT).params), "re-added");
   assert.equal((await (await refresh(parent, tokens.refresh_token)).json()).error, "invalid_grant");
   // An expired login also stops the session, with or without a resource.
-  await sql("UPDATE nathan_review_logins SET created_at=unixepoch()-10, expires_at=unixepoch()-1 WHERE client_id=? AND email=?", parent.client_id, email);
+  await sql("UPDATE nathan_review_logins SET code_hash=?, expires_at=unixepoch()-1 WHERE client_id=? AND email=?", original, parent.client_id, email);
   await noCode(await authorize(authorization(parent, PARENT).params), "expired");
   await noCode(await authorize(bare.params), "expired, no resource");
+  // Scheduled maintenance ends the expired login's sessions and revokes their tokens without operator action.
+  const sessionId = (await one("SELECT session_id FROM nathan_email_otp_sessions WHERE method='review_code' AND user_id=(SELECT id FROM \"user\" WHERE email=?)", email)).session_id;
+  await (await mf.getWorker()).scheduled({ cron: "0 5 * * *" });
+  assert.equal(await one("SELECT 1 FROM session WHERE id=?", sessionId), null);
+  assert.equal(await one("SELECT 1 FROM oauthRefreshToken WHERE sessionId=? AND revoked IS NULL", sessionId), null);
+});
+
+test("a review code only completes an authorization that names a resource linked to its client", async () => {
+  const email = "resourceless@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const before = (await audits("review_code_sign_in", "refused_resource")).length;
+  // Started without a resource, the flow would mint opaque tokens that never pass accessTokenClaims.
+  const flow = await begin(parent, PARENT, email, { resource: null });
+  await refusedLike(await submit(flow, code));
+  assert.equal((await audits("review_code_sign_in", "refused_resource")).length, before + 1);
+  assert.equal(await one("SELECT 1 FROM nathan_email_otp_sessions WHERE user_id=(SELECT id FROM \"user\" WHERE email=?)", email), null);
+  // The emailed code still completes the same flow; only the review code needs a resource.
+  const fresh = await begin(parent, PARENT, email, { resource: null });
+  const done = await submit(fresh, fresh.emailed);
+  assert.equal(done.status, 200, await done.clone().text());
 });
 
 test("a review session cannot manage credentials, and an account with a passkey is not eligible", async () => {

@@ -1,5 +1,5 @@
 import { serveUiAsset } from "../ui/assets.ts";
-import { withoutReviewSession } from "./review-login";
+import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
@@ -123,7 +123,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if (pending) return pending;
     // A signed-in browser with nothing to resume lands on its account page; sending it to
     // /sign-in looped every successful sign-in back to the sign-in page.
-    const session = await auth.api.getSession({ headers: request.headers });
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!session?.user?.id) return Response.redirect(issuer.origin + "/sign-in", 302);
     if (env[managementEmail]) return Response.redirect(issuer.origin + "/studio/users", 302);
     return Response.redirect(issuer.origin + "/security", 302);
@@ -133,7 +133,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     // there is nothing to sign in to; a prompt=login authorization keeps its signed query and the page.
     const studioSignIn = !url.searchParams.has("sig") && url.searchParams.get("setup") === "admin";
     if (!url.searchParams.has("sig")) {
-      const session = await auth.api.getSession({ headers: request.headers });
+      const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
       if (session?.user?.id) {
         const destination = studioSignIn ? "/studio" : env[managementEmail] ? "/studio/users" : "/security";
         return Response.redirect(issuer.origin + destination, 302);
@@ -154,17 +154,17 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       { issuer: issuer.host });
   }
   if (url.pathname === "/security" && request.method === "GET") {
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!session?.user?.id)return Response.redirect(issuer.origin+"/sign-in",302);
     return securityPage(session.user.email, Boolean(env[managementEmail]));
   }
 
   if(url.pathname==="/security/api/totp-qr" && request.method==="POST"){
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     return totpQrResponse(request,issuer.origin,Boolean(session?.user?.id));
   }
   if(url.pathname==="/security/api/bootstrap" && request.method==="GET"){
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!session?.user?.id)return reject(401,"Authenticated session required");
     const status = await bootstrapStatus(env,session.user.id);
     const administrator = await isAdmin(session,env);
@@ -177,7 +177,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if(url.pathname==="/security/api/bootstrap/complete" && request.method==="POST"){
     if(request.headers.get("Origin")!==issuer.origin || request.headers.get("Sec-Fetch-Site")==="cross-site")
       return reject(403,"Cross-origin request denied");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isBootstrapOwner(session?.user,env))return reject(403,"Verified initial admin account required");
     if (await isEmailSession(env.DB, session!.session.id)) return reject(403,"Sign in with an existing authenticator to complete administrator enrollment");
     try{
@@ -186,7 +186,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   }
 
   if ((url.pathname === "/studio" || url.pathname === "/studio/users") && request.method === "GET") {
-    const session = await auth.api.getSession({ headers: request.headers });
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!session && env[managementEmail]) return Response.redirect(issuer.origin + "/sign-in", 302);
     if (!session && request.headers.get("Accept")?.includes("text/html"))
       return Response.redirect(issuer.origin + "/sign-in?setup=admin", 302);
@@ -210,7 +210,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   }
   if (url.pathname === STUDIO_API_V1 || url.pathname.startsWith(STUDIO_API_V1 + "/")) return handleStudioApiV1(request, env, auth);
   if (["/studio/api/clients", "/studio/api/status", "/studio/api/plugins", "/studio/api/audit", "/studio/api/apps", "/studio/api/sso", "/studio/api/users", "/studio/api/realm", "/studio/api/realm/clients", "/studio/api/providers", "/studio/api/scim/connections", "/studio/api/admins", "/studio/api/security-policy"].includes(url.pathname) && request.method === "GET") {
-    const session = await auth.api.getSession({ headers: request.headers });
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!await isAdmin(session, env) || !await mayAdminister(env,session!.user.id,session!.session.id)) return reject(403, "Admin enrollment incomplete");
     if (url.pathname === "/studio/api/status") {
       return Response.json(await studioStatus(env), {headers: {"Cache-Control":"no-store"}});
@@ -260,7 +260,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
         request.headers.get("Sec-Fetch-Site") === "cross-site") return reject(403,"Cross-origin request denied");
     if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json")
       return reject(415,"JSON required");
-    const session = await auth.api.getSession({headers:request.headers});
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id)) return reject(403,"Admin enrollment incomplete");
     const raw=await request.text();
     if(raw.length>16384)return reject(413,"Request too large");
@@ -291,7 +291,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))return reject(403,"Admin enrollment incomplete");
     const raw=await request.text();
     if(raw.length>8192)return reject(413,"Registration too large");
@@ -311,7 +311,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-9: a Studio test sign-in lands here after the provider callback. The session may
   // belong to the test account, so authority comes from the admin-issued single-use ticket.
   if(url.pathname==="/studio/providers/test-complete" && request.method==="GET"){
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     try{
       const result=await completeProviderTest(env,url.searchParams.get("ticket"),
         session?.session?.id&&session.user?.id?{sessionId:session.session.id,userId:session.user.id}:null);
@@ -326,7 +326,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))return reject(403,"Admin enrollment incomplete");
     const raw=await request.text();
     if(raw.length>16384)return reject(413,"Provider input too large");
@@ -350,7 +350,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Verified administrator with completed enrollment required");
     const raw=await request.text();
@@ -375,7 +375,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) ||
        !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment and privileged session required");
@@ -393,7 +393,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env)||
        !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Complete admin enrollment and verify your authenticator");
@@ -411,7 +411,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === "/studio/api/clients/status" && request.method === "POST") {
     if (request.headers.get("Origin") !== issuer.origin) return reject(403, "Cross-origin request denied");
     if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") return reject(415, "JSON required");
-    const session = await auth.api.getSession({ headers: request.headers });
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!await isAdmin(session, env) || !await mayAdminister(env,session!.user.id,session!.session.id)) return reject(403, "Admin enrollment incomplete");
     const raw = await request.text();
     if (raw.length > 4096) return reject(413, "Request too large");
@@ -428,7 +428,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if (request.headers.get("Origin") !== issuer.origin ||
         request.headers.get("Sec-Fetch-Site") === "cross-site") return reject(403,"Cross-origin request denied");
     if (request.headers.get("Content-Type")?.split(";")[0] !== "application/json") return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if (!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id)) return reject(403,"Admin enrollment incomplete");
     const raw=await request.text();
     if(raw.length>8192)return reject(413,"Request too large");
@@ -442,7 +442,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
 
   // NATH-11: SCIM lifecycle (linking/JIT toggles, group mappings, status). Admin-only, stepped up, audited.
   if (url.pathname === "/studio/api/scim/connection" && request.method === "GET") {
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     try{return Response.json(await scimConnectionView(env,url.searchParams.get("id"),
@@ -457,7 +457,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Verified administrator with completed enrollment required");
     const raw=await request.text();
@@ -476,7 +476,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-11 review fixes: administrator reviews, keep active / unlink, outbox head and skip.
   // Admin-only with fresh step-up (mayAdminister), same-origin JSON writes, exact confirmation, audited.
   if (url.pathname === "/studio/api/scim/outbox" && request.method === "GET") {
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     try{return Response.json(await scimOutboxView(env,url.searchParams.get("id")),{headers:{"Cache-Control":"no-store"}})}
@@ -487,7 +487,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Verified administrator with completed enrollment required");
     const raw=await request.text();
@@ -505,7 +505,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
 
   // NATH-13: roles and minimal RBAC (reads and writes need an enrolled, stepped-up administrator).
   if (["/studio/api/rbac","/studio/api/rbac/groups","/studio/api/rbac/group"].includes(url.pathname) && request.method === "GET") {
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     try{
@@ -520,7 +520,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
        request.headers.get("Sec-Fetch-Site")==="cross-site")return reject(403,"Cross-origin request denied");
     if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
       return reject(415,"JSON required");
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     const raw=await request.text();
@@ -544,7 +544,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
         return reject(415,"JSON required");
     }
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     if(request.method==="GET")return Response.json(await tokenOverview(env),{headers:{"Cache-Control":"no-store"}});
@@ -566,7 +566,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
         return reject(415,"JSON required");
     }
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     if(request.method==="GET")return Response.json(await mcpOverview(env),{headers:{"Cache-Control":"no-store"}});
@@ -587,7 +587,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")
         return reject(415,"JSON required");
     }
-    const session=await auth.api.getSession({headers:request.headers});
+    const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     if(!await isAdminPrincipal(session?.user,env) || !await mayAdminister(env,session!.user.id,session!.session.id))
       return reject(403,"Admin enrollment incomplete");
     if(request.method==="GET")return Response.json(await admissionOverview(env),{headers:{"Cache-Control":"no-store"}});
@@ -630,6 +630,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await pruneRbacChanges(env);
   await pruneMcp(env);
   await pruneSamlIdp(env);
+  await pruneReviewSessions(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
   await deliverLogouts(env,{limit:100}).catch(()=>{});
 }
