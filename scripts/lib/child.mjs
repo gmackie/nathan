@@ -388,12 +388,12 @@ export async function locateParent(api, parentIssuer) {
   return { workerName: domain.service, databaseId };
 }
 
-/** Adds the child to the parent's registry (migration 0035). The row grants nothing. */
+/** Adds the child to the parent's registry (migration 0036). The row grants nothing. */
 export async function registerChild(api, manifest, { actor, parent } = {}) {
   const located = parent ?? await locateParent(api, manifest.parentIssuer);
   const [tables] = await api.batchDatabase(located.databaseId,
     [{ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name='nathan_fleet_instances'", params: [] }]);
-  if (!tables.length) throw Error("The parent has no fleet registry yet (migration 0035). Upgrade the parent, then run `child register` again.");
+  if (!tables.length) throw Error("The parent has no fleet registry yet (migration 0036). Upgrade the parent, then run `child register` again.");
   const results = await api.batchDatabase(located.databaseId, registryStatements(manifest, actor ?? "cli:" + manifest.accountId));
   const row = results[2]?.[0];
   const expected = { child_issuer: manifest.issuer, parent_issuer: manifest.parentIssuer, app: manifest.app, stage: manifest.stage,

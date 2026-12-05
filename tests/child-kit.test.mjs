@@ -275,7 +275,7 @@ test("the parent registry records an owned child once, audits it and refuses a c
   await assert.rejects(registerChild(api, { ...other, databaseId: DB_ID }, { parent }));
   assert.equal(parentDb.prepare("SELECT count(*) AS n FROM nathan_fleet_instances").get().n, 1);
   const empty = new DatabaseSync(":memory:");
-  await assert.rejects(registerChild({ batchDatabase: async (_id, s) => s.map(x => empty.prepare(x.sql).all(...x.params)) }, manifest, { parent }), /migration 0035/);
+  await assert.rejects(registerChild({ batchDatabase: async (_id, s) => s.map(x => empty.prepare(x.sql).all(...x.params)) }, manifest, { parent }), /migration 0036/);
   assert.equal(registryStatements(manifest, "cli:x").length, 3);
 });
 

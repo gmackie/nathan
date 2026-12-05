@@ -89,7 +89,7 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
   const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
   const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin);
-  // NATH-23: the reservation makes the inserted client disabled in the same statement (0036).
+  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037).
   const registration = input.startDisabled === true ? crypto.randomUUID() : undefined;
   const metadata = {
     ...(input.appearance === undefined ? {} : { appearance: input.appearance }),

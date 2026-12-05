@@ -1,5 +1,5 @@
 /**
- * NATH-23: the parent's registry of provisioned child instances (migration 0035).
+ * NATH-23: the parent's registry of provisioned child instances (migration 0036).
  *
  * The child provisioning CLI writes a row with operator Cloudflare authority over the parent's
  * D1 database, in the same batch as its audit record. A row is an inventory entry: it grants no
