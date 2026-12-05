@@ -124,6 +124,8 @@ async function discovery(env: PeerEnv) {
 
 Bind the full service to trusted peer code that may carry users' credentials. RPC has no edge-verified client IP. Nathan discards IP forwarding headers supplied by a peer, so its calls share the unknown-address rate limit. Public HTTPS requests retain Cloudflare's edge IP attribution.
 
+A separate Nathan Worker can also serve a host application's own origin, with no hostname of its own. Set `NATHAN_ISSUER` to the host's origin, attach no route, and have the host forward Nathan's routes (listed above) to `handle(request)`. Give that binding the props `{ "forwardsClientIp": true }`. Cloudflare's edge sets `CF-Connecting-IP` on the host's origin, so Nathan keeps a valid address from it for rate limits and drops the other forwarding headers. Without the prop, every browser would share one rate-limit bucket. For `GET /`, the host calls `resume(request)` first and returns its response when it isn't null. That finishes a pending MCP or SAML sign-in, as `withNathan` does in a mounted Worker. Nathan's Studio then shares the host's origin, so a script injected into the host's pages runs with an administrator's Studio session. Give the host a strict Content Security Policy.
+
 ## Verify the installation
 
 - From the app origin, verify discovery, successful sign-in, and `/me` with an allowed user. Sign out and verify access is denied. Repeat with an ungranted or disabled app and with a request to an alternate hostname.

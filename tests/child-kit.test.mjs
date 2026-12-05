@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
-  assessInventory, childPlan, configPath, hostMatchesPattern, manifestPath, provisionChild, registerChild, registryStatements,
+  assessInventory, childPlan, configPath, ownerPromotionStatements, promotionReview, hostMatchesPattern, manifestPath, provisionChild, registerChild, registryStatements,
   renderWranglerConfig
 } from "../scripts/lib/child.mjs";
-import { checkDiscoveryIssuer, checkLegacyHost, deliveryIssuer, gmackoRedirectUri } from "../scripts/lib/child-client.mjs";
+import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "../scripts/lib/child-client.mjs";
 import { stripJsonc } from "../scripts/lib/wrangler.mjs";
 
 const ACCOUNT = "c".repeat(32);
@@ -275,7 +275,7 @@ test("the parent registry records an owned child once, audits it and refuses a c
   await assert.rejects(registerChild(api, { ...other, databaseId: DB_ID }, { parent }));
   assert.equal(parentDb.prepare("SELECT count(*) AS n FROM nathan_fleet_instances").get().n, 1);
   const empty = new DatabaseSync(":memory:");
-  await assert.rejects(registerChild({ batchDatabase: async (_id, s) => s.map(x => empty.prepare(x.sql).all(...x.params)) }, manifest, { parent }), /migration 0035/);
+  await assert.rejects(registerChild({ batchDatabase: async (_id, s) => s.map(x => empty.prepare(x.sql).all(...x.params)) }, manifest, { parent }), /migration 0036/);
   assert.equal(registryStatements(manifest, "cli:x").length, 3);
 });
 
@@ -318,14 +318,14 @@ function legacyApi({ domains = [{ hostname: "kanbanger-id-beta.gmac.io", service
   };
 }
 
-test("a legacy host must be one Worker's Custom Domain with its own DNS record, never wildcard-answered", async () => {
-  assert.deepEqual(await checkLegacyHost(legacyApi(), "kanbanger-id-beta.gmac.io"), { zone: "gmac.io", worker: "nathan-kanbanger-beta-auth" });
-  await assert.rejects(checkLegacyHost(legacyApi(), "kanbanger-id-beta.example.com"), /No active Cloudflare zone/);
-  await assert.rejects(checkLegacyHost(legacyApi({ domains: [] }), "kanbanger-id-beta.gmac.io"), /not attached to exactly one Worker/);
-  await assert.rejects(checkLegacyHost(legacyApi({ domains: [{ hostname: "other.gmac.io", service: "x" }] }), "kanbanger-id-beta.gmac.io"), /not attached/);
+test("a child host must be one Worker's Custom Domain with its own DNS record, never wildcard-answered", async () => {
+  assert.deepEqual(await checkChildHost(legacyApi(), "kanbanger-id-beta.gmac.io"), { zone: "gmac.io", worker: "nathan-kanbanger-beta-auth" });
+  await assert.rejects(checkChildHost(legacyApi(), "kanbanger-id-beta.example.com"), /No active Cloudflare zone/);
+  await assert.rejects(checkChildHost(legacyApi({ domains: [] }), "kanbanger-id-beta.gmac.io"), /not attached to exactly one Worker/);
+  await assert.rejects(checkChildHost(legacyApi({ domains: [{ hostname: "other.gmac.io", service: "x" }] }), "kanbanger-id-beta.gmac.io"), /not attached/);
   // No record of its own: the *.gmac.io wildcard would answer for it.
-  await assert.rejects(checkLegacyHost(legacyApi({ own: [] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
-  await assert.rejects(checkLegacyHost(legacyApi({ own: [{ name: "*.gmac.io", type: "CNAME" }] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
+  await assert.rejects(checkChildHost(legacyApi({ own: [] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
+  await assert.rejects(checkChildHost(legacyApi({ own: [{ name: "*.gmac.io", type: "CNAME" }] }), "kanbanger-id-beta.gmac.io"), /wildcard/);
 });
 
 test("deliver stores an issuer only when the child's discovery names exactly that issuer", async () => {
@@ -339,4 +339,91 @@ test("deliver stores an issuer only when the child's discovery names exactly tha
   await assert.rejects(checkDiscoveryIssuer(issuer, serving({ issuer: "https://id.gmac.io/api/auth" })), /discovery issuer is/);
   await assert.rejects(checkDiscoveryIssuer(issuer, serving(null)), /unreachable/);
   await assert.rejects(checkDiscoveryIssuer(issuer, async () => { throw Error("offline"); }), /unreachable/);
+});
+
+test("an id.<app host> child must be served by the Worker its manifest records", async () => {
+  const api = legacyApi({ domains: [{ hostname: "id.creator.gmac.io", service: "nathan-creator-production-auth" }],
+    own: [{ name: "id.creator.gmac.io", type: "AAAA" }] });
+  api.dnsRecords = async (_zone, name) => (name === "id.creator.gmac.io" ? [{ name, type: "AAAA" }] : []);
+  assert.deepEqual(await checkChildHost(api, "id.creator.gmac.io", { workerName: "nathan-creator-production-auth" }),
+    { zone: "gmac.io", worker: "nathan-creator-production-auth" });
+  await assert.rejects(checkChildHost(api, "id.creator.gmac.io", { workerName: "nathan-creator-beta-auth" }), /not the child's nathan-creator-beta-auth/);
+  // Answered only by *.gmac.io, or by a route: no Custom Domain, so refused.
+  api.workerDomains = async () => [];
+  await assert.rejects(checkChildHost(api, "id.creator.gmac.io", { workerName: "nathan-creator-production-auth" }), /not attached/);
+});
+
+test("deliver finds exactly one committed manifest for the issuer", async () => {
+  const files = {
+    "deploy/children/creator-production/child.json": JSON.stringify({ issuer: "https://id.creator.gmac.io/api/auth",
+      workerName: "nathan-creator-production-auth", accountId: "c".repeat(32) }),
+    "deploy/children/creator-beta/child.json": JSON.stringify({ issuer: "https://id.beta.creator.gmac.io/api/auth",
+      workerName: "nathan-creator-beta-auth", accountId: "c".repeat(32) })
+  };
+  const fs = {
+    readdir: async () => [...new Set(Object.keys(files).map(f => f.split("/")[2]))].concat(["README.md"]),
+    readFile: async path => { if (path in files) return files[path]; throw Object.assign(Error("missing"), { code: "ENOENT" }); }
+  };
+  assert.equal((await manifestForIssuer("https://id.creator.gmac.io/api/auth", fs)).workerName, "nathan-creator-production-auth");
+  await assert.rejects(manifestForIssuer("https://id.fab.forgegraf.com/api/auth", fs), /No manifest/);
+  files["deploy/children/creator-copy/child.json"] = files["deploy/children/creator-production/child.json"];
+  await assert.rejects(manifestForIssuer("https://id.creator.gmac.io/api/auth", fs), /More than one/);
+  delete files["deploy/children/creator-copy/child.json"];
+  files["deploy/children/creator-production/child.json"] = JSON.stringify({ issuer: "https://id.creator.gmac.io/api/auth", workerName: "evil", accountId: "c".repeat(32) });
+  await assert.rejects(manifestForIssuer("https://id.creator.gmac.io/api/auth", fs), /no valid workerName/);
+  const none = { readdir: async () => { throw Object.assign(Error("missing"), { code: "ENOENT" }); }, readFile: fs.readFile };
+  await assert.rejects(manifestForIssuer("https://id.creator.gmac.io/api/auth", none), /No manifest/);
+});
+
+test("any account linked to the parent needs its own authenticator, a full listing and a typed confirmation", () => {
+  const email = "owner@example.test";
+  const nathan = { providerId: "nathan", createdAt: "2026-12-05T10:00:00Z" };
+  const google = { providerId: "google", createdAt: "2026-12-01T09:00:00Z" };
+  // Finding d, part 1: Google first, then a (compromised) parent linked by verified email. Still parent-vouched.
+  assert.match(promotionReview({ email, accounts: [google, nathan] }).refuse, /linked to the parent/);
+  assert.match(promotionReview({ email, accounts: [nathan] }).refuse, /Enroll a passkey or authenticator app/);
+  const review = promotionReview({ email, accounts: [google, nathan],
+    passkeys: [{ name: "MacBook", createdAt: "2026-12-05T10:05:00Z", aaguid: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd", deviceType: "multiDevice", backedUp: 1 }],
+    totp: [{ id: "totp-123456789" }],
+    sessions: [{ createdAt: "2026-12-05T10:01:00Z", expiresAt: "2026-12-12T10:01:00Z", ipAddress: "203.0.113.7", userAgent: "Mozilla/5.0\u001b[31m" }] });
+  assert.equal(review.refuse, undefined);
+  assert.equal(review.typed, "PROMOTE " + email);
+  const shown = review.lines.join("\n");
+  // Finding d, part 2: every factor and session individually, so the operator can tell whose they are.
+  for (const fragment of ["google  linked 2026-12-01T09:00:00Z", "nathan  linked 2026-12-05T10:00:00Z",
+    "MacBook  created 2026-12-05T10:05:00Z  aaguid fbfc3007-154e-4ecc-8c0b-6e020557d7bd  multiDevice  backed up",
+    "TOTP totp-123…  creation time not recorded", "created 2026-12-05T10:01:00Z  expires 2026-12-12T10:01:00Z  ip 203.0.113.7",
+    "does not record which sign-in method created a session"]) assert.ok(shown.includes(fragment), fragment);
+  assert.ok(!/\u001b/.test(shown), "control characters from the database never reach the terminal");
+  // Only the child's own methods: the ordinary confirmation.
+  assert.equal(promotionReview({ email, accounts: [google] }).typed, null);
+  assert.match(promotionReview({ email, accounts: [] }).refuse, /No linked sign-in method/);
+});
+
+test("owner promotion signs out every session and token in the same batch, before and after the claim, and audits it", () => {
+  const db = migrated();
+  const email = "owner@example.test", userId = "owner-1", seed = "cli:" + ACCOUNT;
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run(userId, "Owner", email, "2026-12-05", "2026-12-05");
+  db.prepare("INSERT OR IGNORE INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')").run(seed, email);
+  for (const id of ["parent-session", "owner-session"])
+    db.prepare('INSERT INTO "session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES (?,?,?,?,?,?)').run(id, "2099-01-01", "t-" + id, "2026-12-05", "2026-12-05", userId);
+  const statements = ownerPromotionStatements({ userId, email, seed, now: "2026-12-05T12:00:00Z" });
+  const claim = statements.findIndex(x => x.sql.includes("nathan_operator_owner_claim"));
+  assert.ok(statements.slice(0, claim).some(x => x.sql.startsWith('DELETE FROM "session"')), "revoked before the claim");
+  assert.ok(statements.slice(claim + 1).some(x => x.sql.startsWith('DELETE FROM "session"')), "and again after it");
+  db.exec("BEGIN");
+  for (const { sql, params } of statements) db.prepare(sql).run(...params);
+  db.exec("COMMIT");
+  assert.equal(db.prepare('SELECT count(*) AS n FROM "session" WHERE userId=?').get(userId).n, 0);
+  assert.equal(db.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
+  const audits = db.prepare("SELECT action, actor, target FROM nathan_security_audit WHERE target=? ORDER BY action").all(userId).map(r => ({ ...r }));
+  assert.deepEqual(audits, [{ action: "admin_bootstrap", actor: seed, target: userId },
+    { action: "owner_promotion_sessions_revoked", actor: seed, target: userId }]);
+  // A claim for another account's seed aborts; nothing is granted.
+  const other = migrated();
+  other.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run(userId, "Owner", email, "2026-12-05", "2026-12-05");
+  other.prepare("INSERT OR IGNORE INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')").run(seed, email);
+  assert.throws(() => { for (const { sql, params } of ownerPromotionStatements({ userId, email, seed: "cli:" + "d".repeat(32) })) other.prepare(sql).run(...params); },
+    /must match the installation owner/);
+  assert.notEqual(other.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
 });

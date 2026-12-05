@@ -205,6 +205,60 @@ export async function coveringWildcards(api, zone, hostname) {
   }
 }
 
+/**
+ * What `child promote` shows before binding the reserved owner, and what it demands.
+ * The parent (provider `nathan`, "Sign in with gmacko") vouches for an account as soon as it is
+ * linked to it, whatever else is linked: implicit linking attaches it to a user who first signed
+ * in with Google or a password. A compromised parent could then promote its own session and enroll
+ * the first authenticator, or enroll one before promotion. So for any account linked to `nathan`:
+ * promotion needs an authenticator, every authenticator and session is listed for the operator to
+ * recognise, and the operator types PROMOTE <email>. Promotion then revokes every session.
+ */
+export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [] }) {
+  const text = value => (value === null || value === undefined || value === "" ? "?" : String(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120));
+  const methods = [...new Set(accounts.map(a => a.providerId))].sort();
+  const parentVouched = methods.includes("nathan");
+  const lines = [
+    "Account " + email,
+    "  Sign-in methods (" + accounts.length + "):",
+    ...accounts.map(a => "    " + text(a.providerId) + "  linked " + text(a.createdAt)),
+    "  Passkeys (" + passkeys.length + "):",
+    ...passkeys.map(k => "    " + text(k.name) + "  created " + text(k.createdAt) + "  aaguid " + text(k.aaguid) + "  " + text(k.deviceType) +
+      "  " + (k.backedUp ? "backed up" : "not backed up")),
+    "  Authenticator apps, verified (" + totp.length + "):",
+    ...totp.map(t => "    TOTP " + text(t.id).slice(0, 8) + "…  creation time not recorded"),
+    "  Active sessions (" + sessions.length + "; Nathan does not record which sign-in method created a session):",
+    ...sessions.map(x => "    created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
+      (x.impersonatedBy ? "  impersonated by " + text(x.impersonatedBy) : ""))
+  ];
+  if (!methods.length) return { lines, refuse: "No linked sign-in method for " + email + "." };
+  if (parentVouched && !passkeys.length && !totp.length)
+    return { lines, refuse: email + " is linked to the parent (nathan). Enroll a passkey or authenticator app at /security first, then promote." };
+  return { lines, parentVouched, typed: parentVouched ? "PROMOTE " + email : null };
+}
+
+/**
+ * The owner promotion batch: every session and token of the user is revoked, the 0030 trigger
+ * binds the owner and audits the grant, everything is revoked again (so nothing created during
+ * the batch survives), and the revocation is audited. The order is safe even if a D1 REST batch
+ * were not atomic: a failed claim leaves only signed-out sessions.
+ */
+export function ownerPromotionStatements({ userId, email, seed, now = new Date().toISOString(), uuid = () => crypto.randomUUID() }) {
+  const revoke = [
+    { sql: 'UPDATE "oauthAccessToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
+    { sql: 'UPDATE "oauthRefreshToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
+    { sql: 'UPDATE "oauthRefreshToken" SET rotationReplayResponse=NULL, rotationReplayExpiresAt=NULL WHERE userId=? AND rotationReplayExpiresAt IS NOT NULL', params: [userId] },
+    { sql: 'DELETE FROM "session" WHERE userId=?', params: [userId] }
+  ];
+  return [
+    ...revoke,
+    { sql: "INSERT INTO nathan_operator_owner_claim(user_id, email, seed, audit_id) VALUES (?, ?, ?, ?)", params: [userId, email, seed, uuid()] },
+    ...revoke,
+    { sql: "INSERT INTO nathan_security_audit(id, actor, action, target, outcome) VALUES (?, ?, 'owner_promotion_sessions_revoked', ?, 'succeeded')",
+      params: [uuid(), seed, userId] }
+  ];
+}
+
 export async function loadManifest(plan, fs = { readFile }) {
   let text;
   try { text = await fs.readFile(manifestPath(plan), "utf8"); }
@@ -368,12 +422,12 @@ export async function locateParent(api, parentIssuer) {
   return { workerName: domain.service, databaseId };
 }
 
-/** Adds the child to the parent's registry (migration 0035). The row grants nothing. */
+/** Adds the child to the parent's registry (migration 0036). The row grants nothing. */
 export async function registerChild(api, manifest, { actor, parent } = {}) {
   const located = parent ?? await locateParent(api, manifest.parentIssuer);
   const [tables] = await api.batchDatabase(located.databaseId,
     [{ sql: "SELECT name FROM sqlite_master WHERE type='table' AND name='nathan_fleet_instances'", params: [] }]);
-  if (!tables.length) throw Error("The parent has no fleet registry yet (migration 0035). Upgrade the parent, then run `child register` again.");
+  if (!tables.length) throw Error("The parent has no fleet registry yet (migration 0036). Upgrade the parent, then run `child register` again.");
   const results = await api.batchDatabase(located.databaseId, registryStatements(manifest, actor ?? "cli:" + manifest.accountId));
   const row = results[2]?.[0];
   const expected = { child_issuer: manifest.issuer, parent_issuer: manifest.parentIssuer, app: manifest.app, stage: manifest.stage,

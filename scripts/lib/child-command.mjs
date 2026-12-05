@@ -12,16 +12,16 @@
  * Secrets are generated or read from masked prompts and piped to wrangler / forge on stdin.
  * None is accepted as an argument or printed.
  */
+import { readdir, readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { CloudflareClient } from "./cloudflare.mjs";
 import { ask, secretPrompt, yesNo } from "./prompts.mjs";
 import { runCli } from "./wrangler.mjs";
-import { promoteBootstrapOwner } from "./admin-wizard.mjs";
 import {
-  assessInventory, childPlan, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
+  assessInventory, childPlan, ownerPromotionStatements, promotionReview, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
   registerChild, verifyChild
 } from "./child.mjs";
-import { checkDiscoveryIssuer, checkLegacyHost, deliveryIssuer, gmackoRedirectUri } from "./child-client.mjs";
+import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "./child-client.mjs";
 
 const OPTIONS = {
   app: { type: "string" }, stage: { type: "string" }, hostname: { type: "string" }, account: { type: "string" },
@@ -90,10 +90,27 @@ export async function childCommand(argv) {
       'SELECT "id","emailVerified" FROM "user" WHERE lower("email")=lower(?) LIMIT 2', [email]);
     if (rows.length !== 1 || rows[0].emailVerified !== 1)
       throw Error("No single verified user with that email. The owner signs in at " + plan.origin + "/sign-in first.");
-    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + "?"))) throw Error("Cancelled");
-    // The 0030 trigger checks the reservation (cli:<account>), applies the grant and audits it in one statement.
-    await promoteBootstrapOwner(api, manifest.databaseId, manifest.accountId, email, rows[0].id);
-    return out({ promoted: plan.issuer, next: "The owner enrolls a passkey or TOTP at " + plan.origin + "/security, then verifies for Studio." });
+    const userId = rows[0].id;
+    const query = sql => api.queryDatabase(manifest.databaseId, sql, [userId]);
+    const review = promotionReview({
+      email,
+      accounts: await query('SELECT "providerId","createdAt" FROM "account" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
+      passkeys: await query('SELECT "name","createdAt","aaguid","deviceType","backedUp" FROM "passkey" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
+      totp: await query('SELECT "id" FROM "twoFactor" WHERE "userId"=? AND "verified"=1 LIMIT 50'),
+      sessions: await query(`SELECT "createdAt","expiresAt","ipAddress","userAgent","impersonatedBy" FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now') ORDER BY "createdAt" LIMIT 50`)
+    });
+    console.log(review.lines.join("\n"));
+    if (review.refuse) throw Error(review.refuse);
+    if (review.typed) {
+      console.log("The parent (" + manifest.parentIssuer + ") can sign in to this account. Continue only if you enrolled every passkey and authenticator app above yourself and recognise every session.");
+      if ((await ask("Type " + review.typed + " to continue")).trim() !== review.typed) throw Error("Cancelled");
+    }
+    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + " and sign out all of its sessions?"))) throw Error("Cancelled");
+    // One batch: revoke every session and token, the 0030 trigger binds and audits the owner, revoke again, audit the revocation.
+    await api.batchDatabase(manifest.databaseId, ownerPromotionStatements({ userId, email, seed: "cli:" + manifest.accountId }));
+    return out({ promoted: plan.issuer, sessionsRevoked: true,
+      next: "Every session of " + email + " was signed out. The owner signs in again at " + plan.origin + "/sign-in" +
+        (review.parentVouched ? " with the passkey or authenticator app listed above" : "") + ", completes /security, then verifies for Studio." });
   }
   if (command === "register") {
     const plan = planFrom(values);
@@ -127,13 +144,15 @@ async function deliverClient(values) {
   const stage = values.stage;
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(stage ?? "")) throw Error("--stage must be the app's ForgeGraph stage");
   const { issuer, legacy, hostname } = deliveryIssuer(values.issuer, values["legacy-host"]);
-  if (legacy) {
-    const accountId = values.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
-    if (!process.env.CLOUDFLARE_API_TOKEN || !accountId)
-      throw Error("--legacy-host checks the Cloudflare inventory: set CLOUDFLARE_API_TOKEN and --account (the account that owns the zone)");
-    const { worker } = await checkLegacyHost(new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, accountId), hostname);
-    console.log(hostname + " is Worker " + worker + "'s Custom Domain with its own DNS record.");
-  }
+  // Whatever answers at the hostname must be the child's own Worker: a wildcard record or route must not.
+  const manifest = legacy ? null : await manifestForIssuer(issuer, { readdir, readFile });
+  const accountId = manifest?.accountId ?? values.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
+  if (manifest && values.account && values.account !== manifest.accountId) throw Error("--account differs from the child manifest's account");
+  if (!process.env.CLOUDFLARE_API_TOKEN || !accountId)
+    throw Error("child deliver checks the Cloudflare inventory: set CLOUDFLARE_API_TOKEN" + (manifest ? "" : " and --account (the account that owns the zone)"));
+  const { worker } = await checkChildHost(new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, accountId), hostname,
+    { workerName: manifest?.workerName });
+  console.log(hostname + " is Worker " + worker + "'s Custom Domain with its own DNS record" + (manifest ? ", as the child manifest records." : "."));
   await checkDiscoveryIssuer(issuer);
   const keys = { issuer: values["issuer-key"] ?? "NATHAN_ISSUER", id: values["client-id-key"] ?? "NATHAN_CLIENT_ID",
     secret: values["client-secret-key"] ?? "NATHAN_CLIENT_SECRET" };
@@ -143,7 +162,8 @@ async function deliverClient(values) {
   const secret = await secretPrompt("Client secret (input hidden)");
   if (secret.length < 16 || /\s/.test(secret)) throw Error("That does not look like a client secret");
   if (!values.apply) throw Error("Explicit --apply required");
-  if (!(await yesNo("Set " + Object.values(keys).join(", ") + " for ForgeGraph stage " + stage + (values.cwd ? " in " + values.cwd : "") + "?")))
+  if (!(await yesNo("Set " + Object.values(keys).join(", ") + " for ForgeGraph stage " + stage + (values.cwd ? " in " + values.cwd : "") +
+    " to the child served by Worker " + worker + " at " + hostname + "?")))
     throw Error("Cancelled");
   for (const [key, value] of [[keys.issuer, issuer], [keys.id, clientId], [keys.secret, secret]])
     await runCli("forge", ["secret", "set", key, "--stage", stage, "--stdin"], { input: value, cwd: values.cwd });

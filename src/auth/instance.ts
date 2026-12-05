@@ -6,7 +6,7 @@ import { passkey } from "@better-auth/passkey";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { sso } from "@better-auth/sso";
 import { sendAuthEmail } from "./email";
-import { allowsAdminTotp, browserOrigin, managementEmail, ownerInvitation, type AuthEnv } from "./env";
+import { allowsAdminTotp, browserOrigin, managementEmail, mayUseAdminSurface, ownerInvitation, type AuthEnv } from "./env";
 import { sendOwnerVerification, verifyOwnerMailbox } from "./owner-verification";
 import type { SocialCredentials } from "./provider-store";
 import { recordProviderSignIn } from "./provider-store";
@@ -15,7 +15,7 @@ import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
 import {isAdminPrincipal} from "./admin-service";
-import { nathanAccessTokenExtension, guardAuthorizationScopes, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
+import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", API_SCOPE];
@@ -48,7 +48,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
   // OAuth provider management also has authenticated plugin entrypoints outside Studio.
   // On a shared Access deployment, only the verified administrator host can authorize these.
   const mayManageOAuth = async ({ user, session }: { user?: { id: string } | null; session?: { id: string } | null }) =>
-    (env.NATHAN_ADMIN_ORIGIN === undefined || Boolean(env[managementEmail])) &&
+    mayUseAdminSurface(env) &&
     Boolean(user && await isAdminPrincipal(user, env) && await mayAdminister(env, user.id, session?.id));
 
   return betterAuth({
@@ -81,6 +81,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
+        await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
         await guardRefreshReplay(env, ctx);
         // An email-authenticated administrator needs an existing authenticator before changing

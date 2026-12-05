@@ -41,19 +41,42 @@ export function deliveryIssuer(issuer, legacyHost) {
 }
 
 /**
- * For a legacy host: the hostname must be a Worker Custom Domain in this Cloudflare account and
- * answered by its own DNS record, never by a wildcard. Returns the Worker that serves it.
+ * The hostname must be a Worker Custom Domain of exactly one Worker in this Cloudflare account,
+ * answered by its own DNS record (never a wildcard), and, when the child's manifest is known,
+ * that Worker must be the manifest's. Returns the Worker that serves it.
  */
-export async function checkLegacyHost(api, hostname) {
+export async function checkChildHost(api, hostname, { workerName } = {}) {
   const zones = await api.zones();
   const zone = zoneForHostname((Array.isArray(zones) ? zones : []).filter(z => z.status === "active"), hostname);
   if (!zone) throw Error("No active Cloudflare zone in this account contains " + hostname);
   const attached = (await api.workerDomains()).filter(d => d.hostname === hostname);
   if (attached.length !== 1) throw Error(hostname + " is not attached to exactly one Worker as a Custom Domain in this account");
+  if (workerName !== undefined && attached[0].service !== workerName)
+    throw Error(hostname + " is attached to Worker " + attached[0].service + ", not the child's " + workerName);
   const own = await api.dnsRecords(zone.id, hostname);
   if (!Array.isArray(own) || !own.some(r => r.name === hostname))
     throw Error(hostname + " has no DNS record of its own, so a wildcard could answer for it. Refusing.");
   return { zone: zone.name, worker: attached[0].service };
+}
+
+/** The committed kit manifest (deploy/children/<app>-<stage>/child.json) whose issuer is exactly this one. */
+export async function manifestForIssuer(issuer, fs) {
+  const dirs = await fs.readdir("deploy/children").catch(error => { if (error.code === "ENOENT") return []; throw error; });
+  const found = [];
+  for (const dir of dirs) {
+    let text;
+    try { text = await fs.readFile("deploy/children/" + dir + "/child.json", "utf8"); }
+    catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") continue; throw error; }
+    const manifest = JSON.parse(text);
+    if (manifest.issuer === issuer) found.push(manifest);
+  }
+  if (found.length !== 1)
+    throw Error(found.length ? "More than one manifest in deploy/children records " + issuer
+      : "No manifest in deploy/children records " + issuer + ". Run child deliver from the Nathan repository root after provisioning the child.");
+  const manifest = found[0];
+  if (!/^nathan-[a-z0-9-]+-auth$/.test(manifest.workerName ?? "") || !/^[a-f0-9]{32}$/.test(manifest.accountId ?? ""))
+    throw Error("The manifest for " + issuer + " has no valid workerName or accountId");
+  return manifest;
 }
 
 /** The app compares NATHAN_ISSUER with the child's discovery issuer exactly: check it before storing. */

@@ -89,7 +89,7 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
   const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
   const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin);
-  // NATH-23: the reservation makes the inserted client disabled in the same statement (0036).
+  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037).
   const registration = input.startDisabled === true ? crypto.randomUUID() : undefined;
   const metadata = {
     ...(input.appearance === undefined ? {} : { appearance: input.appearance }),
@@ -185,6 +185,9 @@ export async function registerEnterpriseOidc(auth:any,env:AuthEnv,headers:Header
 /** Privileged internal mutation for OAuth-authenticated MCP administrators. */
 export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,disabled:boolean,actor:string){
   if(!/^[A-Za-z0-9._-]{1,200}$/.test(clientId))throw Error("Invalid client id");
+  // NATH-57: a live client whose redirects or secret were changed over MCP is enabled again only in Studio.
+  if(!disabled && await env.DB.prepare("SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=? AND studio_enable_required=1").bind(clientId).first())
+    throw Error("This client's redirect URIs or secret changed while it was live; enable it in Identity Studio");
   const result=await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=? WHERE "clientId"=?')
     .bind(disabled?1:0,clientId).run();
   if(!result.meta?.changes)throw Error("Unknown OAuth client");

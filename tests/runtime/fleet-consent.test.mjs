@@ -78,5 +78,12 @@ test("an Access-protected parent and an enrolled child owner verify and withdraw
     const audit = (await childDb.prepare("SELECT action,outcome,target FROM nathan_security_audit WHERE action LIKE 'fleet%'").all()).results;
     assert.equal(audit.filter(event => event.action === "fleet_child_consent" && event.outcome === "succeeded").length, 1);
     assert.ok(!JSON.stringify(audit).includes(offer.code));
+    // The parent audits each proof it signs or refuses over the binding, attributed to the bound child.
+    const proofs = (await parentDb.prepare("SELECT actor,target,outcome FROM nathan_security_audit WHERE action='fleet_invitation_proof'").all()).results;
+    assert.ok(proofs.length > 0);
+    assert.ok(proofs.every(row => row.actor === "fleet-child:" + child + "/api/auth"));
+    assert.ok(proofs.some(row => row.target === offer.id && row.outcome === "succeeded"));
+    assert.ok(proofs.some(row => row.outcome === "not_found"));
+    assert.ok(!JSON.stringify(proofs).includes(offer.code));
   } finally { await mf.dispose(); }
 });

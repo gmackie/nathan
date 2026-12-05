@@ -462,12 +462,17 @@ test("schema-refused input never reaches the service (array redirectUri), and wi
 test("fleet enrollment confines pending invitations to the verified parent and selected child", async () => {
   const t = setup();
   t.env.NATHAN_CONFIG_KEY = Buffer.alloc(32, 1).toString("base64url");
+  // Shared Access mode: fleet operator rights need the Access-verified marker.
+  const ADMIN_ORIGIN = "https://admin.login.example.test";
+  t.env.NATHAN_ADMIN_ORIGIN = ADMIN_ORIGIN;
+  let origin = ISSUER;
   const childIssuer = "https://login.child.example/api/auth";
-  const post = (path, body) => call(t, path, { method: "POST", session: "admin", body });
+  const post = (path, body) => call(t, path, { method: "POST", session: "admin", body, origin });
   const path = "/fleet/invitations";
   assert.equal((await post(path, { childIssuer })).status, 403);
   t.env.NATHAN_FLEET_PARENT = "true";
-  assert.equal((await post(path, { childIssuer })).status, 403);
+  assert.equal((await post(path, { childIssuer })).status, 403, "an allowlisted admin without Access is refused in shared mode");
+  origin = ADMIN_ORIGIN;
   t.env[managementEmail] = PLAIN.email;
   assert.equal((await post(path, { childIssuer })).status, 403);
   t.env[managementEmail] = ADMIN.email;
@@ -497,6 +502,92 @@ test("fleet enrollment confines pending invitations to the verified parent and s
   assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_fleet_invitations WHERE closed_at IS NULL").get().n, 1);
   assert.equal(t.db.prepare("SELECT count(*) AS n FROM oauthClient").get().n, 0);
   assert.equal(t.auditRows().filter(r => r.action === "fleet_invitation_issue" && r.outcome === "succeeded").length, 3);
+});
+
+test("a Nathan-admin-only parent grants fleet rights to a current, allowlisted administrator with a forced recent step-up", async () => {
+  const t = setup();
+  t.env.NATHAN_CONFIG_KEY = Buffer.alloc(32, 1).toString("base64url");
+  // An ordinary-session policy: Studio reads need no step-up, fleet actions still do.
+  t.env.NATHAN_ADMIN_STEPUP_REQUIRED = "false";
+  const childIssuer = "https://login.child.example/api/auth";
+  const path = "/fleet/invitations";
+  const issue = session => call(t, path, { method: "POST", session, body: { childIssuer } });
+  const read = session => call(t, path, { session });
+  assert.equal((await issue("admin")).status, 403, "not a fleet parent");
+  t.env.NATHAN_FLEET_PARENT = "true";
+  assert.equal((await issue("user")).status, 403, "not an administrator");
+  assert.equal((await read("nostep")).status, 403, "fleet reads need a recent step-up");
+  assert.equal((await call(t, "/users", { session: "nostep" })).status, 200, "the deployment policy itself needs none");
+  const issued = await issue("admin");
+  assert.equal(issued.status, 200, JSON.stringify(issued.json));
+  assert.equal(issued.json.data.parentIssuer, ISSUER + "/api/auth");
+  assert.equal((await read("admin")).status, 200);
+  // A granted (not allowlisted) administrator is refused.
+  t.env.NATHAN_ADMIN_EMAILS = "someone-else@example.test";
+  t.run("UPDATE nathan_bootstrap_status SET admin_user_id='someone-else', admin_email='someone-else@example.test'");
+  t.run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES (?,?,'root')", ADMIN.id, ADMIN.email);
+  assert.equal((await call(t, "/users", { session: "admin" })).status, 200, "still a current administrator");
+  assert.equal((await read("admin")).status, 403, "but not on the allowlist");
+  // An allowlisted administrator whose step-up has lapsed is refused.
+  t.env.NATHAN_ADMIN_EMAILS = ADMIN.email;
+  assert.equal((await read("admin")).status, 200);
+  t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch()-901");
+  assert.equal((await read("admin")).status, 403, "step-up older than 15 minutes");
+  // A dedicated installation never accepts fleet rights without the Access marker.
+  t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch()");
+  t.env.NATHAN_APP_ID = "customer";
+  assert.equal((await read("admin")).status, 403);
+});
+
+test("the parent audits every enrollment proof it signs or refuses, without the code or key material", async () => {
+  const { proveInvitation } = await import("../src/auth/fleet/enrollment-proof.ts");
+  const t = setup();
+  t.env.NATHAN_CONFIG_KEY = Buffer.alloc(32, 1).toString("base64url");
+  t.env.NATHAN_FLEET_PARENT = "true";
+  const childIssuer = "https://login.child.example/api/auth";
+  const offer = (await call(t, "/fleet/invitations", { method: "POST", session: "admin", body: { childIssuer } })).json.data;
+  assert.ok(offer?.id);
+  const nonce = Buffer.alloc(32, 7).toString("base64url");
+  const proofs = () => t.auditRows().filter(r => r.action === "fleet_invitation_proof");
+  const proof = await proveInvitation(t.env, childIssuer, { offer, nonce });
+  assert.ok(proof?.assertion);
+  assert.deepEqual(proofs(), [{ actor: "fleet-child:" + childIssuer, action: "fleet_invitation_proof", target: offer.id, outcome: "succeeded" }]);
+  assert.equal(await proveInvitation(t.env, "https://login.other.example/api/auth", { offer, nonce }), null);
+  assert.equal(await proveInvitation(t.env, childIssuer, { offer: { ...offer, code: Buffer.alloc(32, 9).toString("base64url") }, nonce }), null);
+  assert.equal(await proveInvitation(t.env, childIssuer, { offer: { ...offer, code: 42 }, nonce }), null);
+  assert.equal(await proveInvitation(t.env, undefined, { offer, nonce }), null);
+  t.env.NATHAN_FLEET_PARENT = "false";
+  assert.equal(await proveInvitation(t.env, childIssuer, { offer, nonce }), null);
+  assert.deepEqual(proofs().slice(1).map(r => [r.actor, r.target, r.outcome]), [
+    ["fleet-child:https://login.other.example/api/auth", offer.id, "issuer_mismatch"],
+    ["fleet-child:" + childIssuer, offer.id, "not_found"],
+    ["fleet-child:" + childIssuer, "invalid", "invalid_request"],
+    ["fleet-child:unbound", offer.id, "issuer_mismatch"],
+    ["fleet-child:" + childIssuer, offer.id, "unavailable"]
+  ]);
+  const row = t.db.prepare("SELECT public_jwk,sealed_private_key FROM nathan_fleet_invitations WHERE id=?").get(offer.id);
+  const logged = JSON.stringify(t.db.prepare("SELECT * FROM nathan_security_audit").all());
+  for (const secret of [offer.code, nonce, row.sealed_private_key, JSON.parse(row.public_jwk).x, proof.assertion])
+    assert.ok(!logged.includes(secret));
+});
+
+test("enrollment-proof refusals are rate limited before they are audited, one rate_limited audit per window", async () => {
+  const { proveInvitation } = await import("../src/auth/fleet/enrollment-proof.ts");
+  const t = setup();
+  const childIssuer = "https://login.child.example/api/auth";
+  const nonce = Buffer.alloc(32, 7).toString("base64url");
+  const proofs = () => t.auditRows().filter(r => r.action === "fleet_invitation_proof");
+  // Not a parent: each call would be an `unavailable` refusal; invalid input an `invalid_request`.
+  for (let i = 0; i < 100; i++)
+    assert.equal(await proveInvitation(t.env, childIssuer, i % 2 ? { nonce } : { offer: {}, nonce }), null);
+  const rows = proofs();
+  assert.equal(rows.filter(r => r.outcome !== "rate_limited").length, 30, "only calls within the limit are audited");
+  assert.deepEqual(rows.filter(r => r.outcome === "rate_limited").length, 1, "over the limit, one audit per window");
+  assert.ok(rows.every(r => r.actor === "fleet-child:" + childIssuer));
+  // Another bound child has its own window; an unbound caller shares the `unbound` one.
+  for (let i = 0; i < 40; i++) await proveInvitation(t.env, undefined, { nonce });
+  assert.equal(proofs().filter(r => r.actor === "fleet-child:unbound").length, 31);
+  assert.ok(!JSON.stringify(t.db.prepare("SELECT * FROM nathan_security_audit").all()).includes(nonce));
 });
 
 test("parent consent requires the enrolled local owner and fresh verification even on an ordinary-session deployment", async () => {
@@ -579,4 +670,27 @@ test("the fleet registry lists only this parent's children and follows the fleet
     VALUES ('https://id.x.example.test/api/auth',?,'x','production','id.y.example.test','owned','cli')`, parent));
   assert.throws(() => t.run(`INSERT INTO nathan_fleet_instances(child_issuer,parent_issuer,app,stage,hostname,ownership,registered_by)
     VALUES (?,?,'self','production','login.example.test','owned','cli')`, parent, parent));
+});
+
+test("legacy installations never skip the forced step-up for fleet and fleet-child actions", async () => {
+  const { adminAssurance } = await import("../src/auth/bootstrap.ts");
+  const t = setup();
+  t.env.NATHAN_CONFIG_KEY = Buffer.alloc(32, 1).toString("base64url");
+  Object.assign(t.env, { NATHAN_BOOTSTRAP_REQUIRED: "false", NATHAN_ADMIN_STEPUP_REQUIRED: "false", NATHAN_FLEET_PARENT: "true" });
+  t.run("DELETE FROM nathan_admin_assurance");
+  assert.deepEqual(await adminAssurance(t.env, ADMIN.id, "s-admin"), { ok: true }, "ordinary legacy policy unchanged");
+  assert.deepEqual(await adminAssurance(t.env, ADMIN.id, "s-admin", true), { ok: false, reason: "step_up_required" });
+  const child = await call(t, "/fleet/child/consents", { session: "admin" });
+  assert.equal(child.status, 403);
+  assert.equal(child.json.error.code, "step_up_required");
+  const parent = await call(t, "/fleet/invitations", { session: "admin" });
+  assert.equal(parent.status, 403);
+  assert.equal(parent.json.error.code, "step_up_required");
+  t.run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('s-admin',?,'passkey')", ADMIN.id);
+  assert.deepEqual(await adminAssurance(t.env, ADMIN.id, "s-admin", true), { ok: true });
+  // Even freshly verified, a legacy Nathan-admin-only parent grants no fleet rights.
+  assert.equal((await call(t, "/fleet/invitations", { session: "admin" })).status, 403);
+  assert.equal((await call(t, "/fleet/invitations", { method: "POST", session: "admin", body: { childIssuer: "https://login.child.example/api/auth" } })).status, 403);
+  t.env.NATHAN_BOOTSTRAP_REQUIRED = "true";
+  assert.equal((await call(t, "/fleet/invitations", { session: "admin" })).status, 200);
 });

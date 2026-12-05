@@ -28,11 +28,20 @@ const limited = (): { ok: false; error: "rate_limited" } => ({ ok: false, error:
 
 const COOKIE = "__Host-nathan-email";
 
-function clientIp(value: unknown): string {
+/** A well-formed IPv4 or IPv6 address, or "unknown". */
+export function clientIp(value: unknown): string {
   if (typeof value !== "string") return "unknown";
   const ip = value.trim();
   if (!ip || ip.length > 64 || !/^[0-9a-fA-F:.]+$/.test(ip)) return "unknown";
-  return ip;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip.split(".").every(part => Number(part) <= 255) ? ip : "unknown";
+  if (!ip.includes(":")) return "unknown";
+  try {
+    // The URL parser accepts exactly the IPv6 literal syntax (including an embedded IPv4 tail).
+    new URL("http://[" + ip + "]/");
+    return ip;
+  } catch {
+    return "unknown";
+  }
 }
 
 function refusal(status: number): { ok: false; error: "unavailable" | "invalid" | "rate_limited" } | null {
