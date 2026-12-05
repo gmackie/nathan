@@ -85,15 +85,24 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
   }
   if(input.kind==="gateway" && redirect.pathname!=="/__nathan/callback")throw Error("Gateway callback must use /__nathan/callback");
   if (input.appearance !== undefined) resolveAppearance(env.NATHAN_APPEARANCE ? JSON.parse(env.NATHAN_APPEARANCE) : undefined, input.appearance);
+  if (input.startDisabled !== undefined && typeof input.startDisabled !== "boolean") throw Error("Invalid start-disabled setting");
   const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
   const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin);
+  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037).
+  const registration = input.startDisabled === true ? crypto.randomUUID() : undefined;
+  const metadata = {
+    ...(input.appearance === undefined ? {} : { appearance: input.appearance }),
+    ...(registration ? { nathan_client_registration: registration } : {})
+  };
   await audit(env,actor,"client_create",target,"attempted");
+  if (registration) await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
+    .bind(registration, actor, redirect.href).run();
   try {
     const client=await auth.api.adminCreateOAuthClient({
       headers,body:{
         client_name:input.name.trim(),
-        ...(input.appearance === undefined ? {} : { metadata: { appearance: input.appearance } }),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
         redirect_uris:[redirect.href],
         token_endpoint_auth_method:native || input.publicClient ? "none" : "client_secret_basic",
         application_type:native ? "native" : "web",
@@ -103,6 +112,21 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
         ...extras,...resource
       }
     });
+    if (registration) {
+      // Return the one-time secret only for a client proven disabled and linked to this reservation.
+      const clientId = client?.client_id;
+      const linked = typeof clientId === "string" ? await env.DB.prepare(
+        "UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL " +
+        'AND EXISTS (SELECT 1 FROM "oauthClient" WHERE "clientId"=? AND "disabled"=1) RETURNING client_id'
+      ).bind(clientId, registration, clientId).first<{ client_id: string }>() : null;
+      if (linked?.client_id !== clientId) {
+        if (typeof clientId === "string")
+          await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(clientId).run();
+        throw Error("Client was not created disabled; it was disabled for review and its secret withheld");
+      }
+      await audit(env,actor,"client_create",target,"succeeded_disabled");
+      return { ...client, disabled: true };
+    }
     await audit(env,actor,"client_create",target,"succeeded");
     return client;
   } catch(e) {
