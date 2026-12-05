@@ -13,7 +13,7 @@ import { recordProviderSignIn } from "./provider-store";
 import { ACCOUNT_LINKING, buildSocialProviders } from "../shared/providers.mjs";
 import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
-import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
+import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused} from "./bootstrap";
 import {isAdminPrincipal, audit} from "./admin-service";
 import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
 import { supersedeUnprovenAccount } from "./admission-policy.mjs";
@@ -103,6 +103,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
           const current = await getSessionFromCtx(ctx);
+          // NATH-51: an administrator's session from the parent ("Sign in with Nathan") never changes
+          // credentials, whatever the security profile. Verifying a code (step-up) is not a change.
+          if (current?.user && (ADMIN_CREDENTIAL_PATHS.has(ctx.path) || MANAGEMENT_FACTOR_PATHS.has(ctx.path)) &&
+              await upstreamCredentialRefused(env, current.user.id, current.session.id))
+            throw new APIError("FORBIDDEN", { code: "UPSTREAM_SESSION_CREDENTIALS",
+              message: "Verify an enrolled passkey or authenticator app on this instance to manage administrator credentials." });
           if (current?.user && "role" in current.user && current.user.role === "admin" &&
               (await isEmailSession(env.DB, current.session.id) ||
                 ((operator || allowsAdminTotp(env)) && !await mayEnrollManagementFactor(env, current.user.id, current.session.id, ctx.path))))

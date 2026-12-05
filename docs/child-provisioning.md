@@ -53,13 +53,19 @@ node scripts/nathan.mjs child verify $H
 # 5. The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
 #    Configure the child's upstream first: gmacko through NATH-51 once it lands, or a child-specific
 #    Google/GitHub client delivered by Llavero (as for NATH-55).
-#    If the owner's only sign-in is the parent ("Sign in with gmacko"), they first enroll a passkey or
-#    authenticator app at /security. Promote lists the account's sign-in methods, authenticators and
-#    sessions, refuses a parent-only account with no authenticator, and asks to type PROMOTE <email>:
-#    otherwise a compromised parent could sign in as the owner and enroll the first factor.
+#    The owner enrolls a passkey or authenticator app at /security on the child BEFORE promotion.
+#    If the owner's only sign-in is the parent ("Sign in with gmacko"), this is the only moment a
+#    parent session can add a factor: once the account is an administrator, the child refuses
+#    every credential change from a parent session (NATH-51, docs/nathan-upstream.md).
+#    Promote lists the account's sign-in methods, authenticators and sessions, refuses a parent-only
+#    account with no authenticator, and asks to type PROMOTE <email>: check that every listed
+#    authenticator is one you just enrolled yourself, since a compromised parent could also have
+#    signed in as the owner and enrolled one. Promotion revokes all of the account's sessions.
 #    Then bind the reserved owner (the 0030 trigger checks the reservation and audits the grant):
 node scripts/nathan.mjs child promote $H --apply
-#    The owner enrolls a passkey or TOTP at /security and completes Studio verification.
+#    The owner signs in again and verifies that passkey or authenticator app (a parent session alone
+#    can't manage credentials), then completes Studio verification. Adding or removing factors later
+#    needs step-up with an existing one.
 
 # 6. Record the child in the parent's fleet registry (needs migration 0036 on the parent).
 node scripts/nathan.mjs child register $H            # proposal

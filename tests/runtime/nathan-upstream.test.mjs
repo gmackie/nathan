@@ -144,7 +144,7 @@ test("invitation-only admission refuses a parent account that has no invitation"
   assert.equal(await nathanAccount("p-frank"), null);
 });
 
-let aliceJar;
+let aliceJar, adminParentJar;
 test("an invited, verified parent account signs in with PKCE S256, state and nonce; the account is issuer-qualified", async () => {
   const alice = await parentUser("p-alice", "alice@example.test");
   await childSql("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES (?,?,?,unixepoch()+3600)", crypto.randomUUID(), "alice@example.test", "admin-1");
@@ -251,4 +251,74 @@ test("Studio test sign-in through the parent records an administrator test", asy
   assert.equal(state.tested_user, "admin-1", "the parent account linked to the child's verified administrator");
   assert.ok(state.tested_version);
   assert.equal((await nathanAccount("admin-1")).userId, "admin-1");
+  adminParentJar = jar;
+});
+
+// ---- NATH-51 security review: a parent session never gives an administrator a factor -------------
+const upstreamRow = async jar => {
+  const session = await (await child.dispatchFetch(CHILD + "/api/auth/get-session", { headers: { Cookie: cookieHeader(jar) } })).json();
+  return childDb.prepare("SELECT user_id AS userId, provider FROM nathan_upstream_sessions WHERE session_id=?").bind(session.session.id).first();
+};
+/** The hosted /security page's calls (src/ui/pages/security/security-client.ts). */
+const registerOptions = cookie => child.dispatchFetch(CHILD + "/api/auth/passkey/generate-register-options", { headers: { Cookie: cookie, Origin: CHILD } });
+const enableTotp = cookie => child.dispatchFetch(CHILD + "/api/auth/two-factor/enable", {
+  method: "POST", headers: { Cookie: cookie, Origin: CHILD, "Content-Type": "application/json" }, body: JSON.stringify({ method: "totp" }) });
+
+test("the session.create hook records sessions from the nathan callback, and only those", async () => {
+  assert.deepEqual({ ...await upstreamRow(aliceJar) }, { userId: (await nathanAccount("p-alice")).userId, provider: "nathan" });
+  assert.deepEqual({ ...await upstreamRow(adminParentJar) }, { userId: "admin-1", provider: "nathan" });
+  const local = await childDb.prepare("SELECT count(*) AS n FROM nathan_upstream_sessions WHERE session_id=?").bind(childAdmin.id).first();
+  assert.equal(local.n, 0, "a session from elsewhere is not the parent's");
+});
+
+test("an administrator without a factor signing in through the parent is refused the first factor", async () => {
+  const now = new Date().toISOString();
+  await childSql('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (\'c-gina\',\'Gina\',\'gina@example.test\',1,?,?,\'admin\')', now, now);
+  const gina = await parentUser("p-gina", "gina@example.test");
+  const { response, jar } = await signIn(gina);
+  assert.equal(response.headers.get("Location"), "/", "linked to the existing verified administrator");
+  assert.equal((await upstreamRow(jar)).userId, "c-gina");
+  for (const attempt of [registerOptions, enableTotp]) {
+    const refused = await attempt(cookieHeader(jar));
+    assert.equal(refused.status, 403, await refused.clone().text());
+    assert.equal((await refused.json()).code, "UPSTREAM_SESSION_CREDENTIALS");
+  }
+  assert.equal((await childDb.prepare("SELECT (SELECT count(*) FROM passkey WHERE userId='c-gina') + (SELECT count(*) FROM twoFactor WHERE userId='c-gina') AS n").first()).n, 0);
+});
+
+test("an enrolled administrator's parent session is refused too; its passkey session is unaffected", async () => {
+  const refused = await registerOptions(cookieHeader(adminParentJar));
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).code, "UPSTREAM_SESSION_CREDENTIALS");
+  const local = await registerOptions(childAdmin.cookie);
+  assert.equal(local.status, 200, await local.clone().text());
+  assert.ok((await local.json()).challenge);
+});
+
+test("an ordinary user may still enroll a passkey from a parent session", async () => {
+  const allowed = await registerOptions(cookieHeader(aliceJar));
+  assert.equal(allowed.status, 200, await allowed.clone().text());
+  assert.ok((await allowed.json()).challenge);
+});
+
+test("the pending bootstrap owner may enroll the first factor from a parent session before promotion", async () => {
+  // A fresh child: the owner is reserved (state pending), not yet bound or an administrator.
+  const fresh = await authWorker("fresh." + CHILD_HOST, { BETTER_AUTH_SECRET: CHILD_SECRET, NATHAN_ADMIN_EMAILS: "owner@example.test" });
+  try {
+    const db = await fresh.getD1Database("DB");
+    const now = new Date().toISOString();
+    await db.prepare("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','cf','owner@example.test','pending')").run();
+    await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (\'c-owner\',\'Owner\',\'owner@example.test\',1,?,?)').bind(now, now).run();
+    const session = await insertSession(db, CHILD_SECRET, "c-owner");
+    await db.prepare("INSERT INTO nathan_upstream_sessions(session_id,user_id,provider) VALUES (?,'c-owner','nathan')").bind(session.id).run();
+    const get = () => fresh.dispatchFetch("https://fresh." + CHILD_HOST + "/api/auth/passkey/generate-register-options", { headers: { Cookie: session.cookie } });
+    const allowed = await get();
+    assert.equal(allowed.status, 200, await allowed.clone().text());
+    // Promotion binds the owner and grants the role (migration 0030); the same parent session is then refused.
+    await db.prepare("UPDATE nathan_bootstrap_status SET admin_user_id='c-owner',state='identity_verified'").run();
+    await db.prepare('UPDATE "user" SET role=\'admin\' WHERE id=\'c-owner\'').run();
+    assert.equal((await get()).status, 403);
+  } finally {
+    await fresh.dispose();
+  }
 });

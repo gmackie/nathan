@@ -5,8 +5,16 @@ import { admissionUserCreateGuard, admissionUserCreated } from "./admission";
 import { scimSessionGuard } from "./scim/session-guard";
 import { claimInvitationStatement } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
+import { NATHAN_UPSTREAM_ID } from "../shared/providers.mjs";
 
 const refuseEmail = () => new APIError("FORBIDDEN", { message: "Email sign-in unavailable" });
+
+/** NATH-51: Better Auth 1.7 completes every redirect sign-in, genericOAuth's included, at the core
+ * `/callback/:id` endpoint (GET, or POST for form_post). Only the `nathan` callback creates a session
+ * from the parent's word. A Studio test sign-in through the parent is such a session too. */
+function createdByUpstream(ctx: any) {
+  return ctx?.path === "/callback/:id" && ctx?.params?.id === NATHAN_UPSTREAM_ID;
+}
 
 /** Better Auth calls the update hook once the mailbox is proven. Commit its unproven-access
  * cleanup, promotion, admission and audit together on D1. A later error rolls them all back. */
@@ -82,7 +90,18 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           await scimSessionGuard(env, session);
           if (flow && !await emailSessionAllowed(env, flow, session.userId)) throw refuseEmail();
         },
-        after: async (session: any) => {
+        after: async (session: any, ctx: any) => {
+          if (createdByUpstream(ctx)) {
+            // NATH-51: remember that the parent vouched for this session (see upstreamCredentialRefused).
+            // Fail closed: a session the guard cannot recognise as the parent's is not issued.
+            try {
+              await env.DB.prepare("INSERT INTO nathan_upstream_sessions(session_id,user_id,provider) VALUES (?,?,?)")
+                .bind(session.id, session.userId, NATHAN_UPSTREAM_ID).run();
+            } catch (error) {
+              await env.DB.prepare('DELETE FROM "session" WHERE id=?').bind(session.id).run();
+              throw error;
+            }
+          }
           if (!flow) return;
           try {
             await env.DB.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted) VALUES (?,?,1)").bind(session.id, session.userId).run();

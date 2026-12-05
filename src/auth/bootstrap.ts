@@ -67,15 +67,47 @@ async function recentPasskey(env:AuthEnv,userId:string,sessionId?:string) {
   return Boolean(stepup);
 }
 
-const adminFactorChanges = new Set([
+const adminFactorChanges: ReadonlySet<string> = new Set([
   "/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/two-factor/enable", "/two-factor/disable", "/two-factor/get-totp-uri", "/two-factor/generate-backup-codes"
 ]);
+export const MANAGEMENT_FACTOR_PATHS = adminFactorChanges;
+
+export function isUpstreamSession(db: D1Database, sessionId: string | undefined) {
+  if (!sessionId || sessionId.length > 256) return Promise.resolve(false);
+  return db.prepare("SELECT 1 FROM nathan_upstream_sessions WHERE session_id=? LIMIT 1").bind(sessionId).first().then(Boolean);
+}
+
+/**
+ * NATH-51: a session that "Sign in with Nathan" created holds no evidence of its own. The parent
+ * asserted a verified address, and implicit email linking attached it to the local user, so a
+ * compromised parent can get exactly such a session for any matching account. For an administrator
+ * (the admin role, or the bound bootstrap owner) it must never enroll, replace or remove a factor,
+ * nor change any other credential, until it holds local step-up evidence from an already enrolled
+ * factor (Better Auth doesn't challenge TOTP on a redirect sign-in, so a TOTP administrator can step
+ * up in the same session). Otherwise it could make the parent's word the administrator's first and
+ * only factor. A just-enrolled factor never counts: enrollment itself is refused here.
+ *
+ * The pending bootstrap owner is deliberately not covered. On a fleet child the parent is often the
+ * owner's only sign-in method (no password, no email code), so the owner enrolls the first factor
+ * from a parent session BEFORE promotion. `child promote` then lists that factor, requires it for a
+ * parent-only account, asks for typed confirmation and revokes every session (docs/child-provisioning.md).
+ */
+export async function upstreamCredentialRefused(env: AuthEnv, userId: string, sessionId: string | undefined) {
+  if (!await isUpstreamSession(env.DB, sessionId)) return false;
+  const holder = await env.DB.prepare(
+    'SELECT 1 FROM "user" u WHERE u.id=? AND (u.role=\'admin\' OR ' +
+    "EXISTS(SELECT 1 FROM nathan_bootstrap_status b WHERE b.id='primary' AND b.admin_user_id=u.id)) LIMIT 1"
+  ).bind(userId).first();
+  if (!holder || !sessionId) return Boolean(holder);
+  return !(await recentPasskey(env, userId, sessionId) || await recentAdminTotp(env, userId, sessionId));
+}
 
 /** After the first factor, verify an already enrolled factor before revealing or changing
  * credentials. Existing dedicated passkey-only installations keep their enrollment policy. */
 export async function mayEnrollManagementFactor(env: AuthEnv, userId: string, sessionId: string, path: string) {
   if (!adminFactorChanges.has(path)) return true;
+  if (await upstreamCredentialRefused(env, userId, sessionId)) return false;
   const existing = await enrollment(env, userId);
   if (!allowsAdminTotp(env)) {
     const registerKey = path === "/passkey/generate-register-options" || path === "/passkey/verify-registration";
