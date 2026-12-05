@@ -6,6 +6,7 @@ import { scimSessionGuard } from "./scim/session-guard";
 import { claimInvitationStatement } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
 import { NATHAN_UPSTREAM_ID } from "../shared/providers.mjs";
+import { isUpstreamSession } from "./bootstrap";
 
 const refuseEmail = () => new APIError("FORBIDDEN", { message: "Email sign-in unavailable" });
 
@@ -14,6 +15,15 @@ const refuseEmail = () => new APIError("FORBIDDEN", { message: "Email sign-in un
  * from the parent's word. A Studio test sign-in through the parent is such a session too. */
 function createdByUpstream(ctx: any) {
   return ctx?.path === "/callback/:id" && ctx?.params?.id === NATHAN_UPSTREAM_ID;
+}
+
+/** Review S3: Better Auth replaces the current session on some endpoints (two-factor enable/disable,
+ * TOTP verification) with createSession(user, false, current). The replacement stays a parent
+ * session; the old one, still present here, is deleted only afterwards. */
+async function replacesUpstream(env: AuthEnv, ctx: any, session: any) {
+  const replaced = ctx?.context?.session?.session;
+  if (!replaced?.id || replaced.id === session.id || replaced.userId !== session.userId) return false;
+  return isUpstreamSession(env.DB, replaced.id);
 }
 
 /** Better Auth calls the update hook once the mailbox is proven. Commit its unproven-access
@@ -91,7 +101,7 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           if (flow && !await emailSessionAllowed(env, flow, session.userId)) throw refuseEmail();
         },
         after: async (session: any, ctx: any) => {
-          if (createdByUpstream(ctx)) {
+          if (createdByUpstream(ctx) || await replacesUpstream(env, ctx, session)) {
             // NATH-51: remember that the parent vouched for this session (see upstreamCredentialRefused).
             // Fail closed: a session the guard cannot recognise as the parent's is not issued.
             try {

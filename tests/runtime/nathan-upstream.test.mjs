@@ -9,7 +9,11 @@
  */
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { authWorker, randomKey, enrollAdmin, insertSession, studioPost } from "./helpers.mjs";
+import { softwarePasskey, passkeyRegister } from "./passkey-authenticator.mjs";
+import { ownerPromotionStatements } from "../../scripts/lib/child.mjs";
+import { enrollmentCodeDigest, newEnrollmentCode } from "../../src/shared/enrollment-code.mjs";
 
 const PARENT_HOST = "parent.example.test", PARENT = "https://" + PARENT_HOST, PARENT_ISSUER = PARENT + "/api/auth";
 const CHILD_HOST = "child.example.test", CHILD = "https://" + CHILD_HOST;
@@ -278,10 +282,11 @@ test("an administrator without a factor signing in through the parent is refused
   const { response, jar } = await signIn(gina);
   assert.equal(response.headers.get("Location"), "/", "linked to the existing verified administrator");
   assert.equal((await upstreamRow(jar)).userId, "c-gina");
+  // NATH-51 review B1: an administrator the parent reaches, with no factor, needs the operator's code.
   for (const attempt of [registerOptions, enableTotp]) {
     const refused = await attempt(cookieHeader(jar));
     assert.equal(refused.status, 403, await refused.clone().text());
-    assert.equal((await refused.json()).code, "UPSTREAM_SESSION_CREDENTIALS");
+    assert.equal((await refused.json()).code, "ENROLLMENT_CODE_REQUIRED");
   }
   assert.equal((await childDb.prepare("SELECT (SELECT count(*) FROM passkey WHERE userId='c-gina') + (SELECT count(*) FROM twoFactor WHERE userId='c-gina') AS n").first()).n, 0);
 });
@@ -314,11 +319,123 @@ test("the pending bootstrap owner may enroll the first factor from a parent sess
     const get = () => fresh.dispatchFetch("https://fresh." + CHILD_HOST + "/api/auth/passkey/generate-register-options", { headers: { Cookie: session.cookie } });
     const allowed = await get();
     assert.equal(allowed.status, 200, await allowed.clone().text());
-    // Promotion binds the owner and grants the role (migration 0030); the same parent session is then refused.
+    // Binding the owner and granting the role (migration 0030) is enough to refuse the same parent session.
     await db.prepare("UPDATE nathan_bootstrap_status SET admin_user_id='c-owner',state='identity_verified'").run();
     await db.prepare('UPDATE "user" SET role=\'admin\' WHERE id=\'c-owner\'').run();
     assert.equal((await get()).status, 403);
   } finally {
     await fresh.dispose();
   }
+});
+
+// ---- NATH-51 review B1 end to end: promotion wipes, and only the operator's code enrolls ----------
+const base32 = secret => {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = ""; const out = [];
+  for (const c of secret.replace(/=+$/, "").toUpperCase()) bits += A.indexOf(c).toString(2).padStart(5, "0");
+  for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
+  return Buffer.from(out);
+};
+const totpCode = uri => {
+  const p = new URL(uri).searchParams, counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / Number(p.get("period") || 30))));
+  const h = createHmac("sha1", base32(p.get("secret"))).update(counter).digest(), o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 10 ** Number(p.get("digits") || 6)).padStart(Number(p.get("digits") || 6), "0");
+};
+
+test("B1: a parent's pre-promotion factor swap is wiped by promotion; only the session holding the operator's code enrolls the first factor", async () => {
+  const HOST = "swap." + CHILD_HOST, ORIGIN = "https://" + HOST;
+  const fresh = await authWorker(HOST, { BETTER_AUTH_SECRET: CHILD_SECRET, NATHAN_ADMIN_EMAILS: "owner@example.test" });
+  try {
+    const db = await fresh.getD1Database("DB");
+    const sql = (q, ...a) => db.prepare(q).bind(...a).run();
+    const now = new Date().toISOString();
+    await sql("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','cli:acct','owner@example.test','pending')");
+    await sql('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (\'c-owner\',\'Owner\',\'owner@example.test\',1,?,?)', now, now);
+    await sql('INSERT INTO "account"("id","accountId","providerId","userId","createdAt","updatedAt") VALUES (\'a-owner\',?,\'nathan\',\'c-owner\',?,?)', PARENT_ISSUER + "#p-owner", now, now);
+    const parentSession = async () => {
+      const session = await insertSession(db, CHILD_SECRET, "c-owner");
+      await sql("INSERT INTO nathan_upstream_sessions(session_id,user_id,provider) VALUES (?,'c-owner','nathan')", session.id);
+      return session;
+    };
+    const post = (path, cookie, body) => fresh.dispatchFetch(ORIGIN + path, { method: "POST",
+      headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const factors = async () => (await db.prepare("SELECT (SELECT count(*) FROM passkey WHERE userId='c-owner') AS p, (SELECT count(*) FROM twoFactor WHERE userId='c-owner') AS t").first());
+
+    // 1. Before promotion, the compromised parent signs in as the pending owner and enrolls its own
+    //    passkey (self-reported AAGUID) and authenticator app, then signs out.
+    const intruder = await parentSession();
+    const planted = await passkeyRegister(fresh, ORIGIN, softwarePasskey(), intruder.cookie, "Owner's MacBook");
+    assert.equal(planted.verify?.status, 200, await planted.verify?.clone().text());
+    const enabled = await post("/api/auth/two-factor/enable", intruder.cookie, { method: "totp" });
+    assert.equal(enabled.status, 200, await enabled.clone().text());
+    assert.deepEqual({ ...await factors() }, { p: 1, t: 1 });
+
+    // 2. `child promote`: one batch binds the owner, deletes every factor and session, issues the code.
+    const code = newEnrollmentCode();
+    const statements = ownerPromotionStatements({ userId: "c-owner", email: "owner@example.test", seed: "cli:acct", codeDigest: await enrollmentCodeDigest(code) });
+    await db.batch(statements.map(x => db.prepare(x.sql).bind(...x.params)));
+    assert.deepEqual({ ...await factors() }, { p: 0, t: 0 });
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM session WHERE userId='c-owner'").first()).n, 0);
+
+    // 3. The parent signs in again. Without the code it gets no first factor, by any path.
+    const parentAgain = await parentSession();
+    for (const refused of [await registerOptionsAt(fresh, ORIGIN, parentAgain.cookie), await post("/api/auth/two-factor/enable", parentAgain.cookie, { method: "totp" })]) {
+      assert.equal(refused.status, 403, await refused.clone().text());
+      assert.equal((await refused.json()).code, "ENROLLMENT_CODE_REQUIRED");
+    }
+    const guess = await post("/security/api/enrollment-code", parentAgain.cookie, { code: newEnrollmentCode() });
+    assert.equal(guess.status, 403);
+    const status = await (await fresh.dispatchFetch(ORIGIN + "/security/api/bootstrap", { headers: { Cookie: parentAgain.cookie } })).json();
+    assert.equal(status.enrollmentCode, "code_required");
+    const crossSite = await fresh.dispatchFetch(ORIGIN + "/security/api/enrollment-code", { method: "POST",
+      headers: { Cookie: parentAgain.cookie, Origin: "https://evil.example.test", "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+    assert.equal(crossSite.status, 403, "cross-origin redemption is refused");
+
+    // 4. The owner signs in (through the parent: a parent-only child), enters the code on /security and enrolls.
+    const owner = await parentSession();
+    const accepted = await post("/security/api/enrollment-code", owner.cookie, { code });
+    assert.equal(accepted.status, 200, await accepted.clone().text());
+    const reuse = await post("/security/api/enrollment-code", parentAgain.cookie, { code });
+    assert.equal(reuse.status, 403, "single use");
+    assert.equal((await registerOptionsAt(fresh, ORIGIN, parentAgain.cookie)).status, 403, "bound to the owner's session only");
+    const enrolled = await passkeyRegister(fresh, ORIGIN, softwarePasskey(), owner.cookie, "Owner passkey");
+    assert.equal(enrolled.verify?.status, 200, await enrolled.verify?.clone().text());
+    assert.deepEqual({ ...await factors() }, { p: 1, t: 0 });
+
+    // 5. From now on the parent's sessions are refused everything credential-related, as before.
+    const after = await registerOptionsAt(fresh, ORIGIN, parentAgain.cookie);
+    assert.equal(after.status, 403);
+    assert.equal((await after.json()).code, "UPSTREAM_SESSION_CREDENTIALS");
+    const audits = (await db.prepare("SELECT actor, outcome FROM nathan_security_audit WHERE action='admin_enrollment_code' ORDER BY rowid").all()).results;
+    assert.deepEqual(audits.map(a => a.outcome), ["issued", "failed", "succeeded", "failed"]);
+    assert.ok(!JSON.stringify((await db.prepare("SELECT * FROM nathan_security_audit").all()).results).includes(code));
+  } finally {
+    await fresh.dispose();
+  }
+});
+const registerOptionsAt = (mf, origin, cookie) => mf.dispatchFetch(origin + "/api/auth/passkey/generate-register-options", { headers: { Cookie: cookie, Origin: origin } });
+
+test("N2: an administrator's parent session can't end the administrator's other sessions", async () => {
+  for (const path of ["/api/auth/revoke-other-sessions", "/api/auth/revoke-sessions"]) {
+    const refused = await child.dispatchFetch(CHILD + path, { method: "POST",
+      headers: { Cookie: cookieHeader(adminParentJar), Origin: CHILD, "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(refused.status, 403, path + ": " + await refused.clone().text());
+    assert.equal((await refused.json()).code, "UPSTREAM_SESSION_CREDENTIALS");
+  }
+  assert.ok((await childDb.prepare("SELECT count(*) AS n FROM session WHERE id=?").bind(childAdmin.id).first()).n, "the local session survives");
+});
+
+test("S3: the session Better Auth issues when a parent session verifies its first TOTP code is a parent session too", async () => {
+  const cookie = cookieHeader(aliceJar);
+  const enable = await child.dispatchFetch(CHILD + "/api/auth/two-factor/enable", { method: "POST",
+    headers: { Cookie: cookie, Origin: CHILD, "Content-Type": "application/json" }, body: JSON.stringify({ method: "totp" }) });
+  assert.equal(enable.status, 200, await enable.clone().text());
+  const verify = await child.dispatchFetch(CHILD + "/api/auth/two-factor/verify-totp", { method: "POST",
+    headers: { Cookie: cookie, Origin: CHILD, "Content-Type": "application/json" }, body: JSON.stringify({ code: totpCode((await enable.json()).totpURI), trustDevice: false }) });
+  assert.equal(verify.status, 200, await verify.clone().text());
+  const jar = { ...aliceJar };
+  merge(jar, verify);
+  assert.notEqual(jar["__Secure-nathan.session_token"].value, aliceJar["__Secure-nathan.session_token"].value, "Better Auth rotated the session");
+  assert.equal((await upstreamRow(jar))?.provider, "nathan");
+  aliceJar = jar;
 });

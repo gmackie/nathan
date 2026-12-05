@@ -19,7 +19,7 @@ import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, providerLabels, beginProviderTest, completeProviderTest } from "./provider-store";
 import { providerTestResultPage } from "./provider-ui.mjs";
-import {bootstrapStatus,completeBootstrap,mayAdminister} from "./bootstrap";
+import {bootstrapStatus,completeBootstrap,mayAdminister,redeemEnrollmentCode} from "./bootstrap";
 import { totpQrResponse } from "./totp-qr";
 import {effectiveAdminPolicy,tightenAdminPolicy} from "./security-policy";
 import {handleScim} from "./scim/gateway";
@@ -164,10 +164,29 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if(!session?.user?.id)return reject(401,"Authenticated session required");
     const owner = await isBootstrapOwner(session.user, env);
     const admin = owner || await isAdmin(session, env);
-    return Response.json({...await bootstrapStatus(env,session.user.id), isAdministrator:admin,
+    return Response.json({...await bootstrapStatus(env,session.user.id,session.session.id), isAdministrator:admin,
       requiresSignIn:admin && await isEmailSession(env.DB, session.session.id),
       sessionReady:admin && await mayAdminister(env,session.user.id,session.session.id)},
       {headers:{"Cache-Control":"no-store"}});
+  }
+  // NATH-51 review B1: the owner enters the operator's one-time enrollment code; it is consumed and
+  // bound to this session, which alone may then enroll the first factor (src/auth/bootstrap.ts).
+  if(url.pathname==="/security/api/enrollment-code" && request.method==="POST"){
+    if(request.headers.get("Origin")!==issuer.origin || request.headers.get("Sec-Fetch-Site")==="cross-site")
+      return reject(403,"Cross-origin request denied");
+    if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")return reject(415,"JSON required");
+    const session=await auth.api.getSession({headers:request.headers});
+    if(!session?.user?.id)return reject(401,"Authenticated session required");
+    if(await isEmailSession(env.DB,session.session.id))
+      return reject(403,"Sign in with your administrator identity provider, password, or passkey to use an enrollment code");
+    const raw=await request.text();
+    if(raw.length>1024)return reject(413,"Request too large");
+    let body:any;try{body=JSON.parse(raw)}catch{return reject(400,"Invalid JSON")}
+    const result=await redeemEnrollmentCode(env,session.user.id,session.session.id,body?.code);
+    if(result.ok)return Response.json({accepted:true},{headers:{"Cache-Control":"no-store"}});
+    if(result.reason==="rate_limited")return reject(429,"Wait a minute before trying another enrollment code");
+    if(result.reason==="not_required")return reject(409,"This account doesn't need an enrollment code in this session");
+    return reject(403,"That enrollment code is wrong, expired or already used. Ask your operator for a new one.");
   }
   if(url.pathname==="/security/api/bootstrap/complete" && request.method==="POST"){
     if(request.headers.get("Origin")!==issuer.origin || request.headers.get("Sec-Fetch-Site")==="cross-site")

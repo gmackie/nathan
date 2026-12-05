@@ -213,7 +213,7 @@ export function SecretOnce({ value, onDone }: { value: unknown; onDone: () => vo
   );
 }
 
-const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token)$/;
+const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token|enrollmentCode)$/;
 
 /** True when an API result carries a one-time secret anywhere (client secrets, SCIM bearer tokens). */
 export function carriesSecret(value: unknown, depth = 0): boolean {

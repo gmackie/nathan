@@ -13,7 +13,7 @@ import { recordProviderSignIn } from "./provider-store";
 import { ACCOUNT_LINKING, buildSocialProviders } from "../shared/providers.mjs";
 import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
-import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused} from "./bootstrap";
+import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused, firstFactorGate, factorRemovalRefused, FIRST_FACTOR_PATHS, type FirstFactorGate} from "./bootstrap";
 import {isAdminPrincipal, audit} from "./admin-service";
 import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
 import { supersedeUnprovenAccount } from "./admission-policy.mjs";
@@ -30,6 +30,10 @@ import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
 
 const ADMIN_CREDENTIAL_PATHS = new Set(["/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/set-password", "/change-password", "/change-email", "/link-social", "/unlink-account", "/delete-user"]);
+// NATH-51: what an administrator's parent session may not do without local step-up. Review N2: ending
+// the administrator's other sessions (the owner's own) is included.
+const UPSTREAM_GUARDED_PATHS: ReadonlySet<string> = new Set([...ADMIN_CREDENTIAL_PATHS, ...MANAGEMENT_FACTOR_PATHS,
+  "/revoke-session", "/revoke-sessions", "/revoke-other-sessions"]);
 
 export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredentials, email?: { browser: string; flow: EmailFlow; proofIdentifier?: string }) {
   const issuer = new URL(env.NATHAN_ISSUER);
@@ -101,14 +105,33 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         await guardRefreshReplay(env, ctx);
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
+        if (UPSTREAM_GUARDED_PATHS.has(ctx.path) && !ctx.path.startsWith("/two-factor/") && !ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
+          const current = await getSessionFromCtx(ctx);
+          if (current?.user && await upstreamCredentialRefused(env, current.user.id, current.session.id))
+            throw new APIError("FORBIDDEN", { code: "UPSTREAM_SESSION_CREDENTIALS",
+              message: "Verify an enrolled passkey or authenticator app on this instance to end administrator sessions." });
+        }
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
           const current = await getSessionFromCtx(ctx);
+          // NATH-51 review B1: an administrator the parent can reach enrolls the first factor only from
+          // the session that redeemed the operator's enrollment code on /security, whatever its origin.
+          let gate: FirstFactorGate = "none";
+          if (current?.user && FIRST_FACTOR_PATHS.has(ctx.path)) {
+            gate = await firstFactorGate(env, current.user.id, current.session.id);
+            if (gate === "code_required")
+              throw new APIError("FORBIDDEN", { code: "ENROLLMENT_CODE_REQUIRED",
+                message: "Enter the one-time enrollment code from your operator on this page before adding your first passkey or authenticator app." });
+          }
           // NATH-51: an administrator's session from the parent ("Sign in with Nathan") never changes
           // credentials, whatever the security profile. Verifying a code (step-up) is not a change.
-          if (current?.user && (ADMIN_CREDENTIAL_PATHS.has(ctx.path) || MANAGEMENT_FACTOR_PATHS.has(ctx.path)) &&
+          if (current?.user && gate !== "granted" && UPSTREAM_GUARDED_PATHS.has(ctx.path) &&
               await upstreamCredentialRefused(env, current.user.id, current.session.id))
             throw new APIError("FORBIDDEN", { code: "UPSTREAM_SESSION_CREDENTIALS",
               message: "Verify an enrolled passkey or authenticator app on this instance to manage administrator credentials." });
+          // Review N3: the last passkey, or the authenticator app, goes only with a fresh passkey verification.
+          if (current?.user && await factorRemovalRefused(env, current.user.id, current.session.id, ctx.path))
+            throw new APIError("FORBIDDEN", { code: "LAST_FACTOR_REMOVAL",
+              message: "Verify with a passkey in this session before removing your last passkey or your authenticator app." });
           if (current?.user && "role" in current.user && current.user.role === "admin" &&
               (await isEmailSession(env.DB, current.session.id) ||
                 ((operator || allowsAdminTotp(env)) && !await mayEnrollManagementFactor(env, current.user.id, current.session.id, ctx.path))))
