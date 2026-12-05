@@ -3,7 +3,7 @@ import { hasManagementIngress } from "./management-ingress";
 import { isMcpOAuthPath } from "./mcp-oauth";
 import { handleNathanRequest, resumeNathanSignIn, runNathanMaintenance, NathanService as StandaloneService } from "./worker";
 
-export { getAppPrincipal, NathanVerifier, NathanScimDirectory } from "./worker";
+export { getAppPrincipal, NathanVerifier, NathanScimDirectory, NathanFleetEnrollment } from "./worker";
 export type { AppPrincipal } from "./worker";
 export type { AuthEnv } from "./env";
 

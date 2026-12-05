@@ -11,6 +11,10 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { parseCookie } from "../shared/security.mjs";
+import { expireFleetInvitations } from "./fleet/invitations";
+import { showChildConsent } from "./fleet/consent";
+import { proveInvitation } from "./fleet/enrollment-proof";
+import { isFleetOperator } from "./env";
 import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
@@ -28,7 +32,7 @@ import { studioPage } from "../ui/pages/studio/StudioPage.tsx";
 import { signInPage, consentPage } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
 import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmClientsBatch } from "./domain-realm";
-import { browserOrigin, type AuthEnv } from "./env";
+import { browserOrigin, type AuthEnv, type ParentProof } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
 import { pickupHandoff } from "./mcp-clients";
@@ -185,7 +189,9 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       return reject(403, "Admin session required");
     }
     if (!await mayAdminister(env,session!.user.id,session!.session.id)) return Response.redirect(issuer.origin+"/security?setup=admin",302);
-    return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin);
+    return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin, {
+      fleet: isFleetOperator(env, session!.user.email), fleetChild: await showChildConsent(env, session!.user)
+    });
   }
   if (url.pathname === STUDIO_API_V1 || url.pathname.startsWith(STUDIO_API_V1 + "/")) return handleStudioApiV1(request, env, auth);
   if (["/studio/api/clients", "/studio/api/status", "/studio/api/plugins", "/studio/api/audit", "/studio/api/apps", "/studio/api/sso", "/studio/api/users", "/studio/api/realm", "/studio/api/realm/clients", "/studio/api/providers", "/studio/api/scim/connections", "/studio/api/admins", "/studio/api/security-policy"].includes(url.pathname) && request.method === "GET") {
@@ -608,6 +614,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await pruneMcp(env);
   await pruneRefreshReplays(env);
   await pruneSamlIdp(env);
+  await expireFleetInvitations(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
   await deliverLogouts(env,{limit:100}).catch(()=>{});
 }
@@ -616,6 +623,11 @@ export default {
   fetch: handleNathanRequest,
   scheduled: runNathanMaintenance
 };
+
+/** Owned child Workers bind this enrollment-only RPC entrypoint. */
+export class NathanFleetEnrollment extends WorkerEntrypoint<AuthEnv, { childIssuer?: string }> {
+  proveInvitation(input: unknown): Promise<ParentProof | null> { return proveInvitation(this.env, this.ctx.props?.childIssuer, input); }
+}
 
 /** Protocol and Studio routes for a trusted peer, with the same ingress and credentials as HTTPS. */
 /**

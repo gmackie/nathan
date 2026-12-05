@@ -34,7 +34,8 @@
     "build:test-mcp": "node tests/runtime/fixtures/build-mcp.mjs",
     "build:test-ui": "node tests/runtime/fixtures/build-ui-worker.mjs",
     "build:test-embedded": "npm run pack:worker && node tests/runtime/fixtures/build-embedded.mjs",
-    "test:runtime": "npm run build:auth && npm run build:gateway && npm run build:installer && npm run build:test-upstream && npm run build:test-mcp && npm run build:test-ui && npm run build:test-embedded && node --test --test-concurrency=1 tests/runtime/*.test.mjs"
+    "test:runtime": "npm run build:auth && npm run build:gateway && npm run build:installer && npm run build:test-upstream && npm run build:test-mcp && npm run build:test-ui && npm run build:test-embedded && node --test --test-concurrency=1 tests/runtime/*.test.mjs",
+    "test:gmacko-kit": "node kit/better-auth-gmacko/test/run-matrix.mjs"
   },
   "dependencies": {
     "@better-auth/core": "1.7.14",

@@ -156,3 +156,23 @@ The Identity Studio SPA (NATH-39, `src/ui/pages/studio/`) uses only this API.
 - RBAC `grant.revoke` requires the selected application ID in `app` and the grant ID in `id`. The grant must belong to that application.
 - Body limits count bytes and are enforced while reading (`readBoundedText`). Legacy routes count
   characters after reading.
+
+### Parent enrollment invitations
+
+Set `NATHAN_FLEET_PARENT=true` on the intended parent. Fleet enrollment is available to a current, verified Nathan administrator whose email is on `NATHAN_ADMIN_EMAILS` and who has verified an administrator authenticator in the last 15 minutes, whatever the step-up policy. On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN`) and on dedicated installations, the session must also match the identity verified by management ingress. The parent audits every enrollment proof it signs or refuses for a child (`fleet_invitation_proof`, actor `fleet-child:<child issuer>`, target the invitation id), never the code or key material. In **Fleet enrollment**, enter the exact child issuer to obtain a ten-minute invitation. The parent stores the code digest and seals a separate ES256 private key under its instance encryption key. Studio shows the code once. Canceling the invitation clears the digest and sealed key. An expired invitation can be replaced.
+
+This endpoint prepares a parent-side offer. The child’s local consent and authenticated redemption are required before a parent can read child data or manage roles.
+
+### Owned child consent
+
+On a child in the same Cloudflare account, set `NATHAN_FLEET_PARENT_ISSUER` to the exact public parent issuer ending in `/api/auth`. Bind `NATHAN_FLEET_PARENT_SERVICE` to the parent Worker's named `NathanFleetEnrollment` entrypoint with `props.childIssuer` set to the exact public child issuer. An embedded parent also exports that entrypoint from its application Worker. Parent invitation issuance requires the Access-protected Studio described above. The child requires verified owner enrollment and recent administrator verification.
+
+The child owner opens **Parent connection**, pastes the one-time JSON from the parent and chooses **Verify invitation**. The child sends a fresh challenge to the configured parent binding. The parent signs with the invitation's private key only while that invitation is open. The child checks the signature, key fingerprint, nonce, invitation ID, both issuers and expiry. Recording consent verifies the parent again. Every permission starts unchecked. The owner can withdraw consent through the same panel. This step creates a pending local consent. Activating a relationship requires reciprocal proof and acknowledgment. The child stores the public key and selected permissions. It never persists the invitation code.
+
+### Parent fleet registry
+
+`GET /fleet/instances` (`fleet.instances.read`) lists the parent's provisioned children from `nathan_fleet_instances` (migration 0036): issuer, app, stage, hostname, ownership, state, Worker and who registered it. The child provisioning CLI writes these rows with operator Cloudflare authority and an audit record in the same batch (see [child-provisioning.md](child-provisioning.md)). A registry row grants nothing. It has the same access rule as the other `fleet.*` routes.
+
+### Clients that start disabled
+
+`POST /clients` accepts `startDisabled: true`. Nathan reserves the registration before the Better Auth insert, and a trigger (migration 0037) disables the new client in the same statement. The response returns the one-time secret only after it confirms that the client is disabled and linked to the reservation. Otherwise it disables the client, withholds the secret and returns 409. The audit outcome is `succeeded_disabled`. Studio checks **Start disabled** by default. Enable the client with `POST /clients/status` once the application is configured. Apps that sign in through their own child follow [app-signin-gmacko.md](app-signin-gmacko.md).

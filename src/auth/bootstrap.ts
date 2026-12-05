@@ -100,17 +100,22 @@ export async function mayEnrollManagementFactor(env: AuthEnv, userId: string, se
  * decision as a boolean; the Studio API (src/auth/studio-api/authorize.ts) also reports the reason.
  */
 export type AdminAssurance={ok:true}|{ok:false;reason:"session_required"|"enrollment_incomplete"|"step_up_required"};
-export async function adminAssurance(env:AuthEnv,userId:string,sessionId?:string):Promise<AdminAssurance> {
+export async function adminAssurance(env:AuthEnv,userId:string,sessionId?:string, requireRecentVerification = false):Promise<AdminAssurance> {
   if (!await liveAdminSession(env.DB, userId, sessionId)) return {ok:false,reason:"session_required"};
-  if(env.NATHAN_BOOTSTRAP_REQUIRED!=="true")return {ok:true}; // Legacy manual installations
-  const b=await row(env);
-  if(!b||b.state!=="complete")return {ok:false,reason:"enrollment_incomplete"};
+  const legacy=env.NATHAN_BOOTSTRAP_REQUIRED!=="true";
+  // Legacy manual installations skip bootstrap enrollment, but a forced recent verification
+  // (fleet and fleet-child actions) never short-circuits on that flag.
+  if(legacy&&!requireRecentVerification)return {ok:true};
+  if(!legacy){
+    const b=await row(env);
+    if(!b||b.state!=="complete")return {ok:false,reason:"enrollment_incomplete"};
+  }
   const auth=await enrollment(env,userId);
   const policy=await effectiveAdminPolicy(env);
   const enrolled=policy.requireBothAuthenticators
     ?(auth.passkeys>0&&auth.totpVerified):(auth.passkeys>0||auth.totpVerified);
   if(!enrolled)return {ok:false,reason:"enrollment_incomplete"};
-  if (!policy.requireRecentVerification) return {ok:true};
+  if (!requireRecentVerification && !policy.requireRecentVerification) return {ok:true};
   if (auth.passkeys && await recentPasskey(env, userId, sessionId)) return {ok:true};
   if (!policy.requireRecentPasskey && auth.totpVerified && sessionId && await recentAdminTotp(env, userId, sessionId)) return {ok:true};
   return {ok:false,reason:"step_up_required"};
