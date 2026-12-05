@@ -65,6 +65,37 @@ test("shared Access mode refuses admin MCP scopes and the MCP resource on the pu
   await allowed(e, get("/oauth2/userinfo", { scope: "nathan:admin" }));
 });
 
+test("shared Access mode refuses a refresh grant that would reissue a stored admin MCP scope or resource", async () => {
+  const { createHash } = await import("node:crypto");
+  const hashed = token => createHash("sha256").update(token).digest("base64url");
+  const store = (e, token, scopes, resources = null) => e.DB.prepare('INSERT INTO "oauthRefreshToken"("id","token","clientId","userId","expiresAt","createdAt","scopes","resources") VALUES (?,?,?,?,?,?,?,?)')
+    .bind("rt-" + token, hashed(token), "plain-app", "u1", "2999-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", JSON.stringify(scopes), resources && JSON.stringify(resources)).run();
+  const seed = async e => {
+    await e.DB.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,?,?,?)')
+      .bind("u1", "U", "u1@example.test", 1, "2026-01-01", "2026-01-01").run();
+    await store(e, "admin-token", ["openid", "offline_access", "nathan:admin"]);
+    await store(e, "read-token", ["nathan:read"]);
+    await store(e, "mcp-resource-token", ["openid", "offline_access"], [ISSUER + "/mcp"]);
+    await store(e, "plain-token", ["openid", "email", "offline_access"], [ISSUER + "/directory"]);
+    return e;
+  };
+  const e = await seed(shared());
+  const refresh = (refresh_token, extra = {}) => post("/oauth2/token", { grant_type: "refresh_token", refresh_token, client_id: "plain-app", ...extra });
+  // No scope or resource: Better Auth would reissue the stored ones, so they are checked.
+  await refused(e, refresh("admin-token"));
+  await refused(e, refresh("read-token"));
+  await refused(e, refresh("mcp-resource-token"));
+  // Narrowing the request does not launder an admin MCP refresh token; nor does a mislabelled grant_type.
+  await refused(e, refresh("admin-token", { scope: "openid" }));
+  await refused(e, refresh("admin-token", { grant_type: " refresh_token" }));
+  // Ordinary refresh tokens and unknown tokens are left to Better Auth.
+  await allowed(e, refresh("plain-token"));
+  await allowed(e, refresh("unknown-token"));
+  // With the verified Access marker, or in Nathan-admin-only mode, nothing changes.
+  for (const other of [{ ...(await seed(shared())), [managementEmail]: "admin@example.test" }, await seed(env())])
+    await allowed(other, refresh("admin-token"));
+});
+
 test("the verified Access marker, or Nathan-admin-only mode, leaves admin MCP authorization unchanged", async () => {
   const marked = { ...shared(), [managementEmail]: "admin@example.test" };
   const plain = env();
@@ -92,8 +123,11 @@ test("fleet operator rights follow the administrator mode and fail closed", () =
   // Not a parent: never.
   assert.equal(isFleetOperator({ NATHAN_ADMIN_EMAILS: admin }, admin), false);
   // Nathan-admin-only parent: an allowlisted email (the Studio API adds admin and forced step-up).
-  const parent = { NATHAN_FLEET_PARENT: "true", NATHAN_ADMIN_EMAILS: "other@example.test, Admin@Example.test" };
+  const parent = { NATHAN_FLEET_PARENT: "true", NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_EMAILS: "other@example.test, Admin@Example.test" };
   assert.equal(isFleetOperator(parent, admin), true);
+  // A legacy manual installation (no bootstrap enrollment) gets no Nathan-admin-only fleet rights.
+  assert.equal(isFleetOperator({ ...parent, NATHAN_BOOTSTRAP_REQUIRED: "false" }, admin), false);
+  assert.equal(isFleetOperator({ ...parent, NATHAN_BOOTSTRAP_REQUIRED: undefined }, admin), false);
   assert.equal(isFleetOperator(parent, " ADMIN@example.test "), true);
   assert.equal(isFleetOperator(parent, "granted@example.test"), false);
   assert.equal(isFleetOperator(parent, ""), false);
