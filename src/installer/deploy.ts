@@ -5,7 +5,7 @@ import { loadRelease, releaseFile, type NathanRelease, type ReleaseFile } from "
 import { validateInstallPlan, validateHostname, EMPTY_DATABASE_SQL, INSTALLER_PROVIDER_STATE_SQL, INSTALLER_PROVIDER_AUDIT_SQL } from "./validation.mjs";
 import { realmIssuerHostname } from "../shared/realm.mjs";
 import { generateConfigKey,sealProviderCredentials } from "../auth/config-crypto.mjs";
-import { PROVIDER_IDS, validateProviderCredentials } from "../shared/providers.mjs";
+import { firstAdminProvider, validateProviderCredentials } from "../shared/providers.mjs";
 import { mintAppleClientSecret } from "../auth/apple-secret.mjs";
 import {sha256} from "../gateway/crypto";
 import { verifyIdentityHostname } from "./verify-idp";
@@ -183,10 +183,14 @@ function b64url(count:number) {
   let raw="";for(const b of crypto.getRandomValues(new Uint8Array(count)))raw+=String.fromCharCode(b);
   return btoa(raw).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"");
 }
-/** First-admin login provider, validated by the shared registry (NATH-9). Never echoes values. */
-async function validateProvider(payload:any) {
-  if(!payload||!PROVIDER_IDS.includes(payload.provider))
-    throw Error("Select a supported login provider (Google, GitHub, Apple, Discord, Twitch, X or a parent Nathan instance) for first administrator login");
+/**
+ * First-admin login provider, validated by the shared registry (NATH-9). Never echoes values.
+ * Never the Nathan upstream (NATH-51 review B1): the installer binds the first administrator without
+ * wiping factors or issuing an enrollment code, so a parent able to sign in as them must not be one.
+ */
+export async function validateProvider(payload:any) {
+  try{firstAdminProvider(payload?.provider)}
+  catch(e){throw Error((e as {publicMessage?:string}).publicMessage||"Select a supported login provider for first administrator login")}
   let values:Record<string,string>;
   try{values=validateProviderCredentials(payload.provider,payload) as Record<string,string>}
   catch(e){throw Error((e as {publicMessage?:string}).publicMessage||"Provider credentials are required at initial upload")}
@@ -387,6 +391,17 @@ export async function advanceInstall(env:InstallerEnv,session:ApiSession,id:stri
            existing[0].admin_email!==job.admin_email ||
            (existing[0].admin_user_id && existing[0].admin_user_id!==rows[0].id))
           throw Error("Initial administrator claim conflicts with the verified Cloudflare installer identity");
+        // NATH-51 review B1: this stage binds the owner without wiping factors or issuing an enrollment
+        // code, so it never binds an account the Nathan upstream can reach (linked to `nathan`, or the
+        // upstream configured in D1). Those owners are bound with `nathan child promote`.
+        if(existing[0].state!=="complete"){
+          const reach=await query(write,job,
+            'SELECT 1 AS reachable FROM "account" WHERE "userId"=? AND "providerId"=\'nathan\' '+
+            "UNION ALL SELECT 1 FROM nathan_oauth_providers WHERE id='nathan' LIMIT 1",[rows[0].id]);
+          if(reach.length)
+            throw Error("The Nathan upstream can reach this account, so the installer can't bind it as the first administrator. "+
+              "Remove the upstream, or bind the owner with nathan child promote (docs/nathan-upstream.md).");
+        }
         if(rows[0].role!=="admin"){
           await query(write,job,
             'UPDATE "user" SET "role"=? WHERE "id"=? AND "emailVerified"=1',

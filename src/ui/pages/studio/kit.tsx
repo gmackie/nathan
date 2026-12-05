@@ -203,14 +203,22 @@ export function ErrorBanner({ error }: { error: ApiError | Error }) {
  * logged or stored, and dropped when the administrator confirms they stored it (or leaves the panel).
  */
 export function SecretOnce({ value, onDone }: { value: unknown; onDone: () => void }) {
+  // NATH-51: an administrator enrollment code is for a person, not a secrets manager.
+  const enrollment = isEnrollmentCode(value);
   return (
     <div className="nathan-stack" data-nathan-secret="">
       <Banner variant="alert" icon={icon(Key)} title="Shown once"
-        description="Copy the secret below to a secrets manager now. Nathan never shows it again." />
-      <JsonView value={value} label="One-time secret" />
-      <Row><Button variant="secondary" onClick={onDone}>I stored it, hide it</Button></Row>
+        description={enrollment ? ENROLLMENT_CODE_HANDOFF : "Copy the secret below to a secrets manager now. Nathan never shows it again."} />
+      <JsonView value={value} label={enrollment ? "One-time enrollment code" : "One-time secret"} />
+      <Row><Button variant="secondary" onClick={onDone}>{enrollment ? "I handed it over, hide it" : "I stored it, hide it"}</Button></Row>
     </div>
   );
+}
+
+export const ENROLLMENT_CODE_HANDOFF = "Give this one-time enrollment code to the new administrator in person, or through a trusted channel " +
+  "the parent Nathan doesn't control. Don't store it. It expires in 30 minutes, works once, and Nathan never shows it again.";
+function isEnrollmentCode(value: unknown) {
+  return Boolean(value && typeof value === "object" && typeof (value as { enrollmentCode?: unknown }).enrollmentCode === "string");
 }
 
 const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token|enrollmentCode)$/;

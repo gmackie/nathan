@@ -94,11 +94,13 @@ export async function childCommand(argv) {
       throw Error("No single verified user with that email. The owner signs in at " + plan.origin + "/sign-in first.");
     const userId = rows[0].id;
     const query = sql => api.queryDatabase(manifest.databaseId, sql, [userId]);
-    // NATH-51: promotion needs migration 0040 (enrollment codes); 0039 lets the listing mark parent sessions.
+    // NATH-51: promotion needs migrations 0040 (enrollment codes) and 0041 (the database refuses a factor
+    // while the code is outstanding, review S1); 0039 lets the listing mark parent sessions.
     const tables = new Set((await api.queryDatabase(manifest.databaseId,
-      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('nathan_enrollment_codes','nathan_upstream_sessions')", [])).map(r => r.name));
-    if (!tables.has("nathan_enrollment_codes"))
-      throw Error("The child's database has no nathan_enrollment_codes table. Apply its D1 migrations (0040) before promoting.");
+      "SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('nathan_enrollment_codes','nathan_upstream_sessions')) " +
+      "OR (type='trigger' AND name='nathan_enrollment_code_guard_passkey')", [])).map(r => r.name));
+    if (!tables.has("nathan_enrollment_codes") || !tables.has("nathan_enrollment_code_guard_passkey"))
+      throw Error("The child's database is missing the enrollment-code migrations. Apply its D1 migrations (0040 and 0041) before promoting.");
     const sessionOrigins = tables.has("nathan_upstream_sessions");
     const review = promotionReview({
       email, sessionOrigins,

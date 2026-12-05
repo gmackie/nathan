@@ -27,6 +27,7 @@ export const STUDIO_ERROR_CODES = [
   "not_found",              // 404 unknown route, or unknown resource on a read
   "method_not_allowed",     // 405 known route, other method (see Allow)
   "operation_rejected",     // 409 the service refused the change (safe message, never input values)
+  "admin_reenrollment_conflict", // 409 grant to an active administrator the Nathan upstream can reach (revoke, then grant)
   "unavailable"             // 503 feature not configured (for example no verified domain realm)
 ] as const;
 export type StudioErrorCode = typeof STUDIO_ERROR_CODES[number];

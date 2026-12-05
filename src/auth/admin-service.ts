@@ -300,6 +300,17 @@ export async function listAdminGrants(env:AuthEnv){
   ]);
   return {owner,grants:grants.results.map((r:any)=>({...r,enabled:r.enabled===1}))};
 }
+/**
+ * NATH-51 review nit 4: a grant refusal with a stable code and a message safe to show the granting
+ * administrator (no input values). Studio maps it to its own error code (src/auth/studio-api/admins.ts).
+ */
+export class AdminGrantRefusal extends Error {
+  readonly code:"admin_reenrollment_conflict";
+  constructor(code:"admin_reenrollment_conflict",message:string){super(message);this.code=code;}
+}
+const REENROLLMENT_CONFLICT="This user is already an administrator. The Nathan upstream can reach their account, so a grant must remove "+
+  "their passkeys and authenticator apps and issue a new enrollment code, which Nathan doesn't do to an active administrator. "+
+  "To make them re-enroll, revoke their grant first, then grant it again.";
 export async function grantAdmin(env:AuthEnv,input:any,actor:string){
   const email=String(input?.email||"").trim().toLowerCase();
   if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254)
@@ -331,6 +342,10 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
   const digest=code?await enrollmentCodeDigest(code):null;
   await audit(env,actor,"admin_grant",id,"attempted");
   try {
+    // Nit 4: re-granting an active administrator would wipe their factors (or abort on the 0028/0029
+    // last-passkey trigger). Refuse it plainly; revoke and grant again to re-enroll them.
+    if (reenroll && await env.DB.prepare("SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1 LIMIT 1").bind(id).first())
+      throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
     // Check policy and insert the grant atomically with respect to tightening or factor removal.
     const sharedPolicy = Number(allowsAdminTotp(env));
     const eligible = "EXISTS(SELECT 1 FROM user WHERE id=? AND lower(email)=? AND emailVerified=1 AND COALESCE(banned,0)=0)";
@@ -366,7 +381,11 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
         .map(sql=>env.DB.prepare(sql+" AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(new Date().toISOString(),id,id)),
       env.DB.prepare('DELETE FROM "session" WHERE "userId"=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)').bind(id,id),
       env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)
-    ])).slice(wipe.length);
+    ]).catch((e:unknown)=>{
+      // A grant that became active between the check above and this batch.
+      if (/last administrator passkey/.test(String((e as Error)?.message))) throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
+      throw e;
+    })).slice(wipe.length);
     if (!grant.results.length) throw Error("Check the verified user and their required passkey enrollment");
     await audit(env,actor,"admin_grant",id,"succeeded");
     await audit(env,actor,"admin_grant_sessions_revoked",id,"succeeded");
