@@ -57,7 +57,7 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_invalidate_changed_totp ON twoFactor", "nathan_keep_required_admin_passkey ON passkey",
       "nathan_rbac_feed_user_ban ON user", "nathan_rbac_feed_user_delete ON user",
       "nathan_realm_client_link_disabled ON nathan_realm_clients", "nathan_realm_client_starts_disabled ON oauthClient",
-      "nathan_reconcile_app_grants ON nathan_app_provisions", "nathan_retire_app_provision ON nathan_app_provisions",
+      "nathan_reconcile_app_grants ON nathan_app_provisions", "nathan_retire_app_provision ON nathan_app_provisions", "nathan_review_session_end ON session",
       "nathan_scim_ban_changed ON user"]);
 });
 

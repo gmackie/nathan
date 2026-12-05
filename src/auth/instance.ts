@@ -25,7 +25,7 @@ import { admissionBeforeEmailVerification, withInviteeSupersession } from "./adm
 
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
 import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
-import { reviewSession } from "./review-login";
+import { linkedResources, reviewSession } from "./review-login";
 
 // The only Better Auth endpoints a session completed with an App Review code may use: signing in and
 // out, and the OIDC flow of its one native client. Everything else (credentials, accounts, session
@@ -92,20 +92,24 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           if (review && !REVIEW_SESSION_PATHS.has(ctx.path))
             throw new APIError("FORBIDDEN", { message: "An App Review sign-in can only be used in the app it was issued for." });
           if (review && REVIEW_AUTHORIZATION_PATHS.has(ctx.path)) {
-            // Every client_id and resource the request carries counts: the query, a POST body, a signed
-            // oauth_query, or Better Auth's OAuth state when it resumes after sign-in. A resource is
-            // required so every grant is a JWT grant that accessTokenClaims re-checks.
+            // Read client_id and resource exactly where Better Auth will: /oauth2/authorize uses the
+            // form body for a direct POST and the query otherwise (including its internal re-dispatch
+            // from consent and continue, which runs this hook again). Consent and continue are checked
+            // against their signed oauth_query or OAuth state. Sources are never merged. Each resource
+            // must be linked to the client, so every grant is a JWT grant that accessTokenClaims re-checks.
             const values = (value: unknown) => (Array.isArray(value) ? value : [value]).filter(v => v !== undefined && v !== null).map(String);
-            const signed = new URLSearchParams(typeof ctx.body?.oauth_query === "string" ? ctx.body.oauth_query : "");
-            let clients = [...values(ctx.query?.client_id), ...values(ctx.body?.client_id), ...signed.getAll("client_id")];
-            let resources = [...values(ctx.query?.resource), ...values(ctx.body?.resource), ...signed.getAll("resource")];
-            if (!clients.length) {
-              const resumed = (await getOAuthState())?.query;
-              const state = new URLSearchParams(typeof resumed === "string" ? resumed : "");
-              clients = state.getAll("client_id");
-              resources = [...resources, ...state.getAll("resource")];
+            let params: { client_id?: unknown; resource?: unknown } = {};
+            if (ctx.path === "/oauth2/authorize") {
+              const settings = (ctx as { authorizeSettings?: { isAuthorize?: boolean } }).authorizeSettings ?? { isAuthorize: true };
+              params = (ctx.method === "POST" && settings.isAuthorize === true ? ctx.body : ctx.query) ?? {};
+            } else {
+              const signed = typeof ctx.body?.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
+              const query = new URLSearchParams(typeof signed === "string" ? signed : "");
+              params = { client_id: query.getAll("client_id"), resource: query.getAll("resource") };
             }
-            if (!review.active || !clients.length || clients.some(id => id !== review.client) || !resources.length)
+            const clients = values(params.client_id), resources = values(params.resource);
+            if (!review.active || clients.length !== 1 || clients[0] !== review.client ||
+                (ctx.path === "/oauth2/authorize" && !await linkedResources(env, review.client, resources)))
               throw new APIError("FORBIDDEN", { error: "access_denied",
                 error_description: "This App Review sign-in only works in the app it was issued for. Sign out to use another account." });
           }
