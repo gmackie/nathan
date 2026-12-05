@@ -12,6 +12,8 @@ import {
 } from "../scripts/lib/child.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "../scripts/lib/child-client.mjs";
 import { stripJsonc } from "../scripts/lib/wrangler.mjs";
+import { UPSTREAM_SECRET, upstreamBundle, upstreamProposal } from "../scripts/lib/child-upstream.mjs";
+import { validateProviderCredentials } from "../src/shared/providers.mjs";
 
 const ACCOUNT = "c".repeat(32);
 const ZONE = { id: "a".repeat(32), name: "forgegraf.com", status: "active" };
@@ -426,4 +428,30 @@ test("owner promotion signs out every session and token in the same batch, befor
   assert.throws(() => { for (const { sql, params } of ownerPromotionStatements({ userId, email, seed: "cli:" + "d".repeat(32) })) other.prepare(sql).run(...params); },
     /must match the installation owner/);
   assert.notEqual(other.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
+});
+
+test("child upstream proposes the parent client for this child and installs only a same-owner bundle", () => {
+  const manifest = { issuer: "https://id.beta.creator.gmac.io/api/auth", hostname: "id.beta.creator.gmac.io", parentIssuer: "https://id.gmac.io/api/auth",
+    workerName: "nathan-creator-beta-auth", instanceName: "Creator beta" };
+  const proposal = upstreamProposal(manifest);
+  assert.equal(UPSTREAM_SECRET, "NATHAN_PROVIDER_NATHAN");
+  assert.equal(proposal.registerOnParent.redirectUri, "https://id.beta.creator.gmac.io/api/auth/callback/nathan");
+  assert.deepEqual(proposal.registerOnParent.studioApi, { method: "POST", url: "https://id.gmac.io/studio/api/v1/clients",
+    body: { name: "Creator beta (child sign-in)", kind: "external", redirectUri: "https://id.beta.creator.gmac.io/api/auth/callback/nathan" } });
+  assert.deepEqual(proposal.registerOnParent.scopes, ["openid", "email", "profile"]);
+  assert.equal(proposal.install.worker, "nathan-creator-beta-auth");
+  const typed = { clientId: "parent-client-1", clientSecret: "s".repeat(40) };
+  const bundle = upstreamBundle(manifest, { ...typed, sameOwner: true });
+  // The issuer always comes from the manifest, and the bundle is what the Worker itself accepts.
+  assert.deepEqual(bundle, { issuer: "https://id.gmac.io/api/auth", clientId: "parent-client-1", clientSecret: "s".repeat(40),
+    displayName: "gmacko", trustEmailVerified: "true" });
+  assert.deepEqual(validateProviderCredentials("nathan", JSON.parse(JSON.stringify(bundle))), bundle);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, sameOwner: false }), /same owner/);
+  assert.throws(() => upstreamBundle(manifest, typed), /same owner/);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, clientSecret: "short", sameOwner: true }), /Client secret/);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, displayName: "<script>", sameOwner: true }), /Button name/);
+  assert.throws(() => upstreamBundle({ ...manifest, parentIssuer: manifest.issuer }, { ...typed, sameOwner: true }), /child's own issuer/);
+  // Validation errors never echo the submitted secret.
+  try { upstreamBundle(manifest, { ...typed, clientSecret: "x y z secret-value-123", sameOwner: true }); assert.fail(); }
+  catch (error) { assert.ok(!error.message.includes("secret-value-123")); }
 });
