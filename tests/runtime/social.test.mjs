@@ -15,7 +15,7 @@ import { get as httpGet } from "node:http";
 import { SignJWT, jwtVerify, generateKeyPair, exportJWK } from "jose";
 import { authWorker, browserRedirect, bundle, migrate, start, randomKey } from "./helpers.mjs";
 import { sealProviderCredentials } from "../../src/auth/config-crypto.mjs";
-import { PROVIDER_IDS } from "../../src/shared/providers.mjs";
+import { PROVIDER_IDS, FIRST_ADMIN_PROVIDER_IDS } from "../../src/shared/providers.mjs";
 import { providerGuide as cliGuide } from "../../scripts/lib/provider-wizard.mjs";
 
 const HOST = "login.example.test", ORIGIN = "https://" + HOST;
@@ -500,10 +500,12 @@ test("callback URLs are identical in the hosted installer page, Studio API and C
   assert.ok(html.includes("<script type=\"module\" src=\"" + island.src + "\" integrity=\"" + island.integrity + "\""), "installer loads the wizard island");
   assert.ok(html.includes("data-nathan-island=\"installer-wizard\""), "installer renders the wizard");
   const wizard = await operatePages();
-  assert.deepEqual(wizard.installerProviderIds(), PROVIDER_IDS);
-  const fromInstaller = Object.fromEntries(PROVIDER_IDS.map(id => [id, wizard.wizardCallback(HOST, id)]));
+  // NATH-51 review B1: the installer offers every provider except the Nathan upstream.
+  assert.deepEqual(wizard.installerProviderIds(), FIRST_ADMIN_PROVIDER_IDS);
+  assert.ok(!FIRST_ADMIN_PROVIDER_IDS.includes("nathan"));
+  const fromInstaller = Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, wizard.wizardCallback(HOST, id)]));
   const fromCli = Object.fromEntries(PROVIDER_IDS.map(id => [id, cliGuide(id, HOST).callback]));
-  assert.deepEqual(fromInstaller, studioCallbacks);
+  assert.deepEqual(fromInstaller, Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, studioCallbacks[id]])));
   assert.deepEqual(fromCli, studioCallbacks);
   assert.equal(studioCallbacks.twitter, ORIGIN + "/api/auth/callback/twitter");
 });

@@ -20,6 +20,27 @@ export const PROVIDER_IDS = ["google", "github", "apple", "discord", "twitch", "
  * only because an administrator explicitly marked the parent as trusted (docs/nathan-upstream.md).
  */
 export const NATHAN_UPSTREAM_ID = "nathan";
+/**
+ * NATH-51 (security review B1): the providers the hosted installer and the CLI setup wizard offer for
+ * the first administrator's sign-in. Never the Nathan upstream. The installer binds the first
+ * administrator without deleting their factors or issuing an enrollment code, so a parent able to
+ * sign in as that account could register its own passkey first and keep it as the owner's (and an
+ * honest owner linked only to `nathan` would be stuck at ENROLLMENT_CODE_REQUIRED with no one able to
+ * issue a code). The upstream is configured after install, on a child with `nathan child upstream` or
+ * in Identity Studio, and owners the parent can reach are bound with `nathan child promote`
+ * (docs/nathan-upstream.md).
+ */
+export const FIRST_ADMIN_PROVIDER_IDS = PROVIDER_IDS.filter(id => id !== NATHAN_UPSTREAM_ID);
+export const FIRST_ADMIN_UPSTREAM_REFUSAL = "The Nathan upstream can't be the first administrator's sign-in. Install with Google, GitHub, Apple, " +
+  "Discord, Twitch or X, then configure the upstream after install and bind owners the parent can reach with nathan child promote.";
+/** Validates a first-administrator provider choice. Throws a public, value-free error. */
+export function firstAdminProvider(id) {
+  if (id === NATHAN_UPSTREAM_ID) throw inputError(FIRST_ADMIN_UPSTREAM_REFUSAL);
+  if (typeof id !== "string" || !FIRST_ADMIN_PROVIDER_IDS.includes(id))
+    throw inputError("Select a supported login provider (Google, GitHub, Apple, Discord, Twitch or X) for first administrator login");
+  return id;
+}
+
 /** Default sign-in label word for the upstream ("Sign in with Nathan"). */
 export const NATHAN_UPSTREAM_DEFAULT_NAME = "Nathan";
 
@@ -308,11 +329,11 @@ export function providerGuide(id, host) {
 export function providerGuides(host) {
   return PROVIDER_IDS.map(id => providerGuide(id, host));
 }
-/** Data the hosted installer page embeds: the registry and the callback function's source. */
+/** Data the hosted installer page embeds: the registry (first-administrator providers only) and the callback function's source. */
 export function installerRegistry() {
   return {
     callbackUrlSource: callbackUrl.toString(),
-    providers: PROVIDER_IDS.map(id => {
+    providers: FIRST_ADMIN_PROVIDER_IDS.map(id => {
       const p = PROVIDERS[id];
       return { id: p.id, name: p.name, consoleUrl: p.consoleUrl, consoleHint: p.consoleHint ?? null, steps: [...p.steps], gotchas: [...p.gotchas],
         emailTrust: p.emailTrust, responseMode: p.responseMode, fields: p.fields.map(f => ({ ...f })) };

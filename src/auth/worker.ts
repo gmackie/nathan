@@ -37,7 +37,7 @@ import { scopedApplication, outOfScope, type BindingProps } from "./app-binding"
 import { handleMcp, protectedResourceMetadata } from "./mcp";
 import { pickupHandoff } from "./mcp-clients";
 import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, requestEnterpriseVerification, verifyEnterpriseDomain,
-  createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant,
+  createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant, AdminGrantRefusal,
   listClients, recentAudit } from "./admin-service";
 import { resolveAccess, directoryPrincipal, directoryChanges, pruneRbacChanges, rbacOverview, listGroups, groupMembers, applyRbacOperation } from "./rbac";
 import { handleDirectory, createDirectoryClient } from "./directory";
@@ -407,7 +407,10 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
         ?await grantAdmin(env,body,session!.user.id)
         :await revokeAdminGrant(env,body,session!.user.id);
       return Response.json(value,{headers:{"Cache-Control":"no-store"}});
-    }catch{return reject(409,"Admin grant/revocation denied; check verified identity, confirmation and recovery policy");}
+    }catch(e){
+      if(e instanceof AdminGrantRefusal)return Response.json({error:e.message,code:e.code},{status:409,headers:{"Cache-Control":"no-store"}});
+      return reject(409,"Admin grant/revocation denied; check verified identity, confirmation and recovery policy");
+    }
   }
 
   if (url.pathname === "/studio/api/clients/status" && request.method === "POST") {

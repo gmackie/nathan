@@ -80,7 +80,9 @@ test("callback URLs are exact and identical in the registry, Studio guide, insta
   assert.deepEqual(fromRegistry, expected);
   assert.deepEqual(fromStudio, expected);
   assert.deepEqual(fromCli, expected);
-  assert.deepEqual(fromInstaller, expected);
+  // NATH-51 review B1: the installer offers every provider except the Nathan upstream.
+  const { nathan: _upstream, ...firstAdmin } = expected;
+  assert.deepEqual(fromInstaller, firstAdmin);
   assert.equal(callbackUrl("https://LOGIN.example.com/", "discord"), expected.discord);
   for (const bad of ["", "login.example.com/evil", "a b.com", "login.example.com?x", "user@login.example.com", "-x.example.com"])
     assert.throws(() => callbackUrl(bad, "google"), "rejects host " + JSON.stringify(bad));

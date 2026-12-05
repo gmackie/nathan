@@ -72,6 +72,7 @@ the API returns the result as the legacy route would and logs `studio_api_schema
 | `not_found` | 404 | Unknown route, or unknown application/group/SCIM connection on a read |
 | `method_not_allowed` | 405 | Known route, other method (`Allow` header) |
 | `operation_rejected` | 409 | The service refused the change (its safe message) |
+| `admin_reenrollment_conflict` | 409 | `POST /admins/grant` for an active administrator whom the Nathan upstream can reach: the grant would have to wipe their factors. Revoke the grant, then grant again (NATH-51) |
 | `unavailable` | 503 | Feature not configured (domain realm) |
 
 ## Endpoints

@@ -1,6 +1,7 @@
 import { loadConfig } from "./config.mjs";
 import { CloudflareClient } from "./cloudflare.mjs";
 import { ask, yesNo } from "./prompts.mjs";
+import { NATHAN_UPSTREAM_ID, envBundleName } from "../../src/shared/providers.mjs";
 
 export function validateAdminPromotion(email, cfg) {
   const candidate = String(email || "").trim().toLowerCase();
@@ -24,6 +25,42 @@ export async function initializeBootstrapOwner(api, dbId, accountId, email) {
     "SELECT cloudflare_user_id,admin_email FROM nathan_bootstrap_status WHERE id='primary'");
   if (owner?.cloudflare_user_id !== actor || owner.admin_email !== email)
     throw Error("Admin bootstrap ownership mismatch");
+}
+
+/**
+ * NATH-51 (security review S2): `admin promote` only binds the owner. It deletes no factor and issues
+ * no enrollment code, so it is safe only where the parent Nathan can't reach the account. A parent
+ * can reach it when the account is linked to `nathan`, or when the upstream is configured at all
+ * (the D1 provider row, or the NATHAN_PROVIDER_NATHAN Worker secret): implicit email linking can
+ * attach the parent to the account at its next sign-in, and a factor the parent enrolled before
+ * promotion would become the owner's. Those owners are bound with `nathan child promote`, which
+ * wipes their factors and issues the one-time code in the same batch. `workerNames` are the candidate
+ * identity Workers (`<name>-auth` for a dedicated install, `<name>` for an embedded one). Fails closed
+ * when none of them exists or their secret inventory can't be read.
+ */
+export async function refuseUpstreamReachableOwner(api, dbId, workerNames, userId) {
+  const [reach] = await api.queryDatabase(dbId,
+    'SELECT EXISTS(SELECT 1 FROM "account" WHERE "userId"=? AND "providerId"=?) AS linked, ' +
+    "EXISTS(SELECT 1 FROM nathan_oauth_providers WHERE id=?) AS configured",
+    [userId, NATHAN_UPSTREAM_ID, NATHAN_UPSTREAM_ID]);
+  const secretName = envBundleName(NATHAN_UPSTREAM_ID);
+  let secret = false;
+  try {
+    const scripts = new Set((await api.workers()).map(w => w.id));
+    const present = [...new Set(workerNames)].filter(name => scripts.has(name));
+    if (!present.length) throw Error("missing");
+    for (const name of present) if ((await api.workerSecretNames(name)).includes(secretName)) secret = true;
+  } catch {
+    throw Error("admin promote refused: can't read the secret names of the identity Worker (" + [...new Set(workerNames)].join(" or ") +
+      ") to check for the Nathan upstream.");
+  }
+  const why = reach?.linked ? "this account is linked to the parent Nathan (provider nathan)"
+    : reach?.configured ? "this instance has the Nathan upstream configured in Identity Studio"
+    : secret ? "this instance has the Nathan upstream configured (Worker secret " + secretName + ")" : null;
+  if (why) throw Error("admin promote refused: " + why + ", so the parent can sign in as this account and may have enrolled its factors. " +
+    "admin promote would keep them. Bind the owner with `node scripts/nathan.mjs child promote <child host> --apply`, which deletes the " +
+    "account's factors and sessions and issues a one-time enrollment code. On an instance that isn't a fleet child, first remove the " +
+    "upstream and the account's nathan link, and delete the account's passkeys and authenticator apps.");
 }
 
 // The database trigger validates ownership and applies the grant and audit as one SQL statement.
@@ -75,6 +112,7 @@ export async function adminCommand(args, file, apply) {
   if (rows.length !== 1 || rows[0].emailVerified !== 1) {
     throw Error("The verified user was not found. Complete an upstream OAuth sign-in and email verification first.");
   }
+  await refuseUpstreamReachableOwner(api, dbId, [cfg.name + "-auth", cfg.name], rows[0].id);
   if (!(await yesNo("Bind " + email + " as owner of " + cfg.database.name + " (" + seed + ")?"))) throw Error("Cancelled");
   await promoteBootstrapOwner(api, dbId, cfg.accountId, email, rows[0].id, forgegraphSeed);
   console.log("Verified administrator bound. Complete authenticator enrollment at /security.");

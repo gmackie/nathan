@@ -376,6 +376,13 @@ test("B1: a parent's pre-promotion factor swap is wiped by promotion; only the s
     await db.batch(statements.map(x => db.prepare(x.sql).bind(...x.params)));
     assert.deepEqual({ ...await factors() }, { p: 0, t: 0 });
     assert.equal((await db.prepare("SELECT count(*) AS n FROM session WHERE userId='c-owner'").first()).n, 0);
+    // Review S1: a registration or TOTP verification that passed the request gate before the batch
+    // writes its factor just after it. Migration 0041 refuses it in D1 while the code is unredeemed.
+    await assert.rejects(sql('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp") ' +
+      "VALUES ('pk-in-flight','k','c-owner','cred-in-flight',0,'singleDevice',0)"), /ENROLLMENT_CODE_REQUIRED/);
+    await assert.rejects(sql('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (\'tf-in-flight\',\'s\',\'[]\',\'c-owner\',1)'),
+      /ENROLLMENT_CODE_REQUIRED/);
+    assert.deepEqual({ ...await factors() }, { p: 0, t: 0 });
 
     // 3. The parent signs in again. Without the code it gets no first factor, by any path.
     const parentAgain = await parentSession();
@@ -401,6 +408,8 @@ test("B1: a parent's pre-promotion factor swap is wiped by promotion; only the s
     const enrolled = await passkeyRegister(fresh, ORIGIN, softwarePasskey(), owner.cookie, "Owner passkey");
     assert.equal(enrolled.verify?.status, 200, await enrolled.verify?.clone().text());
     assert.deepEqual({ ...await factors() }, { p: 1, t: 0 });
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_enrollment_codes WHERE user_id='c-owner'").first()).n, 0,
+      "review nit 3: the spent code is deleted with the first factor");
 
     // 5. From now on the parent's sessions are refused everything credential-related, as before.
     const after = await registerOptionsAt(fresh, ORIGIN, parentAgain.cookie);
@@ -409,6 +418,37 @@ test("B1: a parent's pre-promotion factor swap is wiped by promotion; only the s
     const audits = (await db.prepare("SELECT actor, outcome FROM nathan_security_audit WHERE action='admin_enrollment_code' ORDER BY rowid").all()).results;
     assert.deepEqual(audits.map(a => a.outcome), ["issued", "failed", "succeeded", "failed"]);
     assert.ok(!JSON.stringify((await db.prepare("SELECT * FROM nathan_security_audit").all()).results).includes(code));
+  } finally {
+    await fresh.dispose();
+  }
+});
+test("S1: after promotion, the session that redeemed the code enrolls an authenticator app through Better Auth; other inserts stay refused until then", async () => {
+  const HOST = "totp." + CHILD_HOST, ORIGIN = "https://" + HOST;
+  const fresh = await authWorker(HOST, { BETTER_AUTH_SECRET: CHILD_SECRET, NATHAN_ADMIN_EMAILS: "owner@example.test" });
+  try {
+    const db = await fresh.getD1Database("DB");
+    const sql = (q, ...a) => db.prepare(q).bind(...a).run();
+    const now = new Date().toISOString();
+    await sql("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','cli:acct','owner@example.test','pending')");
+    await sql('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (\'c-owner\',\'Owner\',\'owner@example.test\',1,?,?)', now, now);
+    const post = (path, cookie, body) => fresh.dispatchFetch(ORIGIN + path, { method: "POST",
+      headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const code = newEnrollmentCode();
+    const statements = ownerPromotionStatements({ userId: "c-owner", email: "owner@example.test", seed: "cli:acct", codeDigest: await enrollmentCodeDigest(code) });
+    await db.batch(statements.map(x => db.prepare(x.sql).bind(...x.params)));
+    await assert.rejects(sql('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (\'tf-early\',\'s\',\'[]\',\'c-owner\',0)'),
+      /ENROLLMENT_CODE_REQUIRED/);
+
+    const owner = await insertSession(db, CHILD_SECRET, "c-owner");
+    assert.equal((await post("/security/api/enrollment-code", owner.cookie, { code })).status, 200);
+    const enable = await post("/api/auth/two-factor/enable", owner.cookie, { method: "totp" });
+    assert.equal(enable.status, 200, await enable.clone().text());
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_enrollment_codes WHERE user_id='c-owner'").first()).n, 1,
+      "an unverified authenticator app doesn't spend the code");
+    const verify = await post("/api/auth/two-factor/verify-totp", owner.cookie, { code: totpCode((await enable.json()).totpURI), trustDevice: false });
+    assert.equal(verify.status, 200, await verify.clone().text());
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM "twoFactor" WHERE "userId"=\'c-owner\' AND verified=1').first()).n, 1);
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_enrollment_codes WHERE user_id='c-owner'").first()).n, 0);
   } finally {
     await fresh.dispose();
   }

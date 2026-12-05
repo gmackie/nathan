@@ -6,7 +6,7 @@ import { CloudflareClient, inspectDeployment, ensureIdpSecrets } from "./lib/clo
 import { ask, yesNo, secretPrompt } from "./lib/prompts.mjs";
 import { discoverWrangler, runCli, createGeneratedConfig } from "./lib/wrangler.mjs";
 import { providerCommand } from "./lib/provider-wizard.mjs";
-import { PROVIDER_IDS } from "../src/shared/providers.mjs";
+import { FIRST_ADMIN_PROVIDER_IDS, firstAdminProvider } from "../src/shared/providers.mjs";
 import { protectCommand } from "./lib/protect-wizard.mjs";
 import { rbacCommand } from "./lib/rbac-wizard.mjs";
 import { adminCommand, initializeBootstrapOwner } from "./lib/admin-wizard.mjs";
@@ -193,8 +193,9 @@ async function wizard(){
     console.log("Deployment skipped. You can resume by running npm run wizard again.");
     return;
   }
-  let provider=await ask("Initial upstream login provider ("+PROVIDER_IDS.join("/")+")","google");
-  if(!PROVIDER_IDS.includes(provider))throw Error("Select one of: "+PROVIDER_IDS.join(", "));
+  // NATH-51 review B1: never the Nathan upstream for the first administrator (see FIRST_ADMIN_PROVIDER_IDS).
+  let provider=await ask("Initial upstream login provider ("+FIRST_ADMIN_PROVIDER_IDS.join("/")+")","google");
+  firstAdminProvider(provider);
   await providerCommand(["guide",provider],file,false);
   if(await yesNo("Have you created that OAuth client and want to securely store its credentials?")){
     await providerCommand(["add",provider],file,true);
@@ -203,8 +204,9 @@ async function wizard(){
     return;
   }
   if(await yesNo("Add a second provider?")){
-    const second=await ask("Second provider ("+PROVIDER_IDS.filter(p=>p!==provider).join("/")+")",provider==="google"?"github":"google");
-    if(!PROVIDER_IDS.includes(second)||second===provider)throw Error("Select a different supported provider");
+    const second=await ask("Second provider ("+FIRST_ADMIN_PROVIDER_IDS.filter(p=>p!==provider).join("/")+")",provider==="google"?"github":"google");
+    firstAdminProvider(second);
+    if(second===provider)throw Error("Select a different supported provider");
     provider=second;
     await providerCommand(["guide",provider],file,false);
     if(await yesNo("Store second provider credentials?")){
