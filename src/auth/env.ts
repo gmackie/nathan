@@ -20,6 +20,8 @@ export interface AuthEnv {
   /** Dedicated application's ID, pinned separately in its service bindings. */
   NATHAN_APP_ID?: string;
   NATHAN_MCP_WRITE_ENABLED?: string;
+  /** NATH-59: "false" turns off the built-in nathan-mcp client on this issuer (default on). */
+  NATHAN_MCP_FIRST_PARTY_CLIENT?: string;
   BETTER_AUTH_SECRET: string;
   NATHAN_CONFIG_KEY?: string;
   NATHAN_SECURITY_PROFILE?: "standard"|"business"|"high";
