@@ -20,6 +20,7 @@
  * Every SP change and every issued or denied assertion is audited (SP, user, outcome; never content).
  */
 import type { AuthEnv } from "./env";
+import { withoutReviewSession } from "./review-login";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { mayAdminister } from "./bootstrap";
 import { resolveAccess } from "./rbac";
@@ -240,7 +241,7 @@ async function continueSso(request: Request, env: AuthEnv, auth: any): Promise<R
   const found = await pendingRequest(env, request);
   if ("refused" in found) return found.refused;
   const { pending, idHash, consume, expired }: Pending = found;
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   const userId: string | null = typeof session?.user?.id === "string" ? session.user.id : null;
   // ForceAuthn: only a session created after the request counts (both in milliseconds).
   const fresh = userId !== null && (pending.force_authn !== 1 || timestampMs(session.session.createdAt) >= Number(pending.requested_at_ms));
@@ -319,7 +320,7 @@ async function confirmSso(request: Request, env: AuthEnv, auth: any): Promise<Re
   const found = await pendingRequest(env, request);
   if ("refused" in found) return found.refused;
   const { pending, consume, expired } = found;
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (typeof session?.user?.id !== "string")
     return refusal("Sign in first", "Sign in to Nathan, then start again from the application.", "saml_sign_in_required", { status: 401, signIn: true });
   if (!pending.confirm_hash || pending.confirm_session !== session.session.id || !constantTimeEqual(await sha256Hex(token), pending.confirm_hash))
@@ -418,7 +419,7 @@ async function idpInitiated(request: Request, env: AuthEnv, auth: any, spId: str
     return refusal("Not available", "IdP-initiated sign-in is not enabled for this application.", "saml_idp_initiated_unavailable", { status: 404 });
   if (request.method === "POST" && (request.headers.get("Origin") !== origin(env) || request.headers.get("Sec-Fetch-Site") === "cross-site"))
     return refusal("Request refused", "IdP-initiated sign-in must be confirmed on Nathan's own page.", "saml_cross_site_request", { status: 403 });
-  const session = await auth.api.getSession({ headers: request.headers });
+  const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   if (!session?.user?.id) return refusal("Sign in first", "Sign in to Nathan, then open this link again.", "saml_sign_in_required", { status: 401, signIn: true });
   if (request.method === "GET") return idpInitiatedPage({ spId: sp.id, spName: sp.name, email: session.user.email ?? "", issuer: issuerHost(env) });
   if (request.method !== "POST") return refusal("Method not allowed", "Use the confirmation page.", "saml_method_not_allowed", { status: 405 });

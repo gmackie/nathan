@@ -89,18 +89,7 @@ const audit = (id, actor, action) => ({
 export function reviewStatements({ command, client, email, days }, { actor, receipt, hash = null }) {
   const bind = statement => ({ ...statement, params: [client, email, ...statement.params.slice(2)] });
   const seconds = days * 86400;
-  if (command === "add") {
-    if (!hash) throw Error("add needs a code digest");
-    return [bind({
-      sql: "INSERT INTO nathan_review_logins(client_id,email,code_hash,created_by,created_at,expires_at) " +
-        "SELECT ?1,?2,?3,?4,unixepoch(),unixepoch()+?5 WHERE " + ELIGIBLE + " " +
-        "ON CONFLICT(client_id,email) DO UPDATE SET code_hash=excluded.code_hash,created_by=excluded.created_by," +
-        "created_at=excluded.created_at,rotated_at=NULL,expires_at=excluded.expires_at,revoked_at=NULL,last_used_at=NULL,use_count=0 " +
-        "WHERE nathan_review_logins.revoked_at IS NOT NULL OR nathan_review_logins.expires_at<=unixepoch()",
-      params: [null, null, hash, actor, seconds]
-    }), bind(audit(receipt, actor, "review_login_add"))];
-  }
-  // Rotation and revocation both end the sessions the previous code created, and their OAuth
+  // Re-adding, rotating and revoking all end the sessions an earlier code created, and their OAuth
   // tokens, so a leaked code's sign-ins stop at the next refresh or authorization. Issued JWT access
   // tokens stay valid until they expire (at most MAX_ACCESS_TOKEN_SECONDS, 900 s).
   const sessions = "SELECT session_id FROM nathan_email_otp_sessions WHERE method='review_code' AND review_client_id=?1 " +
@@ -112,6 +101,17 @@ export function reviewStatements({ command, client, email, days }, { actor, rece
     sql: "UPDATE oauthAccessToken SET revoked=?3 WHERE revoked IS NULL AND sessionId IN (" + sessions + ")",
     params: [null, null, new Date().toISOString()]
   }), bind({ sql: "DELETE FROM session WHERE id IN (" + sessions + ")", params: [null, null] })];
+  if (command === "add") {
+    if (!hash) throw Error("add needs a code digest");
+    return [bind({
+      sql: "INSERT INTO nathan_review_logins(client_id,email,code_hash,created_by,created_at,expires_at) " +
+        "SELECT ?1,?2,?3,?4,unixepoch(),unixepoch()+?5 WHERE " + ELIGIBLE + " " +
+        "ON CONFLICT(client_id,email) DO UPDATE SET code_hash=excluded.code_hash,created_by=excluded.created_by," +
+        "created_at=excluded.created_at,rotated_at=NULL,expires_at=excluded.expires_at,revoked_at=NULL,last_used_at=NULL,use_count=0 " +
+        "WHERE nathan_review_logins.revoked_at IS NOT NULL OR nathan_review_logins.expires_at<=unixepoch()",
+      params: [null, null, hash, actor, seconds]
+    }), bind(audit(receipt, actor, "review_login_add")), ...endSessions()];
+  }
   if (command === "rotate") {
     if (!hash) throw Error("rotate needs a code digest");
     return [bind({

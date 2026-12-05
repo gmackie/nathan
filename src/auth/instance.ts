@@ -29,8 +29,15 @@ import { admissionBeforeEmailVerification, withInviteeSupersession } from "./adm
 
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
 import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
-import { reviewSessionClient } from "./review-login";
+import { reviewSession } from "./review-login";
 
+// The only Better Auth endpoints a session completed with an App Review code may use: signing in and
+// out, and the OIDC flow of its one native client. Everything else (credentials, accounts, session
+// management, organizations, JWT minting) treats it as unauthorized.
+const REVIEW_SESSION_PATHS = new Set(["/get-session", "/sign-out", "/sign-in/email-otp", "/oauth2/authorize", "/oauth2/continue",
+  "/oauth2/consent", "/oauth2/token", "/oauth2/revoke", "/oauth2/introspect", "/oauth2/userinfo", "/oauth2/end-session",
+  "/oauth2/public-client", "/oauth2/public-client-prelogin"]);
+const REVIEW_AUTHORIZATION_PATHS = new Set(["/oauth2/authorize", "/oauth2/continue", "/oauth2/consent"]);
 const ADMIN_CREDENTIAL_PATHS = new Set(["/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/set-password", "/change-password", "/change-email", "/link-social", "/unlink-account", "/delete-user"]);
 
@@ -86,22 +93,29 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
-        // A session completed with an App Review code is bound to its one native client. It never
-        // authorizes or consents for another client, which would turn the code into general SSO.
-        if (ctx.path === "/oauth2/authorize" || ctx.path === "/oauth2/consent") {
-          const current = await getSessionFromCtx(ctx);
-          const bound = await reviewSessionClient(env, current?.session?.id);
-          if (bound !== null) {
-            // Every client_id the request carries must name the bound client: the query, a POST
-            // body, a signed oauth_query, or Better Auth's OAuth state when it resumes after sign-in.
-            const ids = (value: unknown) => (Array.isArray(value) ? value : [value]).filter(id => id !== undefined && id !== null).map(String);
-            const signed = typeof ctx.body?.oauth_query === "string" ? new URLSearchParams(ctx.body.oauth_query).getAll("client_id") : [];
-            let requested = [...ids(ctx.query?.client_id), ...ids(ctx.body?.client_id), ...signed];
-            if (!requested.length) {
+        // A session completed with an App Review code is bound to its one native client's OIDC flow.
+        // It never authorizes another client (which would make the code general SSO), never manages
+        // credentials or sessions, and stops counting once its review login is revoked, expired,
+        // rotated or re-added.
+        if (ctx.headers?.get("cookie")) {
+          const review = await reviewSession(env, (await getSessionFromCtx(ctx))?.session?.id);
+          if (review && !REVIEW_SESSION_PATHS.has(ctx.path))
+            throw new APIError("FORBIDDEN", { message: "An App Review sign-in can only be used in the app it was issued for." });
+          if (review && REVIEW_AUTHORIZATION_PATHS.has(ctx.path)) {
+            // Every client_id and resource the request carries counts: the query, a POST body, a signed
+            // oauth_query, or Better Auth's OAuth state when it resumes after sign-in. A resource is
+            // required so every grant is a JWT grant that accessTokenClaims re-checks.
+            const values = (value: unknown) => (Array.isArray(value) ? value : [value]).filter(v => v !== undefined && v !== null).map(String);
+            const signed = new URLSearchParams(typeof ctx.body?.oauth_query === "string" ? ctx.body.oauth_query : "");
+            let clients = [...values(ctx.query?.client_id), ...values(ctx.body?.client_id), ...signed.getAll("client_id")];
+            let resources = [...values(ctx.query?.resource), ...values(ctx.body?.resource), ...signed.getAll("resource")];
+            if (!clients.length) {
               const resumed = (await getOAuthState())?.query;
-              requested = new URLSearchParams(typeof resumed === "string" ? resumed : "").getAll("client_id");
+              const state = new URLSearchParams(typeof resumed === "string" ? resumed : "");
+              clients = state.getAll("client_id");
+              resources = [...resources, ...state.getAll("resource")];
             }
-            if (!requested.length || requested.some(id => id !== bound))
+            if (!review.active || !clients.length || clients.some(id => id !== review.client) || !resources.length)
               throw new APIError("FORBIDDEN", { error: "access_denied",
                 error_description: "This App Review sign-in only works in the app it was issued for. Sign out to use another account." });
           }
@@ -114,10 +128,6 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
           const current = await getSessionFromCtx(ctx);
-          // An App Review code is a shared standing credential: its session never enrolls, removes
-          // or changes a credential, whatever the account's role.
-          if (await reviewSessionClient(env, current?.session?.id) !== null)
-            throw new APIError("FORBIDDEN", { message: "An App Review sign-in cannot manage credentials." });
           if (current?.user && "role" in current.user && current.user.role === "admin" &&
               (await isEmailSession(env.DB, current.session.id) ||
                 ((operator || allowsAdminTotp(env)) && !await mayEnrollManagementFactor(env, current.user.id, current.session.id, ctx.path))))

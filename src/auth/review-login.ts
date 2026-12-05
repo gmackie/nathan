@@ -33,15 +33,30 @@ export async function reviewSubject(env: AuthEnv, clientId: string, email: strin
 }
 
 /**
- * The client a session completed with a review code is bound to, or null for any other session.
- * A review session may authorize, consent to and receive tokens for that one client only, and may
- * never manage credentials. A missing client yields "", which matches no request.
+ * SQL (bound to one session id) for a session completed with a review code: its client, and whether
+ * it still counts. A review session counts only while its review login is unrevoked and unexpired and
+ * the session is no older than the login's current code (its last add or rotate), so re-adding or
+ * rotating a code never revives sessions created with an earlier one.
  */
-export async function reviewSessionClient(env: AuthEnv, sessionId: string | null | undefined) {
+export const REVIEW_SESSION_SQL = "SELECT e.review_client_id AS client, EXISTS(SELECT 1 FROM nathan_review_logins r " +
+  'JOIN "user" u ON u.id=e.user_id AND u.email=r.email WHERE r.client_id=e.review_client_id AND r.revoked_at IS NULL ' +
+  "AND r.expires_at>unixepoch() AND e.created_at>=COALESCE(r.rotated_at,r.created_at)) AS active " +
+  "FROM nathan_email_otp_sessions e WHERE e.session_id=? AND e.method='review_code'";
+
+/**
+ * A session completed with an App Review code, or null for any other session. It may sign in,
+ * sign out and use the OIDC endpoints for its one native client only, never manage credentials
+ * or reach another Nathan surface. A missing client yields "", which matches no request.
+ */
+export async function reviewSession(env: AuthEnv, sessionId: string | null | undefined) {
   if (!sessionId) return null;
-  const row = await env.DB.prepare("SELECT review_client_id FROM nathan_email_otp_sessions WHERE session_id=? AND method='review_code'")
-    .bind(sessionId).first<{ review_client_id: string | null }>();
-  return row ? row.review_client_id ?? "" : null;
+  const row = await env.DB.prepare(REVIEW_SESSION_SQL).bind(sessionId).first<{ client: string | null; active: number }>();
+  return row ? { client: row.client ?? "", active: row.active === 1 } : null;
+}
+
+/** For handlers outside Better Auth's hooks (MCP OAuth, SAML IdP, app cookies): a review session counts as signed out. */
+export async function withoutReviewSession<T extends { session?: { id?: string } } | null | undefined>(env: AuthEnv, session: T): Promise<T | null> {
+  return session?.session?.id && await reviewSession(env, session.session.id) ? null : session;
 }
 
 /**

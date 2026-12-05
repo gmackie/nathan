@@ -265,6 +265,39 @@ test("a review session authorizes, consents and refreshes only for its own clien
   assert.equal((await refused.json()).error, "invalid_grant");
 });
 
+test("a review session stops counting when its login expires or its code is re-added, and needs a resource", async () => {
+  const email = "lifetime@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email, { scope: "openid email offline_access" });
+  const { session, tokens } = await tokensFor(flow, await submit(flow, code));
+  const authorize = async (params, cookie = session) => mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + params,
+    { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate", Cookie: cookie } });
+  const noCode = async (r, label) => {
+    assert.equal(r.status, 403, label);
+    assert.ok(!/[?&]code=/.test(r.headers.get("location") ?? ""), label);
+  };
+  // Without a resource, the grant would skip the JWT re-check, so it is refused even while active.
+  const bare = authorization(parent, PARENT);
+  bare.params.delete("resource");
+  await noCode(await authorize(bare.params), "no resource");
+  // The session-management API is closed to a review session.
+  for (const path of ["/list-sessions", "/revoke-other-sessions", "/list-accounts"]) {
+    const r = path === "/list-sessions" || path === "/list-accounts"
+      ? await mf.dispatchFetch(ISSUER + path, { headers: { Cookie: session } })
+      : await post("/api/auth" + path, {}, session);
+    assert.equal(r.status, 403, path);
+  }
+  // A re-added (newer) code makes sessions from the earlier code stop counting.
+  await sql("UPDATE nathan_review_logins SET created_at=unixepoch()+5 WHERE client_id=? AND email=?", parent.client_id, email);
+  await noCode(await authorize(authorization(parent, PARENT).params), "re-added");
+  assert.equal((await (await refresh(parent, tokens.refresh_token)).json()).error, "invalid_grant");
+  // An expired login also stops the session, with or without a resource.
+  await sql("UPDATE nathan_review_logins SET created_at=unixepoch()-10, expires_at=unixepoch()-1 WHERE client_id=? AND email=?", parent.client_id, email);
+  await noCode(await authorize(authorization(parent, PARENT).params), "expired");
+  await noCode(await authorize(bare.params), "expired, no resource");
+});
+
 test("a review session cannot manage credentials, and an account with a passkey is not eligible", async () => {
   const email = "creds@review.test", code = newCode();
   const subject = await reviewer(email);
