@@ -68,6 +68,7 @@ const ELIGIBLE = "EXISTS(SELECT 1 FROM oauthClient c WHERE c.clientId=?1 AND COA
   "AND (SELECT COUNT(*) FROM \"user\" WHERE email=?2 COLLATE NOCASE)=1 " +
   "AND EXISTS(SELECT 1 FROM \"user\" u WHERE u.email=?2 AND u.emailVerified=1 AND COALESCE(u.role,'user')='user' " +
   "AND COALESCE(u.banned,0)=0 AND COALESCE(u.twoFactorEnabled,0)=0 AND NOT EXISTS(SELECT 1 FROM twoFactor WHERE userId=u.id) " +
+  "AND NOT EXISTS(SELECT 1 FROM passkey WHERE userId=u.id) " +
   "AND EXISTS(SELECT 1 FROM nathan_active_app_provisions WHERE user_id=u.id) " +
   "AND NOT EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=u.id) " +
   "AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE admin_user_id=u.id)) " +
@@ -99,29 +100,32 @@ export function reviewStatements({ command, client, email, days }, { actor, rece
       params: [null, null, hash, actor, seconds]
     }), bind(audit(receipt, actor, "review_login_add"))];
   }
+  // Rotation and revocation both end the sessions the previous code created, and their OAuth
+  // tokens, so a leaked code's sign-ins stop at the next refresh or authorization. Issued JWT access
+  // tokens stay valid until they expire (at most MAX_ACCESS_TOKEN_SECONDS, 900 s).
+  const sessions = "SELECT session_id FROM nathan_email_otp_sessions WHERE method='review_code' AND review_client_id=?1 " +
+    "AND user_id=(SELECT id FROM \"user\" WHERE email=?2)";
+  const endSessions = () => [bind({
+    sql: "UPDATE oauthRefreshToken SET revoked=?3 WHERE revoked IS NULL AND sessionId IN (" + sessions + ")",
+    params: [null, null, new Date().toISOString()]
+  }), bind({
+    sql: "UPDATE oauthAccessToken SET revoked=?3 WHERE revoked IS NULL AND sessionId IN (" + sessions + ")",
+    params: [null, null, new Date().toISOString()]
+  }), bind({ sql: "DELETE FROM session WHERE id IN (" + sessions + ")", params: [null, null] })];
   if (command === "rotate") {
     if (!hash) throw Error("rotate needs a code digest");
     return [bind({
       sql: "UPDATE nathan_review_logins SET code_hash=?3,created_by=?4,rotated_at=unixepoch(),expires_at=unixepoch()+?5 " +
         "WHERE client_id=?1 AND email=?2 AND revoked_at IS NULL AND " + ELIGIBLE,
       params: [null, null, hash, actor, seconds]
-    }), bind(audit(receipt, actor, "review_login_rotate"))];
+    }), bind(audit(receipt, actor, "review_login_rotate")), ...endSessions()];
   }
   if (command === "revoke") {
-    // Revocation is never guarded by eligibility. It also ends the sessions this login created,
-    // and their OAuth tokens, before the next refresh or authorization.
-    const sessions = "SELECT session_id FROM nathan_email_otp_sessions WHERE method='review_code' AND review_client_id=?1 " +
-      "AND user_id=(SELECT id FROM \"user\" WHERE email=?2)";
+    // Revocation is never guarded by eligibility.
     return [bind({
       sql: "UPDATE nathan_review_logins SET revoked_at=unixepoch() WHERE client_id=?1 AND email=?2 AND revoked_at IS NULL",
       params: [null, null]
-    }), bind(audit(receipt, actor, "review_login_revoke")), bind({
-      sql: "UPDATE oauthRefreshToken SET revoked=?3 WHERE revoked IS NULL AND sessionId IN (" + sessions + ")",
-      params: [null, null, new Date().toISOString()]
-    }), bind({
-      sql: "UPDATE oauthAccessToken SET revoked=?3 WHERE revoked IS NULL AND sessionId IN (" + sessions + ")",
-      params: [null, null, new Date().toISOString()]
-    }), bind({ sql: "DELETE FROM session WHERE id IN (" + sessions + ")", params: [null, null] })];
+    }), bind(audit(receipt, actor, "review_login_revoke")), ...endSessions()];
   }
   throw Error("Unsupported change " + command);
 }

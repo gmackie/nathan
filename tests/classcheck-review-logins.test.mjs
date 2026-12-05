@@ -87,7 +87,14 @@ test("add, rotate, list and revoke: the code reaches only a private file, its di
     await assert.rejects(t.run("add", "--client", client, "--email", email, "--apply"), /use rotate/);
     assert.equal((await readFile(path, "utf8")).trim(), code);
 
+    // Rotation ends the sessions the previous code created, like revocation.
+    const at = new Date().toISOString(), until = new Date(Date.now() + 3600_000).toISOString();
+    t.db.prepare('INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId) VALUES (?,?,?,?,?,?)').run("old-code-session", until, "t0", at, at, user);
+    t.db.prepare("INSERT INTO nathan_email_otp_sessions(session_id,user_id,hosted,method,review_client_id) VALUES ('old-code-session',?,1,'review_code',?)").run(user, client);
+    t.db.prepare("INSERT INTO oauthRefreshToken(id,token,clientId,sessionId,userId,expiresAt,createdAt,scopes) VALUES ('rt0','rt0',?,'old-code-session',?,?,?,'openid')").run(client, user, until, at);
     await t.run("rotate", "--client", client, "--email", email, "--days", "7", "--apply");
+    assert.equal(t.db.prepare("SELECT 1 FROM session WHERE id='old-code-session'").get(), undefined);
+    assert.ok(t.db.prepare("SELECT revoked FROM oauthRefreshToken WHERE id='rt0'").get().revoked);
     const rotated = (await readFile(path, "utf8")).trim();
     assert.notEqual(rotated, code);
     const after = t.db.prepare("SELECT * FROM nathan_review_logins WHERE client_id=? AND email=?").get(client, email);
@@ -129,7 +136,7 @@ test("add, rotate, list and revoke: the code reaches only a private file, its di
   } finally { await t.close(); }
 });
 
-test("operator, owner, administrator, unverified, banned, unprovisioned, second-factor and unknown accounts are refused", async () => {
+test("operator, owner, administrator, unverified, banned, unprovisioned, second-factor, passkey and unknown accounts are refused", async () => {
   const t = await installation();
   try {
     const client = "classcheck-driver-staging";
@@ -148,6 +155,10 @@ test("operator, owner, administrator, unverified, banned, unprovisioned, second-
       "totp@example.test": () => {
         const id = reviewer(t.db, "totp@example.test");
         t.db.prepare('INSERT INTO twoFactor(id,secret,backupCodes,userId,verified) VALUES (?,?,?,?,1)').run("tf" + id, "x", "x", id);
+      },
+      "passkey@example.test": () => {
+        const id = reviewer(t.db, "passkey@example.test");
+        t.db.prepare("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES (?,?,?,?,0,'singleDevice',0)").run("pk" + id, "key", id, "cred" + id);
       },
       "unknown@example.test": () => {}
     };
