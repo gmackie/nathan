@@ -61,7 +61,7 @@ node scripts/nathan.mjs child verify $H
 node scripts/nathan.mjs child promote $H --apply
 #    The owner enrolls a passkey or TOTP at /security and completes Studio verification.
 
-# 6. Record the child in the parent's fleet registry (needs migration 0035 on the parent).
+# 6. Record the child in the parent's fleet registry (needs migration 0036 on the parent).
 node scripts/nathan.mjs child register $H            # proposal
 node scripts/nathan.mjs child register $H --apply    # writes the row and its audit record
 ```
@@ -100,7 +100,7 @@ node scripts/nathan.mjs child client $H --app-url https://fab.forgegraf.com --be
 This prints the exact redirect URI, the Studio path and the equivalent Studio API request. Register through either of these:
 
 - **Studio** (the child owner, after passkey or TOTP verification): `https://id.<app host>/studio` → Applications → Register OIDC client. Choose type External web app, enter the exact redirect URI and keep **Start disabled** checked.
-- **Studio API** (same session and step-up): `POST /studio/api/v1/clients` with `{"name","kind":"external","redirectUri","startDisabled":true}`. The client is disabled in the same insert (migration 0036). The one-time secret is returned only once that has been verified. The audit outcome is `succeeded_disabled`.
+- **Studio API** (same session and step-up): `POST /studio/api/v1/clients` with `{"name","kind":"external","redirectUri","startDisabled":true}`. The client is disabled in the same insert (migration 0037). The one-time secret is returned only once that has been verified. The audit outcome is `succeeded_disabled`.
 
 Deliver the credentials without printing them:
 
@@ -115,4 +115,4 @@ Deploy the app with the provider configured, then enable the client: Studio → 
 
 - **Child sign-in through the parent** (one gmacko passkey everywhere) is NATH-51, PR #27. Until it lands, a child's owner signs in with a child-specific provider.
 - **Owned enrollment without a pasted code** (owner decision, 2026-11-29) builds on the private `NATHAN_FLEET_PARENT_SERVICE` binding (`--bind-parent`) and this registry. Until then the invitation and consent flow of PRs #44/#45 applies.
-- The parent must run migration 0035 before `child register`.
+- The parent must run migration 0036 before `child register`.
