@@ -21,6 +21,22 @@ export function softwarePasskey() {
     credentialId,
     /** Value for the passkey table's publicKey column (Better Auth stores base64 COSE). */
     publicKey: cose.toString("base64"),
+    /**
+     * A WebAuthn registration response for `challenge` at `origin` ("none" attestation, AT|UV|UP
+     * flags), for /passkey/verify-registration. `aaguid` is whatever the authenticator claims.
+     */
+    register(challenge, origin, rpId, aaguid = Buffer.alloc(16)) {
+      const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.create", challenge, origin, crossOrigin: false }));
+      const id = Buffer.from(credentialId, "base64url");
+      const authData = Buffer.concat([createHash("sha256").update(rpId).digest(), Buffer.from([0x45]), Buffer.alloc(4),
+        aaguid, Buffer.from([id.length >> 8, id.length & 255]), id, cose]);
+      // CBOR {"fmt": "none", "attStmt": {}, "authData": bytes}
+      const attestationObject = Buffer.concat([Buffer.from([0xa3, 0x63]), Buffer.from("fmt"), Buffer.from([0x64]), Buffer.from("none"),
+        Buffer.from([0x67]), Buffer.from("attStmt"), Buffer.from([0xa0, 0x68]), Buffer.from("authData"),
+        Buffer.from([0x58, authData.length]), authData]);
+      return { id: credentialId, rawId: credentialId, type: "public-key", clientExtensionResults: {}, authenticatorAttachment: "platform",
+        response: { clientDataJSON: b64url(clientDataJSON), attestationObject: b64url(attestationObject), transports: ["internal"] } };
+    },
     /** A WebAuthn assertion for `challenge` at `origin`, with user presence and verification flags. */
     assert(challenge, origin, rpId, userId) {
       const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin, crossOrigin: false }));
@@ -55,4 +71,22 @@ export async function passkeySignIn(mf, origin, passkey, userId) {
   if (!name) throw Error("no session cookie from passkey sign-in");
   const body = await verify.json();
   return { id: body.session.id, cookie: name + "=" + jar[name].value };
+}
+
+/**
+ * Registers `passkey` for the session in `cookie` through Better Auth's real
+ * /passkey/generate-register-options and /passkey/verify-registration (the /security page's calls).
+ * Returns both responses; never throws on a refusal, so tests can assert on it.
+ */
+export async function passkeyRegister(mf, origin, passkey, cookie, name = "Passkey") {
+  const options = await mf.dispatchFetch(origin + "/api/auth/passkey/generate-register-options", { headers: { Origin: origin, Cookie: cookie } });
+  if (options.status !== 200) return { options, verify: null };
+  const { challenge, rp } = await options.clone().json();
+  const challengeCookies = Object.entries(cookiesOf(options)).map(([n, { value }]) => n + "=" + value).join("; ");
+  const verify = await mf.dispatchFetch(origin + "/api/auth/passkey/verify-registration", {
+    method: "POST",
+    headers: { Origin: origin, Cookie: cookie + (challengeCookies ? "; " + challengeCookies : ""), "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" },
+    body: JSON.stringify({ response: passkey.register(challenge, origin, rp?.id ?? new URL(origin).hostname), name })
+  });
+  return { options, verify };
 }

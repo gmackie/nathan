@@ -12,6 +12,7 @@ import {
 } from "../scripts/lib/child.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "../scripts/lib/child-client.mjs";
 import { stripJsonc } from "../scripts/lib/wrangler.mjs";
+import { enrollmentCodeDigest, newEnrollmentCode, normalizeEnrollmentCode } from "../src/shared/enrollment-code.mjs";
 
 const ACCOUNT = "c".repeat(32);
 const ZONE = { id: "a".repeat(32), name: "forgegraf.com", status: "active" };
@@ -375,55 +376,97 @@ test("deliver finds exactly one committed manifest for the issuer", async () => 
   await assert.rejects(manifestForIssuer("https://id.creator.gmac.io/api/auth", none), /No manifest/);
 });
 
-test("any account linked to the parent needs its own authenticator, a full listing and a typed confirmation", () => {
+test("promotion lists every method, factor and session, marks parent sessions, and needs a typed confirmation for a parent account", () => {
   const email = "owner@example.test";
   const nathan = { providerId: "nathan", createdAt: "2026-12-05T10:00:00Z" };
   const google = { providerId: "google", createdAt: "2026-12-01T09:00:00Z" };
+  // NATH-51 review B1: promotion wipes every factor, so a parent account needs none beforehand.
+  assert.equal(promotionReview({ email, accounts: [nathan] }).refuse, undefined);
+  assert.equal(promotionReview({ email, accounts: [nathan] }).typed, "PROMOTE " + email);
   // Finding d, part 1: Google first, then a (compromised) parent linked by verified email. Still parent-vouched.
-  assert.match(promotionReview({ email, accounts: [google, nathan] }).refuse, /linked to the parent/);
-  assert.match(promotionReview({ email, accounts: [nathan] }).refuse, /Enroll a passkey or authenticator app/);
-  const review = promotionReview({ email, accounts: [google, nathan],
+  const review = promotionReview({ email, accounts: [google, nathan], sessionOrigins: true,
     passkeys: [{ name: "MacBook", createdAt: "2026-12-05T10:05:00Z", aaguid: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd", deviceType: "multiDevice", backedUp: 1 }],
     totp: [{ id: "totp-123456789" }],
-    sessions: [{ createdAt: "2026-12-05T10:01:00Z", expiresAt: "2026-12-12T10:01:00Z", ipAddress: "203.0.113.7", userAgent: "Mozilla/5.0\u001b[31m" }] });
+    sessions: [{ createdAt: "2026-12-05T10:01:00Z", expiresAt: "2026-12-12T10:01:00Z", ipAddress: "203.0.113.7", userAgent: "Mozilla/5.0\u001b[31m", upstream: 1 },
+      { createdAt: "2026-12-05T10:02:00Z", expiresAt: "2026-12-12T10:02:00Z", ipAddress: "203.0.113.8", userAgent: "curl", upstream: 0 }] });
   assert.equal(review.refuse, undefined);
   assert.equal(review.typed, "PROMOTE " + email);
   const shown = review.lines.join("\n");
-  // Finding d, part 2: every factor and session individually, so the operator can tell whose they are.
+  // Finding d, part 2: every factor and session individually, so the operator can spot an intrusion.
   for (const fragment of ["google  linked 2026-12-01T09:00:00Z", "nathan  linked 2026-12-05T10:00:00Z",
-    "MacBook  created 2026-12-05T10:05:00Z  aaguid fbfc3007-154e-4ecc-8c0b-6e020557d7bd  multiDevice  backed up",
+    "Passkeys (1; promotion deletes them all)", "MacBook  created 2026-12-05T10:05:00Z  aaguid fbfc3007-154e-4ecc-8c0b-6e020557d7bd  multiDevice  backed up",
     "TOTP totp-123…  creation time not recorded", "created 2026-12-05T10:01:00Z  expires 2026-12-12T10:01:00Z  ip 203.0.113.7",
-    "does not record which sign-in method created a session"]) assert.ok(shown.includes(fragment), fragment);
+    "PARENT SESSION (Sign in with Nathan)", "promotion signs out all of them"]) assert.ok(shown.includes(fragment), fragment);
+  assert.equal(shown.match(/PARENT SESSION/g).length, 1, "only the session the parent created is marked");
   assert.ok(!/\u001b/.test(shown), "control characters from the database never reach the terminal");
+  // A child without migration 0039 can't tell where a session came from, and says so.
+  assert.ok(promotionReview({ email, accounts: [nathan], sessions: [{ upstream: 1 }] }).lines.join("\n")
+    .includes("does not record which sign-in method created a session"));
   // Only the child's own methods: the ordinary confirmation.
   assert.equal(promotionReview({ email, accounts: [google] }).typed, null);
   assert.match(promotionReview({ email, accounts: [] }).refuse, /No linked sign-in method/);
 });
 
-test("owner promotion signs out every session and token in the same batch, before and after the claim, and audits it", () => {
+test("owner promotion signs out every session and token, deletes every factor and issues an enrollment code in the same batch, and audits it", async () => {
   const db = migrated();
   const email = "owner@example.test", userId = "owner-1", seed = "cli:" + ACCOUNT;
-  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run(userId, "Owner", email, "2026-12-05", "2026-12-05");
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","twoFactorEnabled") VALUES (?,?,?,1,?,?,1)').run(userId, "Owner", email, "2026-12-05", "2026-12-05");
   db.prepare("INSERT OR IGNORE INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')").run(seed, email);
   for (const id of ["parent-session", "owner-session"])
     db.prepare('INSERT INTO "session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES (?,?,?,?,?,?)').run(id, "2099-01-01", "t-" + id, "2026-12-05", "2026-12-05", userId);
-  const statements = ownerPromotionStatements({ userId, email, seed, now: "2026-12-05T12:00:00Z" });
+  // NATH-51 review B1: the parent's swapped-in factors, a planted backup-code set and step-up evidence.
+  db.prepare('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp","aaguid") VALUES (\'pk-parent\',\'k\',?,\'cred\',0,\'multiDevice\',1,\'fbfc3007-154e-4ecc-8c0b-6e020557d7bd\')').run(userId);
+  db.prepare('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (\'tf-parent\',\'s\',\'["a","b"]\',?,1)').run(userId);
+  db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('parent-session',?,'passkey')").run(userId);
+  const code = newEnrollmentCode();
+  const codeDigest = await enrollmentCodeDigest(code);
+  assert.throws(() => ownerPromotionStatements({ userId, email, seed }), /enrollment code digest/);
+  const statements = ownerPromotionStatements({ userId, email, seed, codeDigest, now: "2026-12-05T12:00:00Z" });
+  assert.ok(!JSON.stringify(statements).includes(code), "only the digest goes to D1");
   const claim = statements.findIndex(x => x.sql.includes("nathan_operator_owner_claim"));
-  assert.ok(statements.slice(0, claim).some(x => x.sql.startsWith('DELETE FROM "session"')), "revoked before the claim");
-  assert.ok(statements.slice(claim + 1).some(x => x.sql.startsWith('DELETE FROM "session"')), "and again after it");
+  for (const table of ['"session"', '"passkey"', '"twoFactor"']) {
+    assert.ok(statements.slice(0, claim).some(x => x.sql.startsWith("DELETE FROM " + table)), table + " cleared before the claim");
+    assert.ok(statements.slice(claim + 1).some(x => x.sql.startsWith("DELETE FROM " + table)), table + " and again after it");
+  }
   db.exec("BEGIN");
   for (const { sql, params } of statements) db.prepare(sql).run(...params);
   db.exec("COMMIT");
   assert.equal(db.prepare('SELECT count(*) AS n FROM "session" WHERE userId=?').get(userId).n, 0);
-  assert.equal(db.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
-  const audits = db.prepare("SELECT action, actor, target FROM nathan_security_audit WHERE target=? ORDER BY action").all(userId).map(r => ({ ...r }));
-  assert.deepEqual(audits, [{ action: "admin_bootstrap", actor: seed, target: userId },
-    { action: "owner_promotion_sessions_revoked", actor: seed, target: userId }]);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM "passkey" WHERE userId=?').get(userId).n, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM "twoFactor" WHERE userId=?').get(userId).n, 0, "the authenticator app and its backup codes");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM nathan_admin_assurance WHERE user_id=?").get(userId).n, 0);
+  const user = db.prepare('SELECT role, "twoFactorEnabled" AS tfa FROM "user" WHERE id=?').get(userId);
+  assert.deepEqual({ ...user }, { role: "admin", tfa: 0 });
+  const issued = db.prepare("SELECT code_digest, issued_by, expires_at - created_at AS ttl, used_at, session_id, failed_attempts FROM nathan_enrollment_codes WHERE user_id=?").get(userId);
+  assert.deepEqual({ ...issued }, { code_digest: codeDigest, issued_by: seed, ttl: 1800, used_at: null, session_id: null, failed_attempts: 0 });
+  const audits = db.prepare("SELECT action, actor, target, outcome FROM nathan_security_audit WHERE target=? ORDER BY action").all(userId).map(r => ({ ...r }));
+  assert.deepEqual(audits, [{ action: "admin_bootstrap", actor: seed, target: userId, outcome: "succeeded" },
+    { action: "admin_enrollment_code", actor: seed, target: userId, outcome: "issued" },
+    { action: "owner_promotion_factors_cleared", actor: seed, target: userId, outcome: "succeeded" },
+    { action: "owner_promotion_sessions_revoked", actor: seed, target: userId, outcome: "succeeded" }]);
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM nathan_security_audit").all()).includes(code), "never in an audit row");
+  // Running promote again (an expired code) replaces the code and resets its state.
+  db.prepare("UPDATE nathan_enrollment_codes SET used_at=unixepoch(), session_id='x', failed_attempts=3").run();
+  const again = await enrollmentCodeDigest(newEnrollmentCode());
+  for (const { sql, params } of ownerPromotionStatements({ userId, email, seed, codeDigest: again })) db.prepare(sql).run(...params);
+  assert.deepEqual({ ...db.prepare("SELECT code_digest, used_at, session_id, failed_attempts FROM nathan_enrollment_codes").get() },
+    { code_digest: again, used_at: null, session_id: null, failed_attempts: 0 });
   // A claim for another account's seed aborts; nothing is granted.
   const other = migrated();
   other.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run(userId, "Owner", email, "2026-12-05", "2026-12-05");
   other.prepare("INSERT OR IGNORE INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')").run(seed, email);
-  assert.throws(() => { for (const { sql, params } of ownerPromotionStatements({ userId, email, seed: "cli:" + "d".repeat(32) })) other.prepare(sql).run(...params); },
+  assert.throws(() => { for (const { sql, params } of ownerPromotionStatements({ userId, email, seed: "cli:" + "d".repeat(32), codeDigest })) other.prepare(sql).run(...params); },
     /must match the installation owner/);
   assert.notEqual(other.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
+});
+
+test("enrollment codes: 125 random bits, grouped, normalised, digested with a domain prefix", async () => {
+  const code = newEnrollmentCode();
+  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){4}$/);
+  assert.notEqual(newEnrollmentCode(), code);
+  assert.equal(normalizeEnrollmentCode(" " + code.toLowerCase().replace(/-/g, " ") + " "), code.replace(/-/g, ""));
+  assert.equal(await enrollmentCodeDigest(code.toLowerCase()), await enrollmentCodeDigest(code));
+  assert.match(await enrollmentCodeDigest(code), /^[0-9a-f]{64}$/);
+  for (const bad of ["", "short", code + "X", code.replace(/^./, "U"), null, 42, "x".repeat(65)])
+    assert.equal(await enrollmentCodeDigest(bad), null, String(bad));
 });
