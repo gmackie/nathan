@@ -35,12 +35,12 @@ export async function reviewSubject(env: AuthEnv, clientId: string, email: strin
 /**
  * SQL (bound to one session id) for a session completed with a review code: its client, and whether
  * it still counts. A review session counts only while its review login is unrevoked and unexpired and
- * the session is no older than the login's current code (its last add or rotate), so re-adding or
- * rotating a code never revives sessions created with an earlier one.
+ * still has the code the session was created with, so re-adding or rotating a code ends every
+ * session from an earlier one, including a redemption that raced the change.
  */
 export const REVIEW_SESSION_SQL = "SELECT e.review_client_id AS client, EXISTS(SELECT 1 FROM nathan_review_logins r " +
   'JOIN "user" u ON u.id=e.user_id AND u.email=r.email WHERE r.client_id=e.review_client_id AND r.revoked_at IS NULL ' +
-  "AND r.expires_at>unixepoch() AND e.created_at>=COALESCE(r.rotated_at,r.created_at)) AS active " +
+  "AND r.expires_at>unixepoch() AND r.code_hash=e.review_code_hash) AS active " +
   "FROM nathan_email_otp_sessions e WHERE e.session_id=? AND e.method='review_code'";
 
 /**
@@ -60,6 +60,19 @@ export async function withoutReviewSession<T extends { session?: { id?: string }
 }
 
 /**
+ * A review code only completes an authorization that names at least one resource, each linked to
+ * the client. Every grant is then a JWT grant that accessTokenClaims re-checks on issue and refresh;
+ * an opaque grant without a resource would skip that check and outlive the review login.
+ */
+async function linkedResources(env: AuthEnv, clientId: string, query: string | null) {
+  const resources = [...new Set(new URLSearchParams(query ?? "").getAll("resource"))];
+  if (!resources.length || resources.length > 8) return false;
+  const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM "oauthClientResource" WHERE "clientId"=? AND "resourceId" IN (' +
+    resources.map(() => "?").join(",") + ")").bind(clientId, ...resources).first<{ n: number }>();
+  return row?.n === resources.length;
+}
+
+/**
  * Check a review code submitted on a hosted email flow. The flow's client comes only from its
  * issuer-signed OIDC query, already verified by the caller. Returns the subject on success.
  * Every refusal writes one audit row (no code, digest or address) and returns null; the caller
@@ -71,12 +84,29 @@ export async function checkReviewCode(env: AuthEnv, flow: EmailFlow, clientId: s
   const matches = constantTimeEqual(await reviewCodeHash(clientId ?? "", flow.email, code), row?.code_hash ?? ABSENT) && Boolean(row);
   let outcome = "rejected";
   if (matches && !row!.active) outcome = "refused_inactive";
+  else if (matches && !await linkedResources(env, clientId!, flow.oauth_query)) outcome = "refused_resource";
   else if (matches) {
     const subject = await reviewSubject(env, clientId!, flow.email);
-    if (subject && flow.subject_id === subject && !flow.invitation_id) return subject;
+    if (subject && flow.subject_id === subject && !flow.invitation_id) return { subject, codeHash: row!.code_hash };
     outcome = "refused_ineligible";
   }
   await env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,'system:review-login','review_code_sign_in',?,?)")
     .bind(crypto.randomUUID(), clientId ?? "unbound", outcome).run();
   return null;
+}
+
+/**
+ * Scheduled: end review sessions that no longer count (revoked, expired or replaced code), and
+ * revoke their OAuth tokens, so natural expiry needs no operator action.
+ */
+export async function pruneReviewSessions(env: AuthEnv) {
+  const dead = "SELECT e.session_id FROM nathan_email_otp_sessions e WHERE e.method='review_code' AND NOT EXISTS(" +
+    'SELECT 1 FROM nathan_review_logins r JOIN "user" u ON u.id=e.user_id AND u.email=r.email WHERE r.client_id=e.review_client_id ' +
+    "AND r.revoked_at IS NULL AND r.expires_at>unixepoch() AND r.code_hash=e.review_code_hash)";
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE oauthRefreshToken SET revoked=? WHERE revoked IS NULL AND sessionId IN (" + dead + ")").bind(now),
+    env.DB.prepare("UPDATE oauthAccessToken SET revoked=? WHERE revoked IS NULL AND sessionId IN (" + dead + ")").bind(now),
+    env.DB.prepare('DELETE FROM "session" WHERE id IN (' + dead + ")")
+  ]);
 }
