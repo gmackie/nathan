@@ -1,10 +1,12 @@
 import { createLocalJWKSet, jwtVerify } from "jose";
-import type { AuthEnv } from "./env";
+import { mayUseAdminSurface, type AuthEnv } from "./env";
 import {mayAdminister} from "./bootstrap";
 import {listScimConnections} from "./scim/admin";
 import { isAdminPrincipal, listClients, listApplications, listSso, listUsers, recentAudit,
   setApplicationEnabled, setOAuthClientDisabledWithMcp, audit } from "./admin-service";
 import {loadVerifiedRealm,listRealmClients} from "./domain-realm";
+import { liveSession } from "../shared/token-claims.mjs";
+import { registerClient, updateRedirects, rotateSecret, deleteClient } from "./mcp-clients";
 import { MCP_VERSION, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
 
@@ -66,11 +68,10 @@ async function checkWritePrivilege(env:AuthEnv,principal:{actor:string;scopes:st
   if(env.NATHAN_MCP_WRITE_ENABLED!=="true"||!principal.scopes.includes("nathan:admin"))return false;
   // Online session check: independently revoked/expired sessions must not authorize writes.
   if(!principal.sessionId)return false;
-  const session=await env.DB.prepare('SELECT "id","expiresAt" FROM "session" WHERE "id"=? AND "userId"=? LIMIT 1')
-    .bind(principal.sessionId,principal.actor).first<{id:string,expiresAt:number|string}>();
-  if(!session)return false;
-  const expiry=Number(session.expiresAt);
-  return Number.isFinite(expiry) && (expiry > 1e12 ? expiry : expiry*1000)>Date.now();
+  // NATH-57: Better Auth stores ISO timestamps; Number() of one is NaN, which refused every write.
+  const session=await env.DB.prepare('SELECT "id","userId","expiresAt" FROM "session" WHERE "id"=? AND "userId"=? LIMIT 1')
+    .bind(principal.sessionId,principal.actor).first();
+  return liveSession(session,{userId:principal.actor,sessionId:principal.sessionId});
 }
 async function limit(env:AuthEnv,actor:string){
   const bucket=Math.floor(Date.now()/60000);
@@ -106,10 +107,17 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
       if(typeof args.disabled!=="boolean")throw Error("Invalid disabled flag");
       return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor);
     }
+    // NATH-57: client registration with sealed secret delivery (./mcp-clients.ts).
+    if(name==="nathan_client_register")return registerClient(env,auth,principal,args);
+    if(name==="nathan_client_update_redirects")return updateRedirects(env,principal,args);
+    if(name==="nathan_client_rotate_secret")return rotateSecret(env,principal,args);
+    if(name==="nathan_client_delete")return deleteClient(env,principal,args);
   }
   throw Error("Tool not supported");
 }
 export async function handleMcp(request:Request,env:AuthEnv,auth:any) {
+  // Shared Access mode keeps the admin MCP, like Studio, off the public issuer (no verified Access marker).
+  if(!mayUseAdminSurface(env))return Response.json({error:"The admin MCP is disabled on a shared issuer with Cloudflare Access"},{status:403,headers:{"Cache-Control":"no-store"}});
   if(request.method!=="POST")return new Response(null,{status:405,headers:{Allow:"POST"}});
   const expected=new URL(env.NATHAN_ISSUER).origin;
   const source=request.headers.get("Origin");

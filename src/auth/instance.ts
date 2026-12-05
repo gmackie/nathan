@@ -6,16 +6,18 @@ import { passkey } from "@better-auth/passkey";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { sso } from "@better-auth/sso";
 import { sendAuthEmail } from "./email";
-import { allowsAdminTotp, managementEmail, ownerInvitation, type AuthEnv } from "./env";
+import { allowsAdminTotp, browserOrigin, managementEmail, mayUseAdminSurface, ownerInvitation, type AuthEnv } from "./env";
 import { sendOwnerVerification, verifyOwnerMailbox } from "./owner-verification";
 import type { SocialCredentials } from "./provider-store";
 import { recordProviderSignIn } from "./provider-store";
 import { ACCOUNT_LINKING, buildSocialProviders } from "../shared/providers.mjs";
 import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
-import {mayAdminister, mayEnrollManagementFactor} from "./bootstrap";
-import {isAdminPrincipal} from "./admin-service";
-import { nathanAccessTokenExtension, guardAuthorizationScopes, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
+import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused, firstFactorGate, factorRemovalRefused, FIRST_FACTOR_PATHS, type FirstFactorGate} from "./bootstrap";
+import {isAdminPrincipal, audit} from "./admin-service";
+import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
+import { supersedeUnprovenAccount } from "./admission-policy.mjs";
+import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", API_SCOPE];
@@ -36,6 +38,10 @@ const REVIEW_SESSION_PATHS = new Set(["/get-session", "/sign-out", "/sign-in/ema
 const REVIEW_AUTHORIZATION_PATHS = new Set(["/oauth2/authorize", "/oauth2/continue", "/oauth2/consent"]);
 const ADMIN_CREDENTIAL_PATHS = new Set(["/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/set-password", "/change-password", "/change-email", "/link-social", "/unlink-account", "/delete-user"]);
+// NATH-51: what an administrator's parent session may not do without local step-up. Review N2: ending
+// the administrator's other sessions (the owner's own) is included.
+const UPSTREAM_GUARDED_PATHS: ReadonlySet<string> = new Set([...ADMIN_CREDENTIAL_PATHS, ...MANAGEMENT_FACTOR_PATHS,
+  "/revoke-session", "/revoke-sessions", "/revoke-other-sessions"]);
 
 export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredentials, email?: { browser: string; flow: EmailFlow; proofIdentifier?: string }) {
   const issuer = new URL(env.NATHAN_ISSUER);
@@ -53,10 +59,24 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       ? { github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET } } : {})
   });
 
+  // OAuth provider management also has authenticated plugin entrypoints outside Studio.
+  // On a shared Access deployment, only the verified administrator host can authorize these.
+  const mayManageOAuth = async ({ user, session }: { user?: { id: string } | null; session?: { id: string } | null }) =>
+    mayUseAdminSurface(env) &&
+    Boolean(user && await isAdminPrincipal(user, env) && await mayAdminister(env, user.id, session?.id));
+  // NATH-51: the Nathan upstream ("Sign in with Nathan") is registered through genericOAuth, not as
+  // a Better Auth social provider. Only a trusted, discovered parent ever reaches this point.
+  const { nathan: upstream, ...social } = withInviteeSupersession(env, resolvedSocialProviders ?? socialProviders) as SocialCredentials;
+  const upstreamPlugins = upstream?.upstream === true ? [nathanUpstreamPlugin(upstream, {
+    onRefused: reason => audit(env, "system:nathan-upstream", "nathan_upstream_signin", "nathan", "refused_" + reason).catch(() => {}),
+    // NATH-16: like a verified social address, a verified parent address replaces a squatted provisional account.
+    onVerified: async address => { await supersedeUnprovenAccount(env.DB, address, "nathan"); }
+  })] : [];
+
   return betterAuth({
     // NATH-43: the name users see (TOTP issuer fallback, emails); "gmacko" at id.gmac.io.
     appName: instanceName(env),
-    baseURL: issuer.origin,
+    baseURL: browserOrigin(env),
     basePath: "/api/auth",
     secret: env.BETTER_AUTH_SECRET,
     database: env.DB,
@@ -77,12 +97,20 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     hooks: {
       // NATH-15: a client not marked agent may not have a user delegate nathan:api.
       before: createAuthMiddleware(async ctx => {
+        // NATH-9/NATH-51: sign-in and linking use the redirect flow only. A client-submitted ID token
+        // carries no state, PKCE or nonce bound to this browser, so it is refused for every provider.
+        if ((ctx.path === "/sign-in/social" || ctx.path === "/link-social") && ctx.body?.idToken)
+          throw new APIError("BAD_REQUEST", { code: "ID_TOKEN_SIGN_IN_DISABLED", message: "Sign in with the provider's redirect flow" });
         const operator = env[managementEmail];
         if (operator && (ctx.body?.oauth_query !== undefined ||
           (["/sign-in/email", "/sign-up/email", "/send-verification-email"].includes(ctx.path) &&
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
+        await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
+        // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
+        await guardRefreshReplay(env, ctx);
         // A session completed with an App Review code is bound to its one native client's OIDC flow.
         // It never authorizes another client (which would make the code general SSO), never manages
         // credentials or sessions, and stops counting once its review login is revoked, expired,
@@ -117,8 +145,33 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
+        if (UPSTREAM_GUARDED_PATHS.has(ctx.path) && !ctx.path.startsWith("/two-factor/") && !ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
+          const current = await getSessionFromCtx(ctx);
+          if (current?.user && await upstreamCredentialRefused(env, current.user.id, current.session.id))
+            throw new APIError("FORBIDDEN", { code: "UPSTREAM_SESSION_CREDENTIALS",
+              message: "Verify an enrolled passkey or authenticator app on this instance to end administrator sessions." });
+        }
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
           const current = await getSessionFromCtx(ctx);
+          // NATH-51 review B1: an administrator the parent can reach enrolls the first factor only from
+          // the session that redeemed the operator's enrollment code on /security, whatever its origin.
+          let gate: FirstFactorGate = "none";
+          if (current?.user && FIRST_FACTOR_PATHS.has(ctx.path)) {
+            gate = await firstFactorGate(env, current.user.id, current.session.id);
+            if (gate === "code_required")
+              throw new APIError("FORBIDDEN", { code: "ENROLLMENT_CODE_REQUIRED",
+                message: "Enter the one-time enrollment code from your operator on this page before adding your first passkey or authenticator app." });
+          }
+          // NATH-51: an administrator's session from the parent ("Sign in with Nathan") never changes
+          // credentials, whatever the security profile. Verifying a code (step-up) is not a change.
+          if (current?.user && gate !== "granted" && UPSTREAM_GUARDED_PATHS.has(ctx.path) &&
+              await upstreamCredentialRefused(env, current.user.id, current.session.id))
+            throw new APIError("FORBIDDEN", { code: "UPSTREAM_SESSION_CREDENTIALS",
+              message: "Verify an enrolled passkey or authenticator app on this instance to manage administrator credentials." });
+          // Review N3: the last passkey, or the authenticator app, goes only with a fresh passkey verification.
+          if (current?.user && await factorRemovalRefused(env, current.user.id, current.session.id, ctx.path))
+            throw new APIError("FORBIDDEN", { code: "LAST_FACTOR_REMOVAL",
+              message: "Verify with a passkey in this session before removing your last passkey or your authenticator app." });
           if (current?.user && "role" in current.user && current.user.role === "admin" &&
               (await isEmailSession(env.DB, current.session.id) ||
                 ((operator || allowsAdminTotp(env)) && !await mayEnrollManagementFactor(env, current.user.id, current.session.id, ctx.path))))
@@ -187,9 +240,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         "/oauth2/token": { window: 60, max: 30 }
       }
     },
-    trustedOrigins: [issuer.origin],
+    trustedOrigins: [browserOrigin(env)],
     // NATH-16: a verified provider address supersedes a squatted provisional password account.
-    socialProviders: withInviteeSupersession(env, resolvedSocialProviders ?? socialProviders),
+    socialProviders: social,
     emailAndPassword: {
       enabled: env.ENABLE_PASSWORD === "true",
       requireEmailVerification: true,
@@ -220,7 +273,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       // NATH-43: authenticator apps label the TOTP entry with this issuer (Better Auth's default is "Better Auth").
       hostedTwoFactor(instanceName(env)),
       ...(email ? [hostedEmailOTP(email.browser + "." + email.flow.generation)] : []),
-      passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env) }),
+      passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env),
+        ...(env[managementEmail] && env.NATHAN_ADMIN_ORIGIN ? { origin: env.NATHAN_ADMIN_ORIGIN } : {}) }),
       jwt({disableSettingJwtHeader:true,jwks:{rotationInterval:30*24*60*60,gracePeriod:30*24*60*60}}),
       oauthProvider({
         loginPage: "/sign-in",
@@ -230,6 +284,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // of this, scope expirations and a resource's accessTokenTtl, so no resource can exceed it.
         accessTokenExpiresIn: MAX_ACCESS_TOKEN_SECONDS,
         m2mAccessTokenExpiresIn: MAX_ACCESS_TOKEN_SECONDS,
+        // NATH-56 (fleet refresh policy): each rotation slides the refresh token to 30 days from now, and
+        // a rotated refresh token presented again within 60 s gets the rotation's cached response (the
+        // same access and refresh token) instead of invalid_grant and family revocation. The replay
+        // skips the claim extension, so guardRefreshReplay applies Nathan's token policy before it.
+        refreshTokenExpiresIn: 30 * 24 * 60 * 60,
+        refreshTokenReuseInterval: 60,
         // NATH-15: principal_kind, the roles hint and passkey evidence claims (docs/gatekeeper.md).
         extensions: [nathanAccessTokenExtension(env)],
         resources: [{
@@ -247,13 +307,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         allowUnauthenticatedClientRegistration: false,
         // Public dynamic registration is disabled; only verified and allowlisted
         // Nathan admins may use Better Auth's authenticated client CRUD API.
-        clientPrivileges: async ({ user, session }) => {
-          return Boolean(user && await isAdminPrincipal(user,env) && await mayAdminister(env,user.id,session?.id));
-        },
-        // NATH-15: resource (audience) admin calls are server-only; also require the same administrator.
-        resourcePrivileges: async ({ user, session }) => {
-          return Boolean(user && await isAdminPrincipal(user,env) && await mayAdminister(env,user.id,session?.id));
-        },
+        clientPrivileges: mayManageOAuth,
+        resourcePrivileges: mayManageOAuth,
         ...(env.NATHAN_PAIRWISE_SECRET ? { pairwiseSecret: env.NATHAN_PAIRWISE_SECRET } : {})
       }),
       {
@@ -273,7 +328,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         }] }
       },
       // Hardened SAML/OIDC enterprise SSO options: see src/auth/saml-policy.mjs.
-      ...(env.ENTERPRISE_SSO === "true" ? [sso(ssoPluginOptions())] : [])
+      ...(env.ENTERPRISE_SSO === "true" ? [sso(ssoPluginOptions())] : []),
+      ...upstreamPlugins
     ]
   });
 }

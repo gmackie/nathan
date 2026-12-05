@@ -3,7 +3,7 @@ import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
-import { beginEmailSignIn as beginSingleAppSignIn, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
+import { beginEmailSignIn as beginSingleAppSignIn, clientIp, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
 import { isEmailSession } from "./email-sign-in-policy";
 import { emailSignInPage } from "./email-sign-in-page";
 import { pruneEmailOtpLimits } from "./email-otp-policy.mjs";
@@ -12,11 +12,15 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { createAuth } from "./instance";
 import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { parseCookie } from "../shared/security.mjs";
-import { managementIngress } from "./management-ingress";
+import { expireFleetInvitations } from "./fleet/invitations";
+import { showChildConsent } from "./fleet/consent";
+import { proveInvitation } from "./fleet/enrollment-proof";
+import { isFleetOperator } from "./env";
+import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
-import { enabledProviderIds, beginProviderTest, completeProviderTest } from "./provider-store";
+import { enabledProviderIds, providerLabels, beginProviderTest, completeProviderTest } from "./provider-store";
 import { providerTestResultPage } from "./provider-ui.mjs";
-import {bootstrapStatus,completeBootstrap,mayAdminister} from "./bootstrap";
+import {bootstrapStatus,completeBootstrap,mayAdminister,redeemEnrollmentCode} from "./bootstrap";
 import { totpQrResponse } from "./totp-qr";
 import {effectiveAdminPolicy,tightenAdminPolicy} from "./security-policy";
 import {handleScim} from "./scim/gateway";
@@ -29,15 +33,18 @@ import { studioPage } from "../ui/pages/studio/StudioPage.tsx";
 import { signInPage, consentPage } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
 import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmClientsBatch } from "./domain-realm";
-import type { AuthEnv } from "./env";
+import { browserOrigin, type AuthEnv, type ParentProof } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
+import { pickupHandoff } from "./mcp-clients";
+import { ensureNathanMcpClient, firstPartyMcpClientEnabled, NATHAN_MCP_CLIENT_ID, AGENT_CALLBACK_PATH } from "./first-party-mcp-client";
+import { agentCallbackPage } from "./agent-callback";
 import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, requestEnterpriseVerification, verifyEnterpriseDomain,
-  createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant,
+  createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant, AdminGrantRefusal,
   listClients, recentAudit } from "./admin-service";
 import { resolveAccess, directoryPrincipal, directoryChanges, pruneRbacChanges, rbacOverview, listGroups, groupMembers, applyRbacOperation } from "./rbac";
 import { handleDirectory, createDirectoryClient } from "./directory";
-import { tokenOverview, applyTokenOperation } from "./tokens";
+import { tokenOverview, applyTokenOperation, pruneRefreshReplays } from "./tokens";
 import { isMcpOAuthPath, handleMcpOAuth, mcpReturnRedirect, MCP_RETURN_COOKIE, mcpGrantStatus, mcpOverview, applyMcpOperation, pruneMcp } from "./mcp-oauth";
 import { updateScimSettings, changeScimMapping, scimConnectionView, SCIM_ADMIN_ERRORS } from "./scim/lifecycle-admin";
 import { deliverLogouts } from "./logout-queue";
@@ -78,7 +85,7 @@ export function resumeNathanSignIn(request: Request, env: AuthEnv): Promise<Resp
 }
 
 async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
-  const issuer = new URL(env.NATHAN_ISSUER);
+  const issuer = new URL(browserOrigin(env));
   const url = new URL(request.url);
   if (url.origin !== issuer.origin || url.protocol !== "https:") return reject(421, "Misdirected request");
   // NATH-17: also reports unusable social providers (id and reason only); see ./health.ts.
@@ -105,12 +112,37 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
   if (url.pathname === "/mcp") return handleMcp(request,env,auth);
+  // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
+  if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
   const samlIdp = await handleSamlIdp(request, env, auth, url);
   if (samlIdp) return samlIdp;
+  // NATH-59: copy-back page for the first-party nathan-mcp client (./agent-callback.ts).
+  if (url.pathname === AGENT_CALLBACK_PATH) return agentCallbackPage(request);
   if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/.well-known/")) {
     if(isRawManagementEndpoint(url.pathname))return reject(404,"Management route unavailable; use the protected Identity Studio");
+    // NATH-59: the first-party admin MCP client (./first-party-mcp-client.ts).
+    if (url.pathname === "/api/auth/oauth2/authorize") {
+      const named = url.searchParams.getAll("client_id").includes(NATHAN_MCP_CLIENT_ID) ||
+        (request.method === "POST" && (await request.clone().text().catch(() => "")).includes(NATHAN_MCP_CLIENT_ID));
+      if (named) {
+        // GET only: the prompt rule below reads the query, and Better Auth would read a POST's form body instead.
+        if (request.method !== "GET") return reject(400, "nathan-mcp authorizes by GET only");
+        if (!firstPartyMcpClientEnabled(env)) return reject(400, "The nathan-mcp client is turned off on this issuer");
+        // An admin-scoped client always shows the consent screen. Better Auth would otherwise reuse a
+        // remembered consent, and prompt=none could then mint an administrator code without the owner
+        // seeing it. Stored consents for it are also dropped, so no resume path can find one.
+        const prompts = (url.searchParams.get("prompt") ?? "").split(" ").filter(Boolean);
+        if (prompts.includes("none")) return reject(400, "nathan-mcp requires interactive consent");
+        await env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(NATHAN_MCP_CLIENT_ID).run();
+        if (!prompts.includes("consent")) {
+          url.searchParams.set("prompt", [...prompts, "consent"].join(" "));
+          return Response.redirect(url.href, 302);
+        }
+        await ensureNathanMcpClient(env, auth);
+      }
+    }
     const samlGate=await samlProtocolGate(request,env,url);
     if(samlGate)return samlGate;
     return auth.handler(request);
@@ -135,13 +167,16 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const query = signedOAuthQuery(url.search);
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
     return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
-      { issuer: issuer.host, error: url.searchParams.get("error"), emailHref });
+      { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders) });
   }
   if (url.pathname === "/consent" && request.method === "GET") {
     const { secret } = await auth.$context;
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
-    return consentPage(Boolean(verified), url.searchParams.get("client_id") ?? "Application", url.searchParams.get("scope") ?? "",
-      { issuer: issuer.host });
+    const clientId = url.searchParams.get("client_id") ?? "Application";
+    return consentPage(Boolean(verified), clientId, url.searchParams.get("scope") ?? "",
+      { issuer: issuer.host,
+        // NATH-59: say plainly that this is administrator access and where the code will go.
+        ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
   if (url.pathname === "/security" && request.method === "GET") {
     const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
@@ -158,10 +193,29 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if(!session?.user?.id)return reject(401,"Authenticated session required");
     const owner = await isBootstrapOwner(session.user, env);
     const admin = owner || await isAdmin(session, env);
-    return Response.json({...await bootstrapStatus(env,session.user.id), isAdministrator:admin,
+    return Response.json({...await bootstrapStatus(env,session.user.id,session.session.id), isAdministrator:admin,
       requiresSignIn:admin && await isEmailSession(env.DB, session.session.id),
       sessionReady:admin && await mayAdminister(env,session.user.id,session.session.id)},
       {headers:{"Cache-Control":"no-store"}});
+  }
+  // NATH-51 review B1: the owner enters the operator's one-time enrollment code; it is consumed and
+  // bound to this session, which alone may then enroll the first factor (src/auth/bootstrap.ts).
+  if(url.pathname==="/security/api/enrollment-code" && request.method==="POST"){
+    if(request.headers.get("Origin")!==issuer.origin || request.headers.get("Sec-Fetch-Site")==="cross-site")
+      return reject(403,"Cross-origin request denied");
+    if(request.headers.get("Content-Type")?.split(";")[0]!=="application/json")return reject(415,"JSON required");
+    const session=await withoutReviewSession(env, await auth.api.getSession({headers:request.headers}));
+    if(!session?.user?.id)return reject(401,"Authenticated session required");
+    if(await isEmailSession(env.DB,session.session.id))
+      return reject(403,"Sign in with your administrator identity provider, password, or passkey to use an enrollment code");
+    const raw=await request.text();
+    if(raw.length>1024)return reject(413,"Request too large");
+    let body:any;try{body=JSON.parse(raw)}catch{return reject(400,"Invalid JSON")}
+    const result=await redeemEnrollmentCode(env,session.user.id,session.session.id,body?.code);
+    if(result.ok)return Response.json({accepted:true},{headers:{"Cache-Control":"no-store"}});
+    if(result.reason==="rate_limited")return reject(429,"Wait a minute before trying another enrollment code");
+    if(result.reason==="not_required")return reject(409,"This account doesn't need an enrollment code in this session");
+    return reject(403,"That enrollment code is wrong, expired or already used. Ask your operator for a new one.");
   }
   if(url.pathname==="/security/api/bootstrap/complete" && request.method==="POST"){
     if(request.headers.get("Origin")!==issuer.origin || request.headers.get("Sec-Fetch-Site")==="cross-site")
@@ -183,7 +237,9 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       return reject(403, "Admin session required");
     }
     if (!await mayAdminister(env,session!.user.id,session!.session.id)) return Response.redirect(issuer.origin+"/security?setup=admin",302);
-    return studioPage(session!.user.email);
+    return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin, {
+      fleet: isFleetOperator(env, session!.user.email), fleetChild: await showChildConsent(env, session!.user)
+    });
   }
   if (url.pathname === STUDIO_API_V1 || url.pathname.startsWith(STUDIO_API_V1 + "/")) return handleStudioApiV1(request, env, auth);
   if (["/studio/api/clients", "/studio/api/status", "/studio/api/plugins", "/studio/api/audit", "/studio/api/apps", "/studio/api/sso", "/studio/api/users", "/studio/api/realm", "/studio/api/realm/clients", "/studio/api/providers", "/studio/api/scim/connections", "/studio/api/admins", "/studio/api/security-policy"].includes(url.pathname) && request.method === "GET") {
@@ -380,7 +436,10 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
         ?await grantAdmin(env,body,session!.user.id)
         :await revokeAdminGrant(env,body,session!.user.id);
       return Response.json(value,{headers:{"Cache-Control":"no-store"}});
-    }catch{return reject(409,"Admin grant/revocation denied; check verified identity, confirmation and recovery policy");}
+    }catch(e){
+      if(e instanceof AdminGrantRefusal)return Response.json({error:e.message,code:e.code},{status:409,headers:{"Cache-Control":"no-store"}});
+      return reject(409,"Admin grant/revocation denied; check verified identity, confirmation and recovery policy");
+    }
   }
 
   if (url.pathname === "/studio/api/clients/status" && request.method === "POST") {
@@ -606,8 +665,10 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   ]);
   await pruneRbacChanges(env);
   await pruneMcp(env);
+  await pruneRefreshReplays(env);
   await pruneSamlIdp(env);
   await pruneReviewSessions(env);
+  await expireFleetInvitations(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
   await deliverLogouts(env,{limit:100}).catch(()=>{});
 }
@@ -617,13 +678,43 @@ export default {
   scheduled: runNathanMaintenance
 };
 
+/** Owned child Workers bind this enrollment-only RPC entrypoint. */
+export class NathanFleetEnrollment extends WorkerEntrypoint<AuthEnv, { childIssuer?: string }> {
+  proveInvitation(input: unknown): Promise<ParentProof | null> { return proveInvitation(this.env, this.ctx.props?.childIssuer, input); }
+}
+
 /** Protocol and Studio routes for a trusted peer, with the same ingress and credentials as HTTPS. */
+/**
+ * RPC callers can set their own headers, so a peer's request uses the shared unknown-address rate
+ * bucket. A host Worker that serves Nathan on its own public origin (NATH-58) opts in with the
+ * binding prop `forwardsClientIp: true`, which only a binding's deploy config can set. Cloudflare's
+ * edge sets CF-Connecting-IP for internet requests to that origin. A subrequest from another Worker
+ * in the same zone can choose it, so this keeps rate limits per browser but is not an identity.
+ */
+function peerRequest(request: Request, props: unknown): Request {
+  const headers = new Headers(request.headers);
+  const forwarded = (props as { forwardsClientIp?: unknown } | undefined)?.forwardsClientIp === true
+    ? clientIp(headers.get("CF-Connecting-IP")) : "unknown";
+  for (const name of ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For", "X-Real-IP"]) headers.delete(name);
+  if (forwarded !== "unknown") headers.set("CF-Connecting-IP", forwarded);
+  return new Request(request, { headers });
+}
+
 export class NathanService extends WorkerEntrypoint<AuthEnv> {
   handle(request: Request): Promise<Response> {
-    // RPC callers can set their own headers, so use the shared unknown-address rate bucket.
-    const headers = new Headers(request.headers);
-    for (const name of ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For", "X-Real-IP"]) headers.delete(name);
-    return handleNathanRequest(new Request(request, { headers }), this.env, this.ctx);
+    return handleNathanRequest(peerRequest(request, this.ctx.props), this.env, this.ctx);
+  }
+
+  /**
+   * A pending MCP or SAML sign-in to finish at "/", for a host Worker that owns its home page and
+   * forwards Nathan's other routes through handle(). Null when there is nothing to resume, the
+   * installation is inactive, or the request is not for the issuer's origin.
+   */
+  async resume(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (this.env.NATHAN_INSTALL_ACTIVE === "false" || request.method !== "GET" || url.pathname !== "/" ||
+        url.origin !== new URL(this.env.NATHAN_ISSUER).origin || hasManagementIngress(this.env)) return null;
+    return resumeSignIn(peerRequest(request, this.ctx.props), this.env);
   }
 }
 

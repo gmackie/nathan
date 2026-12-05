@@ -1,11 +1,12 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
 import { COMPAT, bundle, cookiesOf, enrollAdmin, insertSession, migrate, randomKey, start, studioPost, studioShell } from "./helpers.mjs";
 
 const origin = "https://library.example.test";
+const adminOrigin = "https://admin.library.example.test";
 const secret = randomKey() + randomKey();
 const bindings = {
   NATHAN_ISSUER: origin, NATHAN_ADMIN_EMAILS: "admin@example.test",
@@ -16,10 +17,10 @@ const identity = (name, scriptPath, vars = {}) => ({
   name, modules: true, ...COMPAT, scriptPath, bindings: { ...bindings, ...vars },
   d1Databases: { DB: name }, durableObjects: { SCIM_DIRECTORY: { className: "NathanScimDirectory", useSQLite: true } }
 });
-const peer = target => ({
-  name: target + "-peer", modules: true, ...COMPAT,
+const peer = (target, props, name = target + "-peer") => ({
+  name, modules: true, ...COMPAT,
   scriptPath: bundle("embedded-peer"),
-  serviceBindings: { IDENTITY: { name: target, entrypoint: "NathanService" } }
+  serviceBindings: { IDENTITY: { name: target, entrypoint: "NathanService", ...(props ? { props } : {}) } }
 });
 
 let mf, app, rpc, db, admin, ordinaryAdminSession;
@@ -28,8 +29,12 @@ before(async () => {
   mf = await start({ workers: [
     // The Node-to-workerd proxy also checks Origin against its test routes.
     { ...identity("library", mounted, { ENABLE_PASSWORD: "true" }), routes: [origin + "/*", "https://alias.example.test/*"] },
+    identity("shared", mounted, {
+      NATHAN_ADMIN_ORIGIN: adminOrigin, NATHAN_ACCESS_TEAM_DOMAIN: "test.cloudflareaccess.com", NATHAN_ACCESS_AUD: "1".repeat(64)
+    }),
     peer("library"), identity("inactive", mounted, { NATHAN_INSTALL_ACTIVE: "false" }),
     identity("standalone", bundle("auth"), { NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_STEPUP_REQUIRED: "true" }), peer("standalone"),
+    peer("standalone", { forwardsClientIp: true }, "standalone-edge-peer"),
     identity("dedicated", bundle("auth"), {
       NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_STEPUP_REQUIRED: "true",
       NATHAN_APP_ID: "library", NATHAN_APP_ORIGIN: "https://app.example.test",
@@ -40,9 +45,9 @@ before(async () => {
   app = await mf.getWorker("library");
   rpc = await mf.getWorker("library-peer");
   db = await mf.getD1Database("DB", "library");
-  for (const name of ["library", "standalone"]) {
+  for (const name of ["library", "shared", "standalone"]) {
     const database = await mf.getD1Database("DB", name);
-    const directory = name === "library" ? ".nathan/build-embedded/migrations" : "migrations";
+    const directory = name === "standalone" ? "migrations" : ".nathan/build-embedded/migrations";
     for (const file of readdirSync(directory).filter(f => f.endsWith(".sql")).sort()) await migrate(database, directory + "/" + file);
   }
   admin = await enrollAdmin(db, secret);
@@ -68,6 +73,30 @@ test("the host owns its home and business routes, including names adjacent to Na
     headers: { Cookie: cookies }
   })).text(), "library /");
   assert.equal((await (await app.fetch(origin + "/__nathan/healthz")).json()).system, "nathan");
+});
+
+test("shared Access reserves the administrator host and resumes sign-in on the public issuer", async () => {
+  const shared = await mf.getWorker("shared");
+  for (const path of ["/", "/healthz", "/api/books", "/studio"]) {
+    const response = await shared.fetch(adminOrigin + path);
+    assert.equal(response.status, 403, path);
+    assert.equal((await response.json()).error, "Cloudflare Access required", path);
+  }
+  assert.equal((await shared.fetch("https://alias.example.test/api/books")).status, 421);
+  assert.equal((await shared.fetch(origin + "/studio")).status, 403);
+  assert.equal(await (await shared.fetch(origin + "/")).text(), "library /");
+
+  const local = await enrollAdmin(await mf.getD1Database("DB", "shared"), secret);
+  const handle = randomKey();
+  const signature = createHmac("sha256", secret).update("nathan:saml-idp:resume:v1:" + handle).digest("base64url");
+  for (const [cookie, target] of [
+    ["__Host-nathan-mcp-return=" + Buffer.from("/connections").toString("base64url"), "/connections"],
+    ["__Host-nathan-saml-idp=" + handle + signature, "/saml/idp/continue"]
+  ]) {
+    const response = await shared.fetch(origin + "/", { headers: { Cookie: local.cookie + "; " + cookie }, redirect: "manual" });
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), origin + target);
+  }
 });
 
 test("the host reads an allowed principal only at its canonical origin", async () => {
@@ -150,6 +179,52 @@ test("an RPC request uses Nathan's shared network rate limit", async () => {
   const hash = createHash("sha256").update("unknown").digest("base64url").slice(0, 22);
   const row = await db.prepare("SELECT count(*) AS n FROM nathan_mcp_limits WHERE id GLOB ?").bind("mcp-oauth:register:" + hash + ":*").first();
   assert.equal(row.n, 1);
+});
+
+test("a host serving Nathan on its own origin forwards the browser address only when its binding opts in (NATH-58)", async () => {
+  const standalone = await mf.getD1Database("DB", "standalone");
+  const register = (worker, ip) => worker.fetch(origin + "/mcp-oauth/register", {
+    method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, "X-Forwarded-For": "198.51.100.9" },
+    body: JSON.stringify({ redirect_uris: ["https://reader.example.test/callback"] })
+  });
+  const bucket = async ip => {
+    const hash = createHash("sha256").update(ip).digest("base64url").slice(0, 22);
+    return (await standalone.prepare("SELECT COALESCE(SUM(request_count),0) AS n FROM nathan_mcp_limits WHERE id GLOB ?").bind("mcp-oauth:register:" + hash + ":*").first()).n;
+  };
+  const edge = await mf.getWorker("standalone-edge-peer");
+  let response = await register(edge, "192.0.2.44");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("192.0.2.44"), 1);
+  assert.equal(await bucket("198.51.100.9"), 0);
+  // A malformed address falls back to the shared bucket rather than a caller-chosen key.
+  for (const malformed of ["not-an-ip", "::::", "ffff", "999.1.1.1"]) {
+    response = await register(edge, malformed);
+    assert.equal(response.status, 201, await response.text());
+    assert.equal(await bucket(malformed), 0, malformed);
+  }
+  response = await register(edge, "2001:db8::7");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("2001:db8::7"), 1);
+  const before = await bucket("unknown");
+  response = await register(await mf.getWorker("standalone-peer"), "192.0.2.45");
+  assert.equal(response.status, 201, await response.text());
+  assert.equal(await bucket("192.0.2.45"), 0);
+  assert.equal(await bucket("unknown"), before + 1);
+});
+
+test("a host that owns its home page resumes a pending sign-in through the RPC entrypoint (NATH-58)", async () => {
+  const peer = await mf.getWorker("standalone-peer");
+  const pending = "__Host-nathan-mcp-return=" + Buffer.from("/connections").toString("base64url");
+  // No Nathan session yet: the host serves its own page.
+  assert.equal(await (await peer.fetch(origin + "/", { headers: { Cookie: pending } })).text(), "peer /");
+  assert.equal(await (await peer.fetch(origin + "/")).text(), "peer /");
+  const standalone = await mf.getD1Database("DB", "standalone");
+  const { cookie: session } = await enrollAdmin(standalone, secret, { id: "resume-1", email: "resume@example.test" });
+  const resumed = await peer.fetch(origin + "/", { headers: { Cookie: session + "; " + pending }, redirect: "manual" });
+  assert.equal(resumed.headers.get("Location"), origin + "/connections");
+  assert.match(resumed.headers.get("Set-Cookie"), /Max-Age=0/);
+  // Another origin is not the issuer's home page.
+  assert.equal(await (await peer.fetch("https://alias.example.test/", { headers: { Cookie: session + "; " + pending } })).text(), "peer /");
 });
 
 test("the full RPC entrypoint enforces a dedicated instance's management ingress", async () => {

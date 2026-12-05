@@ -13,7 +13,7 @@
  * Identity Studio operations here (POST /studio/api/tokens) are admin-only (checked by the caller),
  * same-origin, size-limited and audited.
  */
-import type { AuthEnv } from "./env";
+import { mayUseAdminSurface, type AuthEnv } from "./env";
 import { APIError } from "better-auth/api";
 import type { SchemaClient } from "@better-auth/oauth-provider";
 import { recordAppRefreshSession } from "./app-rp-session";
@@ -139,6 +139,137 @@ export async function guardAuthorizationScopes(env: AuthEnv, ctx: any, providerS
   throw new APIError("BAD_REQUEST", { error: "invalid_scope",
     error_description: (requested ? "" : "Name the scopes you need: the default includes " + API_SCOPE + ". ") +
       API_SCOPE + " is only for client credentials and administrator-marked agent clients" });
+}
+
+/** Nathan's admin MCP scopes (resource `<issuer>/mcp`). */
+export const ADMIN_MCP_SCOPES: readonly string[] = ["nathan:read", "nathan:admin"];
+
+function scopeList(value: unknown): string[] | null {
+  return typeof value === "string" ? value.split(" ").filter(Boolean) : null;
+}
+
+/**
+ * Better Auth `hooks.before` check for shared-issuer Access mode (NATHAN_ADMIN_ORIGIN set). Studio is
+ * refused on the public issuer, so its admin MCP must be too: without management ingress's verified
+ * email marker, no authorization, consent, consent update or token request may ask for the admin MCP
+ * scopes or name the admin MCP resource. An omitted `scope` on /oauth2/authorize counts as asking for
+ * the client's default scopes (or every provider scope). Without NATHAN_ADMIN_ORIGIN this is a no-op.
+ */
+export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, providerScopes: readonly string[]): Promise<void> {
+  if (mayUseAdminSurface(env)) return;
+  const path = ctx?.path;
+  if (!["/oauth2/authorize", "/oauth2/consent", "/oauth2/continue", "/oauth2/update-consent", "/oauth2/token"].includes(path)) return;
+  const source = (ctx.method === "POST" ? ctx.body : ctx.query) ?? {};
+  const mcpResource = new URL(env.NATHAN_ISSUER).origin + "/mcp";
+  const resources = [source.resource].flat().filter((value: unknown) => typeof value === "string");
+  let requested = scopeList(source.scope);
+  if (path === "/oauth2/update-consent") {
+    const scopes = source.update?.scopes;
+    requested = Array.isArray(scopes) ? scopes.filter((value: unknown) => typeof value === "string") : null;
+  }
+  if (!requested && typeof source.oauth_query === "string") {
+    const query = new URLSearchParams(source.oauth_query);
+    requested = scopeList(query.get("scope"));
+    resources.push(...query.getAll("resource"));
+  }
+  if (!requested && path === "/oauth2/authorize") {
+    const clientId = source.client_id;
+    if (typeof clientId !== "string" || !clientId) return; // Better Auth refuses the request itself.
+    const row = await env.DB.prepare('SELECT "scopes" AS scopes FROM "oauthClient" WHERE "clientId"=? LIMIT 1').bind(clientId).first<any>();
+    if (!row) return;
+    let defaults: unknown = null;
+    try { defaults = row.scopes ? JSON.parse(row.scopes) : null; } catch { defaults = null; }
+    requested = Array.isArray(defaults) ? defaults : [...providerScopes];
+  }
+  // A refresh grant with no scope or resource reissues the refresh token's stored scopes and
+  // resources, so check those too. Any token request carrying a refresh token is checked, whatever
+  // its grant_type says (hooks see the raw body; see guardRefreshReplay). Fails closed: an admin MCP
+  // refresh token is refused even when the request narrows its scopes.
+  if (path === "/oauth2/token" && source.refresh_token !== undefined) {
+    const token = source.refresh_token;
+    if (typeof token === "string" && token && token.length <= 4096) {
+      const row = await env.DB.prepare('SELECT "scopes","resources" FROM "oauthRefreshToken" WHERE "token"=? LIMIT 1')
+        .bind(await storedRefreshToken(token)).first<{ scopes: string | null; resources: string | null }>();
+      if (row) {
+        requested = [...(requested ?? []), ...(storedList(row.scopes) ?? [])];
+        resources.push(...(storedList(row.resources) ?? []));
+      }
+    }
+  }
+  if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !resources.includes(mcpResource)) return;
+  throw new APIError("BAD_REQUEST", { error: "invalid_scope",
+    error_description: "Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access" });
+}
+
+/** Better Auth stores string lists as JSON arrays; tolerate a space-separated value too. */
+function storedList(value: unknown): string[] | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsed.filter((v): v is string => typeof v === "string");
+  } catch { /* not JSON */ }
+  return value.split(" ").filter(Boolean);
+}
+/**
+ * A refresh token as Better Auth stores it (storeTokens "hashed", no prefix or formatter): the
+ * unpadded base64url SHA-256 digest.
+ */
+async function storedRefreshToken(token: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+  return btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+/** A D1 date column as epoch milliseconds (ISO string, epoch number or numeric string); NaN when unreadable. */
+function storedTime(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return NaN;
+  return /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+}
+
+/**
+ * NATH-56: Better Auth `hooks.before` check on /oauth2/token for a refresh-rotation replay.
+ *
+ * With `refreshTokenReuseInterval`, Better Auth 1.7.14 answers a rotated refresh token presented
+ * again within the interval with the rotation's cached, encrypted response: the same access token
+ * and the same next refresh token (expires_in recomputed), provided the request matches the
+ * original (effective scopes, resources, DPoP key). Otherwise, inside the interval, it answers
+ * invalid_grant without revoking anything; after it, it revokes the client's refresh family. That
+ * replay returns before createUserTokens, so accessTokenClaims never runs for it. This check runs the
+ * same policy first: a replay after a ban, a sign-out (for user tokens) or lost app access is refused
+ * like a refresh would be. Session revocation also clears every cached replay (session-revocation.ts).
+ */
+export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> {
+  // Hooks see the raw form body; Better Auth trims grant_type only later, in the endpoint's schema.
+  // So any token request carrying a refresh token is checked, whatever its grant_type says.
+  if (ctx?.path !== "/oauth2/token" || ctx.body?.refresh_token === undefined) return;
+  const token = ctx.body.refresh_token;
+  if (typeof token !== "string" || !token || token.length > 4096) return;
+  // Matches Better Auth's lookup for storeTokens "hashed" with no refresh-token prefix or formatter;
+  // configuring either would stop this guard matching (the replay-after-ban test catches that).
+  const stored = await storedRefreshToken(token);
+  const row = await env.DB.prepare('SELECT "clientId","userId","sessionId","resources","scopes","rotationReplayExpiresAt" FROM "oauthRefreshToken" ' +
+    'WHERE "token"=? AND "revoked" IS NOT NULL AND "rotatedAt" IS NOT NULL AND "rotationReplayExpiresAt" IS NOT NULL LIMIT 1')
+    .bind(stored).first<{ clientId: string; userId: string; sessionId: string | null; resources: string | null; scopes: string; rotationReplayExpiresAt: unknown }>();
+  if (!row) return;
+  // Past the interval Better Auth revokes the family itself; an unreadable time is checked as a replay.
+  if (storedTime(row.rotationReplayExpiresAt) < Date.now()) return;
+  const requested = ctx.body.resource;
+  const resources = typeof requested === "string" ? [requested]
+    : Array.isArray(requested) && requested.length ? requested.filter((r: unknown): r is string => typeof r === "string")
+    : storedList(row.resources);
+  await accessTokenClaims(env, {
+    user: { id: row.userId }, client: { clientId: row.clientId } as ClaimInput["client"], sessionId: row.sessionId,
+    scopes: storedList(row.scopes), resources, grantType: "refresh_token_replay"
+  });
+}
+
+/**
+ * NATH-56: scheduled cleanup of Better Auth's cached refresh-rotation replays once their interval
+ * has passed. Each holds the rotation's tokens (encrypted with the auth secret), so none is kept
+ * longer than the replay needs it. Better Auth stores these dates as ISO strings.
+ */
+export function pruneRefreshReplays(env: AuthEnv) {
+  return env.DB.prepare('UPDATE "oauthRefreshToken" SET "rotationReplayResponse"=NULL, "rotationReplayExpiresAt"=NULL ' +
+    'WHERE "rotationReplayResponse" IS NOT NULL AND ("rotationReplayExpiresAt" IS NULL OR unixepoch("rotationReplayExpiresAt")<unixepoch())').run();
 }
 
 /** Registered as `oauthProvider({ extensions: [...] })`; claims are strictly additive. */
