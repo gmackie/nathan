@@ -7,6 +7,7 @@
  *   child promote   --app ... --stage ... --hostname ... --apply               bind the reserved owner after their first sign-in,
  *                                                                              wipe its factors and print a one-time enrollment code
  *   child register  --app ... --stage ... --hostname ... --apply               add the child to the parent registry
+ *   child upstream  --app ... --stage ... --hostname ... [--apply]            give the child its parent as sign-in (NATH-51)
  *   child client    --app ... --stage ... --hostname ... --app-url https://<app host> [--better-auth 1.5|1.6|1.7]
  *   child deliver   --stage <ForgeGraph stage> --issuer <child issuer> [--legacy-host <host>] [--cwd <app repo>] --apply
  *
@@ -24,6 +25,7 @@ import {
 } from "./child.mjs";
 import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../../src/shared/enrollment-code.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "./child-client.mjs";
+import { DEFAULT_BUTTON_NAME, UPSTREAM_SECRET, upstreamBundle, upstreamProposal } from "./child-upstream.mjs";
 
 const OPTIONS = {
   app: { type: "string" }, stage: { type: "string" }, hostname: { type: "string" }, account: { type: "string" },
@@ -73,7 +75,8 @@ export async function childCommand(argv) {
       confirm: question => yesNo(question), run: (cmd, args, options) => runCli(cmd, args, options)
     });
     out({ provisioned: manifest.issuer, manifest: manifestPath(plan), config: configPath(plan), report,
-      next: ["Commit " + plan.dir, "Owner signs in at " + plan.origin + "/sign-in, then node scripts/nathan.mjs child promote ... --apply",
+      next: ["Commit " + plan.dir, "node scripts/nathan.mjs child upstream ... (register the printed client on the parent, then --apply)",
+        "Owner signs in at " + plan.origin + "/sign-in, then node scripts/nathan.mjs child promote ... --apply (prints a one-time enrollment code for the owner's first factor)",
         "node scripts/nathan.mjs child register ... --apply"] });
     return;
   }
@@ -162,8 +165,34 @@ export async function childCommand(argv) {
       enable: "After the app deploys with the provider configured: Studio → Applications → Re-enable (POST /clients/status {clientId, disabled:false})"
     });
   }
+  if (command === "upstream") {
+    const plan = planFrom(values);
+    const manifest = await loadManifest(plan);
+    if (!manifest) throw Error("No " + manifestPath(plan) + ". Provision the child first.");
+    const proposal = upstreamProposal(manifest);
+    if (!values.apply) return out({ proposalOnly: true, ...proposal,
+      next: "Register the client on the parent, then run this command again with --apply to install it on the child." });
+    // The secret must reach this child's own Worker, at its own hostname, and the parent must be the issuer it claims.
+    if (!process.env.CLOUDFLARE_API_TOKEN) throw Error("child upstream checks the Cloudflare inventory: set CLOUDFLARE_API_TOKEN");
+    await checkChildHost(new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, manifest.accountId), manifest.hostname,
+      { workerName: manifest.workerName });
+    await checkDiscoveryIssuer(manifest.parentIssuer);
+    out(proposal.registerOnParent);
+    const clientId = (await ask("Client ID the parent's Studio showed")).trim();
+    const clientSecret = await secretPrompt("Client secret (input hidden)");
+    const displayName = (await ask("Button name (Enter for " + DEFAULT_BUTTON_NAME + ")")).trim() || DEFAULT_BUTTON_NAME;
+    const sameOwner = await yesNo("Is " + manifest.parentIssuer + " operated by the same owner as this child? Its verified emails will create and link accounts here");
+    const bundle = upstreamBundle(manifest, { clientId, clientSecret, displayName, sameOwner });
+    if (!(await yesNo("Store the parent sign-in as Worker secret " + UPSTREAM_SECRET + " on " + manifest.workerName + "?"))) throw Error("Cancelled");
+    await runCli("npx", ["wrangler", "secret", "put", UPSTREAM_SECRET, "--config", configPath(plan)], { input: JSON.stringify(bundle) });
+    return out({ installed: UPSTREAM_SECRET, worker: manifest.workerName, button: "Sign in with " + displayName,
+      next: ["The owner signs in at " + plan.origin + "/sign-in with " + displayName,
+        "node scripts/nathan.mjs child promote ... --apply (lists factors and sessions, asks for PROMOTE <email>, deletes every factor, signs every session out, prints a one-time enrollment code)",
+        "The owner signs in again, enters the code at " + plan.origin + "/security and enrolls the first passkey or authenticator app, then completes Studio verification",
+        "Later, as the child's administrator: Studio → Social login providers → Nathan upstream → Test sign-in"] });
+  }
   if (command === "deliver") return deliverClient(values);
-  console.log("Usage: node scripts/nathan.mjs child plan|provision|verify|promote|register|client|deliver [options] (see docs/child-provisioning.md)");
+  console.log("Usage: node scripts/nathan.mjs child plan|provision|upstream|verify|promote|register|client|deliver [options] (see docs/child-provisioning.md)");
 }
 
 /** Pipes the one-time client secret from a masked prompt to `forge secret set --stdin`. Prints no value. */

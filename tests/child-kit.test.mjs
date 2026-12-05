@@ -12,6 +12,8 @@ import {
 } from "../scripts/lib/child.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "../scripts/lib/child-client.mjs";
 import { stripJsonc } from "../scripts/lib/wrangler.mjs";
+import { UPSTREAM_SECRET, upstreamBundle, upstreamProposal } from "../scripts/lib/child-upstream.mjs";
+import { validateProviderCredentials } from "../src/shared/providers.mjs";
 import { enrollmentCodeDigest, newEnrollmentCode, normalizeEnrollmentCode } from "../src/shared/enrollment-code.mjs";
 
 const ACCOUNT = "c".repeat(32);
@@ -458,6 +460,57 @@ test("owner promotion signs out every session and token, deletes every factor an
   assert.throws(() => { for (const { sql, params } of ownerPromotionStatements({ userId, email, seed: "cli:" + "d".repeat(32), codeDigest })) other.prepare(sql).run(...params); },
     /must match the installation owner/);
   assert.notEqual(other.prepare('SELECT role FROM "user" WHERE id=?').get(userId).role, "admin");
+});
+
+test("child upstream proposes the parent client for this child and installs only a same-owner bundle", () => {
+  const manifest = { issuer: "https://id.beta.creator.gmac.io/api/auth", hostname: "id.beta.creator.gmac.io", parentIssuer: "https://id.gmac.io/api/auth",
+    workerName: "nathan-creator-beta-auth", instanceName: "Creator beta" };
+  const proposal = upstreamProposal(manifest);
+  assert.equal(UPSTREAM_SECRET, "NATHAN_PROVIDER_NATHAN");
+  assert.equal(proposal.registerOnParent.redirectUri, "https://id.beta.creator.gmac.io/api/auth/callback/nathan");
+  assert.deepEqual(proposal.registerOnParent.studioApi, { method: "POST", url: "https://id.gmac.io/studio/api/v1/clients",
+    body: { name: "Creator beta (child sign-in)", kind: "external", redirectUri: "https://id.beta.creator.gmac.io/api/auth/callback/nathan" } });
+  assert.deepEqual(proposal.registerOnParent.scopes, ["openid", "email", "profile"]);
+  assert.equal(proposal.install.worker, "nathan-creator-beta-auth");
+  const typed = { clientId: "parent-client-1", clientSecret: "s".repeat(40) };
+  const bundle = upstreamBundle(manifest, { ...typed, sameOwner: true });
+  // The issuer always comes from the manifest, and the bundle is what the Worker itself accepts.
+  assert.deepEqual(bundle, { issuer: "https://id.gmac.io/api/auth", clientId: "parent-client-1", clientSecret: "s".repeat(40),
+    displayName: "gmacko", trustEmailVerified: "true" });
+  assert.deepEqual(validateProviderCredentials("nathan", JSON.parse(JSON.stringify(bundle))), bundle);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, sameOwner: false }), /same owner/);
+  assert.throws(() => upstreamBundle(manifest, typed), /same owner/);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, clientSecret: "short", sameOwner: true }), /Client secret/);
+  assert.throws(() => upstreamBundle(manifest, { ...typed, displayName: "<script>", sameOwner: true }), /Button name/);
+  assert.throws(() => upstreamBundle({ ...manifest, parentIssuer: manifest.issuer }, { ...typed, sameOwner: true }), /child's own issuer/);
+  // Validation errors never echo the submitted secret.
+  try { upstreamBundle(manifest, { ...typed, clientSecret: "x y z secret-value-123", sameOwner: true }); assert.fail(); }
+  catch (error) { assert.ok(!error.message.includes("secret-value-123")); }
+});
+
+test("promote marks sessions the parent created when the child records them (NATH-51, migration 0039)", () => {
+  const email = "owner@example.test";
+  const accounts = [{ providerId: "nathan", createdAt: "2026-12-05T10:00:00Z" }];
+  const passkeys = [{ name: "Phone", createdAt: "2026-12-05T10:05:00Z", aaguid: "a", deviceType: "multiDevice", backedUp: 1 }];
+  const sessions = [{ createdAt: "2026-12-05T10:01:00Z", expiresAt: "2026-12-12", ipAddress: "203.0.113.7", userAgent: "UA", upstream: 1 },
+    { createdAt: "2026-12-05T10:06:00Z", expiresAt: "2026-12-12", ipAddress: "203.0.113.7", userAgent: "UA", upstream: 0 }];
+  const tracked = promotionReview({ email, accounts, passkeys, sessions, sessionOrigins: true }).lines.join("\n");
+  assert.match(tracked, /created 2026-12-05T10:01:00Z .*  PARENT SESSION \(Sign in with Nathan\)/);
+  assert.doesNotMatch(tracked.split("\n").find(l => l.includes("10:06:00Z")), /PARENT SESSION/);
+  assert.doesNotMatch(tracked, /does not record/);
+  const untracked = promotionReview({ email, accounts, passkeys, sessions }).lines.join("\n");
+  assert.match(untracked, /this child does not record which sign-in method created a session/);
+  assert.doesNotMatch(untracked, /PARENT SESSION/);
+
+  // The query promote runs, against every migration.
+  const db = migrated();
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='nathan_upstream_sessions'").all().length, 1);
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run("u1", "Owner", email, "2026-12-05", "2026-12-05");
+  for (const id of ["from-parent", "local"])
+    db.prepare('INSERT INTO "session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES (?,?,?,?,?,?)').run(id, "2099-01-01T00:00:00Z", "t-" + id, id === "local" ? "2026-12-05T11:00:00Z" : "2026-12-05T10:00:00Z", "2026-12-05", "u1");
+  db.prepare("INSERT INTO nathan_upstream_sessions(session_id,user_id,provider) VALUES ('from-parent','u1','nathan')").run();
+  const rows = db.prepare(`SELECT s."createdAt",EXISTS(SELECT 1 FROM nathan_upstream_sessions u WHERE u.session_id=s.id) AS upstream FROM "session" s WHERE s."userId"=? AND julianday(s."expiresAt")>julianday('now') ORDER BY s."createdAt" LIMIT 50`).all("u1");
+  assert.deepEqual(rows.map(r => r.upstream), [1, 0]);
 });
 
 test("enrollment codes: 125 random bits, grouped, normalised, digested with a domain prefix", async () => {

@@ -230,8 +230,9 @@ export function promotionReview({ email, accounts = [], passkeys = [], totp = []
       "  " + (k.backedUp ? "backed up" : "not backed up")),
     "  Authenticator apps, verified (" + totp.length + "; promotion deletes them and their backup codes):",
     ...totp.map(t => "    TOTP " + text(t.id).slice(0, 8) + "…  creation time not recorded"),
-    "  Active sessions (" + sessions.length + (sessionOrigins ? "; promotion signs out all of them):" :
-      "; Nathan does not record which sign-in method created a session):"),
+    // NATH-51 (migration 0039) records the sessions its upstream callback created; older children cannot tell.
+    "  Active sessions (" + sessions.length + "; promotion signs out all of them" +
+      (sessionOrigins ? "" : "; this child does not record which sign-in method created a session") + "):",
     ...sessions.map(x => "    created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
       (sessionOrigins && x.upstream ? "  PARENT SESSION (Sign in with Nathan)" : "") +
       (x.impersonatedBy ? "  impersonated by " + text(x.impersonatedBy) : ""))

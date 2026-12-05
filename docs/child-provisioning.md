@@ -50,9 +50,18 @@ node scripts/nathan.mjs child provision $H --apply
 #    keys, PKCE S256, anonymous /studio and Studio API denied.
 node scripts/nathan.mjs child verify $H
 
-# 5. The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
-#    Configure the child's upstream first: gmacko through NATH-51 once it lands, or a child-specific
-#    Google/GitHub client delivered by Llavero (as for NATH-55).
+# 5. Give the child its parent as a sign-in method ("Sign in with gmacko", NATH-51). Without
+#    --apply it prints the client to register on the parent: kind external, redirect
+#    https://id.fab.forgegraf.com/api/auth/callback/nathan, scopes openid email profile. Register it
+#    in the parent's Studio and keep it enabled. With --apply it checks that the hostname is this
+#    child's Worker Custom Domain and that the parent's discovery issuer matches. It asks for the client
+#    ID, the secret (hidden), the button name (default gmacko) and confirms the same owner runs both.
+#    It then pipes the bundle to `wrangler secret put NATHAN_PROVIDER_NATHAN` and prints no value.
+#    A child-specific Google/GitHub client delivered by Llavero (as for NATH-55) also works.
+node scripts/nathan.mjs child upstream $H
+node scripts/nathan.mjs child upstream $H --apply
+
+#    The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
 #    The owner doesn't need a factor yet: promotion deletes every factor the account holds anyway.
 #    Promote lists the account's sign-in methods, authenticators and sessions (marking sessions the
 #    parent created, migration 0039), and for an account linked to the parent asks to type
@@ -136,6 +145,6 @@ Deploy the app with the provider configured, then enable the client: Studio → 
 
 ## What still depends on other work
 
-- **Child sign-in through the parent** (one gmacko passkey everywhere) is NATH-51, PR #27. Until it lands, a child's owner signs in with a child-specific provider. Even then the child's administrators enroll their own factors on the child, with the operator's enrollment code for the first one.
+- **Child sign-in through the parent** (one gmacko passkey everywhere) is NATH-51, PR #27, installed on each child with `child upstream` (step 5). It is a Worker secret, so it overrides Studio; to manage it in Studio later, delete the secret first (see docs/nathan-upstream.md). Even then the child's administrators enroll their own factors on the child, with the operator's enrollment code for the first one.
 - **Owned enrollment without a pasted code** (owner decision, 2026-11-29) builds on the private `NATHAN_FLEET_PARENT_SERVICE` binding (`--bind-parent`) and this registry. Until then the invitation and consent flow of PRs #44/#45 applies.
 - The parent must run migration 0036 before `child register`.
