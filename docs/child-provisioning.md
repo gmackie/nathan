@@ -90,7 +90,7 @@ node scripts/nathan.mjs child register $H --apply    # writes the row and its au
 - every linked sign-in method, with the time it was linked;
 - every passkey: name, created time, AAGUID, device type and whether it is backed up;
 - every verified authenticator app (Better Auth records no creation time for these);
-- every active session: created and expiry time, IP address and user agent. Nathan does not record which sign-in method created a session, so none is marked as coming from the parent.
+- every active session: created and expiry time, IP address and user agent. On a child with NATH-51's migration 0039 (`nathan_upstream_sessions`), each session the parent created is marked **FROM PARENT**. An older child does not record this, and promote says so.
 
 If the account is linked to the parent (`nathan`), promote treats the parent as able to sign in as the owner. That holds even when the owner signed up with Google or a password, because implicit linking attaches a verified parent email to the existing user. Without a passkey or verified authenticator app, promote refuses. Otherwise the operator types `PROMOTE <email>`, and should do so only after recognising every authenticator and session listed. Accounts linked only to the child's own methods get the ordinary yes/no.
 

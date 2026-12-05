@@ -95,12 +95,17 @@ export async function childCommand(argv) {
       throw Error("No single verified user with that email. The owner signs in at " + plan.origin + "/sign-in first.");
     const userId = rows[0].id;
     const query = sql => api.queryDatabase(manifest.databaseId, sql, [userId]);
+    const upstreamTracked = (await api.queryDatabase(manifest.databaseId,
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='nathan_upstream_sessions'")).length === 1;
     const review = promotionReview({
       email,
       accounts: await query('SELECT "providerId","createdAt" FROM "account" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
       passkeys: await query('SELECT "name","createdAt","aaguid","deviceType","backedUp" FROM "passkey" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
       totp: await query('SELECT "id" FROM "twoFactor" WHERE "userId"=? AND "verified"=1 LIMIT 50'),
-      sessions: await query(`SELECT "createdAt","expiresAt","ipAddress","userAgent","impersonatedBy" FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now') ORDER BY "createdAt" LIMIT 50`)
+      sessions: await query(upstreamTracked
+        ? `SELECT s."createdAt",s."expiresAt",s."ipAddress",s."userAgent",s."impersonatedBy",(u.session_id IS NOT NULL) AS "fromParent" FROM "session" s LEFT JOIN nathan_upstream_sessions u ON u.session_id=s."id" WHERE s."userId"=? AND julianday(s."expiresAt")>julianday('now') ORDER BY s."createdAt" LIMIT 50`
+        : `SELECT "createdAt","expiresAt","ipAddress","userAgent","impersonatedBy" FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now') ORDER BY "createdAt" LIMIT 50`),
+      upstreamTracked
     });
     console.log(review.lines.join("\n"));
     if (review.refuse) throw Error(review.refuse);

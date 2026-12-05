@@ -455,3 +455,28 @@ test("child upstream proposes the parent client for this child and installs only
   try { upstreamBundle(manifest, { ...typed, clientSecret: "x y z secret-value-123", sameOwner: true }); assert.fail(); }
   catch (error) { assert.ok(!error.message.includes("secret-value-123")); }
 });
+
+test("promote marks sessions the parent created when the child records them (NATH-51, migration 0039)", () => {
+  const email = "owner@example.test";
+  const accounts = [{ providerId: "nathan", createdAt: "2026-12-05T10:00:00Z" }];
+  const passkeys = [{ name: "Phone", createdAt: "2026-12-05T10:05:00Z", aaguid: "a", deviceType: "multiDevice", backedUp: 1 }];
+  const sessions = [{ createdAt: "2026-12-05T10:01:00Z", expiresAt: "2026-12-12", ipAddress: "203.0.113.7", userAgent: "UA", fromParent: 1 },
+    { createdAt: "2026-12-05T10:06:00Z", expiresAt: "2026-12-12", ipAddress: "203.0.113.7", userAgent: "UA", fromParent: 0 }];
+  const tracked = promotionReview({ email, accounts, passkeys, sessions, upstreamTracked: true }).lines.join("\n");
+  assert.match(tracked, /sessions from the parent are marked FROM PARENT/);
+  assert.match(tracked, /FROM PARENT  created 2026-12-05T10:01:00Z/);
+  assert.match(tracked, /this child   created 2026-12-05T10:06:00Z/);
+  const untracked = promotionReview({ email, accounts, passkeys, sessions }).lines.join("\n");
+  assert.match(untracked, /this child does not record which sign-in method created a session/);
+  assert.doesNotMatch(untracked, /FROM PARENT/);
+
+  // The query promote runs, against every migration.
+  const db = migrated();
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='nathan_upstream_sessions'").all().length, 1);
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)').run("u1", "Owner", email, "2026-12-05", "2026-12-05");
+  for (const id of ["from-parent", "local"])
+    db.prepare('INSERT INTO "session"("id","expiresAt","token","createdAt","updatedAt","userId") VALUES (?,?,?,?,?,?)').run(id, "2099-01-01T00:00:00Z", "t-" + id, id === "local" ? "2026-12-05T11:00:00Z" : "2026-12-05T10:00:00Z", "2026-12-05", "u1");
+  db.prepare("INSERT INTO nathan_upstream_sessions(session_id,user_id,provider) VALUES ('from-parent','u1','nathan')").run();
+  const rows = db.prepare(`SELECT s."createdAt",(u.session_id IS NOT NULL) AS "fromParent" FROM "session" s LEFT JOIN nathan_upstream_sessions u ON u.session_id=s."id" WHERE s."userId"=? AND julianday(s."expiresAt")>julianday('now') ORDER BY s."createdAt" LIMIT 50`).all("u1");
+  assert.deepEqual(rows.map(r => r.fromParent), [1, 0]);
+});

@@ -214,7 +214,7 @@ export async function coveringWildcards(api, zone, hostname) {
  * promotion needs an authenticator, every authenticator and session is listed for the operator to
  * recognise, and the operator types PROMOTE <email>. Promotion then revokes every session.
  */
-export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [] }) {
+export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [], upstreamTracked = false }) {
   const text = value => (value === null || value === undefined || value === "" ? "?" : String(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120));
   const methods = [...new Set(accounts.map(a => a.providerId))].sort();
   const parentVouched = methods.includes("nathan");
@@ -227,8 +227,11 @@ export function promotionReview({ email, accounts = [], passkeys = [], totp = []
       "  " + (k.backedUp ? "backed up" : "not backed up")),
     "  Authenticator apps, verified (" + totp.length + "):",
     ...totp.map(t => "    TOTP " + text(t.id).slice(0, 8) + "…  creation time not recorded"),
-    "  Active sessions (" + sessions.length + "; Nathan does not record which sign-in method created a session):",
-    ...sessions.map(x => "    created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
+    // NATH-51 (migration 0039) records the sessions its upstream callback created; older children cannot tell.
+    "  Active sessions (" + sessions.length + (upstreamTracked ? "; sessions from the parent are marked FROM PARENT"
+      : "; this child does not record which sign-in method created a session") + "):",
+    ...sessions.map(x => "    " + (upstreamTracked ? (x.fromParent ? "FROM PARENT  " : "this child   ") : "") +
+      "created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
       (x.impersonatedBy ? "  impersonated by " + text(x.impersonatedBy) : ""))
   ];
   if (!methods.length) return { lines, refuse: "No linked sign-in method for " + email + "." };
