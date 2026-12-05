@@ -618,6 +618,8 @@ export async function handleNathanRequest(request: Request, env: AuthEnv, ctx: E
 export async function runNathanMaintenance(event: ScheduledController, env: AuthEnv): Promise<void> {
   if (event.cron === "* * * * *" && env.NATHAN_APP_ORIGIN) {
     await deliverLogouts(env,{limit:100});
+    // Review sessions end within a minute of their login expiring, not at the daily run.
+    await pruneReviewSessions(env);
     return;
   }
   await env.DB.prepare("DELETE FROM nathan_mcp_limits WHERE expires_at < unixepoch()").run();
