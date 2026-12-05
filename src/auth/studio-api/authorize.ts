@@ -13,6 +13,7 @@
  * Each route passes its `action`, so a scoped principal can be limited to named actions.
  */
 import { browserOrigin, isFleetOperator, type AuthEnv } from "../env";
+import { isFleetChildOwner } from "../fleet/consent";
 import { isAdminPrincipal } from "../admin-service";
 import { adminAssurance } from "../bootstrap";
 import { StudioApiError, studioError } from "./http";
@@ -54,14 +55,21 @@ export async function authorizeStudioRequest(request: Request, env: AuthEnv, aut
   if (!await isAdminPrincipal(user, env))
     return deny(403, "not_admin", "Verified administrator required");
   if (options.stepUp !== "admin-policy") return deny(403, "step_up_required", "Unknown step-up requirement");
-  const assurance = await adminAssurance(env, user.id, sessionId);
+  const childAction = options.action.startsWith("fleetChild.");
+  const fleetAction = options.action.startsWith("fleet.");
+  // Fleet parent and child actions always need a recent step-up, whatever the deployment policy.
+  const assurance = await adminAssurance(env, user.id, sessionId, childAction || fleetAction);
   if (!assurance.ok && assurance.reason === "session_required")
     return deny(403, "not_admin", "Sign in with an administrator authenticator");
   if (!assurance.ok)
     return assurance.reason === "step_up_required"
       ? deny(403, "step_up_required", "Verify your administrator authenticator again to continue. Verification lasts 15 minutes.")
       : deny(403, "enrollment_incomplete", "Complete admin setup and authenticator enrollment first");
-  if (options.action.startsWith("fleet.") && !isFleetOperator(env, user.email))
-    return deny(403, "not_admin", "Fleet enrollment requires the configured parent’s Access-protected Studio.");
+  if (childAction && !await isFleetChildOwner(env, user))
+    return deny(403, "not_admin", "The enrolled local child owner is required.");
+  if (fleetAction && !isFleetOperator(env, user.email))
+    return deny(403, "not_admin", env.NATHAN_ADMIN_ORIGIN !== undefined
+      ? "Fleet enrollment requires the configured parent’s Access-protected Studio."
+      : "Fleet enrollment requires an allowlisted administrator of the configured parent.");
   return { ok: true, principal: { kind: "nathan-admin", userId: user.id, email: user.email, sessionId } };
 }
