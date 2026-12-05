@@ -1,0 +1,40 @@
+// Kanbanger beta's isolated Nathan child. Attach the exact issuer hostname
+// separately after verifying the private deployment and its secret bindings.
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "account_id": "c07a7e704db1808e1fff91bed2b1cd49",
+  "name": "nathan-kanbanger-beta-auth",
+  "main": "../../src/auth/worker.ts",
+  "build": { "command": "node scripts/build-ui.mjs" },
+  "compatibility_date": "2026-10-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [],
+  "observability": { "enabled": true },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "nathan-kanbanger-beta-auth",
+    "database_id": "4ac85e2c-0085-43c1-9518-93f846093a04",
+    "migrations_dir": "../../migrations"
+  }],
+  "vars": {
+    "NATHAN_ISSUER": "https://kanbanger-id-beta.gmac.io",
+    "NATHAN_FLEET_PARENT_ISSUER": "https://id.gmac.io/api/auth",
+    "NATHAN_INSTANCE_NAME": "Kanbanger beta",
+    "NATHAN_INSTALL_ACTIVE": "true",
+    "NATHAN_BOOTSTRAP_REQUIRED": "true",
+    "NATHAN_SECURITY_PROFILE": "standard",
+    "NATHAN_ADMIN_STEPUP_REQUIRED": "true",
+    "NATHAN_ADMIN_STEPUP_METHOD": "passkey-or-totp",
+    "NATHAN_MCP_WRITE_ENABLED": "false",
+    "ENABLE_PASSWORD": "false",
+    "ENABLE_EMAIL_OTP": "false",
+    "ENTERPRISE_SSO": "false"
+  },
+  "triggers": { "crons": ["17 5 * * *"] },
+  "durable_objects": {
+    "bindings": [{ "name": "SCIM_DIRECTORY", "class_name": "NathanScimDirectory" }]
+  },
+  "migrations": [{ "tag": "nathan-scim-v1", "new_sqlite_classes": ["NathanScimDirectory"] }]
+}
