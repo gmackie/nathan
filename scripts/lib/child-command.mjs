@@ -17,9 +17,8 @@ import { parseArgs } from "node:util";
 import { CloudflareClient } from "./cloudflare.mjs";
 import { ask, secretPrompt, yesNo } from "./prompts.mjs";
 import { runCli } from "./wrangler.mjs";
-import { promoteBootstrapOwner } from "./admin-wizard.mjs";
 import {
-  assessInventory, childPlan, promotionReview, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
+  assessInventory, childPlan, ownerPromotionStatements, promotionReview, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
   registerChild, verifyChild
 } from "./child.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "./child-client.mjs";
@@ -92,24 +91,26 @@ export async function childCommand(argv) {
     if (rows.length !== 1 || rows[0].emailVerified !== 1)
       throw Error("No single verified user with that email. The owner signs in at " + plan.origin + "/sign-in first.");
     const userId = rows[0].id;
-    const count = async sql => Number((await api.queryDatabase(manifest.databaseId, sql, [userId]))[0]?.n ?? 0);
+    const query = sql => api.queryDatabase(manifest.databaseId, sql, [userId]);
     const review = promotionReview({
       email,
-      providers: (await api.queryDatabase(manifest.databaseId, 'SELECT "providerId" FROM "account" WHERE "userId"=? LIMIT 20', [userId])).map(r => r.providerId),
-      passkeys: await count('SELECT COUNT(*) AS n FROM "passkey" WHERE "userId"=?'),
-      totp: await count('SELECT COUNT(*) AS n FROM "twoFactor" WHERE "userId"=? AND "verified"=1'),
-      sessions: await count(`SELECT COUNT(*) AS n FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now')`)
+      accounts: await query('SELECT "providerId","createdAt" FROM "account" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
+      passkeys: await query('SELECT "name","createdAt","aaguid","deviceType","backedUp" FROM "passkey" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
+      totp: await query('SELECT "id" FROM "twoFactor" WHERE "userId"=? AND "verified"=1 LIMIT 50'),
+      sessions: await query(`SELECT "createdAt","expiresAt","ipAddress","userAgent","impersonatedBy" FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now') ORDER BY "createdAt" LIMIT 50`)
     });
-    console.log(review.summary);
+    console.log(review.lines.join("\n"));
     if (review.refuse) throw Error(review.refuse);
     if (review.typed) {
-      console.log("Only the parent (" + manifest.parentIssuer + ") vouches for this account. Promote it only if you enrolled the authenticators listed above yourself, just now.");
+      console.log("The parent (" + manifest.parentIssuer + ") can sign in to this account. Continue only if you enrolled every passkey and authenticator app above yourself and recognise every session.");
       if ((await ask("Type " + review.typed + " to continue")).trim() !== review.typed) throw Error("Cancelled");
     }
-    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + "?"))) throw Error("Cancelled");
-    // The 0030 trigger checks the reservation (cli:<account>), applies the grant and audits it in one statement.
-    await promoteBootstrapOwner(api, manifest.databaseId, manifest.accountId, email, userId);
-    return out({ promoted: plan.issuer, next: "The owner enrolls a passkey or TOTP at " + plan.origin + "/security, then verifies for Studio." });
+    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + " and sign out all of its sessions?"))) throw Error("Cancelled");
+    // One batch: revoke every session and token, the 0030 trigger binds and audits the owner, revoke again, audit the revocation.
+    await api.batchDatabase(manifest.databaseId, ownerPromotionStatements({ userId, email, seed: "cli:" + manifest.accountId }));
+    return out({ promoted: plan.issuer, sessionsRevoked: true,
+      next: "Every session of " + email + " was signed out. The owner signs in again at " + plan.origin + "/sign-in" +
+        (review.parentVouched ? " with the passkey or authenticator app listed above" : "") + ", completes /security, then verifies for Studio." });
   }
   if (command === "register") {
     const plan = planFrom(values);
