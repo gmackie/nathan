@@ -360,7 +360,12 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
         "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,issued_by=excluded.issued_by,created_at=excluded.created_at,"+
         "expires_at=excluded.expires_at,used_at=NULL,session_id=NULL,failed_attempts=0"
       ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,id,email)
-    ] : [];
+    ] : [
+      // Re-review SF-1: no code is due (the upstream can't reach this account), so a stale unredeemed code
+      // row, left from a grant while the upstream was configured, must not keep the first-factor gate at
+      // code_required while migration 0041 refuses every factor insert.
+      env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=? AND "+eligible).bind(id,id,email)
+    ];
     const [grant] = (await env.DB.batch([
       ...wipe,
       env.DB.prepare(
@@ -417,7 +422,10 @@ export async function revokeAdminGrant(env:AuthEnv,input:any,actor:string){
     env.DB.prepare('UPDATE "user" SET "role"=? WHERE "id"=?')
       .bind("user",id),
     env.DB.prepare('DELETE FROM "session" WHERE "userId"=?').bind(id),
-    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id)
+    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id),
+    // Re-review SF-1: an enrollment code belongs to the grant. Left unredeemed, its row would make
+    // migration 0041 refuse every passkey and authenticator app this (now ordinary) user adds.
+    env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=?").bind(id)
   ]);
   await audit(env,actor,"admin_revoke",id,"succeeded");
   return {id,enabled:false,note:"Better Auth sessions were revoked; existing external JWTs need expiry/online introspection."};

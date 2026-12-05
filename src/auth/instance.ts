@@ -23,6 +23,7 @@ import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuth
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", API_SCOPE];
 import {ssoPluginOptions} from "./saml-policy.mjs";
 import { nathanDatabaseHooks } from "./database-hooks";
+import { enrollmentCodeRefusal, enrollmentGuardedD1 } from "./enrollment-code-guard";
 import { admissionBeforeEmailVerification, withInviteeSupersession } from "./admission";
 
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
@@ -71,7 +72,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     baseURL: browserOrigin(env),
     basePath: "/api/auth",
     secret: env.BETTER_AUTH_SECRET,
-    database: env.DB,
+    // Re-review SF-1: a migration 0041 abort is a 403 ENROLLMENT_CODE_REQUIRED, not a 500.
+    database: enrollmentGuardedD1(env.DB),
     // Federated tokens are sensitive; encrypt them in D1 and keep OAuth state server-side.
     // NATH-9: implicit account linking only on a provider-verified email matching a verified
     // Nathan user; no provider is trusted by name (see docs/providers.md).
@@ -118,9 +120,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           let gate: FirstFactorGate = "none";
           if (current?.user && FIRST_FACTOR_PATHS.has(ctx.path)) {
             gate = await firstFactorGate(env, current.user.id, current.session.id);
-            if (gate === "code_required")
-              throw new APIError("FORBIDDEN", { code: "ENROLLMENT_CODE_REQUIRED",
-                message: "Enter the one-time enrollment code from your operator on this page before adding your first passkey or authenticator app." });
+            if (gate === "code_required") throw enrollmentCodeRefusal();
           }
           // NATH-51: an administrator's session from the parent ("Sign in with Nathan") never changes
           // credentials, whatever the security profile. Verifying a code (step-up) is not a change.

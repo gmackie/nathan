@@ -24,6 +24,7 @@ const { grantAdmin, revokeAdminGrant, AdminGrantRefusal } = await import("../src
 const { firstFactorGate, redeemEnrollmentCode } = await import("../src/auth/bootstrap.ts");
 const { routes: adminRoutes } = await import("../src/auth/studio-api/admins.ts");
 const { SecretOnce } = await import("../src/ui/pages/studio/kit.tsx");
+const { enrollmentGuardedD1, ENROLLMENT_CODE_REQUIRED_MESSAGE } = await import("../src/auth/enrollment-code-guard.ts");
 
 const UPSTREAM = { issuer: "https://id.example.com/api/auth", clientId: "parentClient123", clientSecret: "pArEnTsEcReT0123456789abcdefXYZ",
   displayName: "Example ID", trustEmailVerified: "true" };
@@ -236,4 +237,75 @@ test("nit 1: Studio's one-time view tells the administrator to hand an enrollmen
   const secret = renderToStaticMarkup(createElement(SecretOnce, { value: { client_secret: "s3cret" }, onDone() {} }));
   assert.match(secret, /secrets manager/);
   assert.doesNotMatch(secret, /in person/);
+});
+
+// ---- Re-review SF-1: an unredeemed code never outlives the grant that issued it --------------------
+const UPSTREAM_ROW = "INSERT INTO nathan_oauth_providers(id,client_id,config,secret_fields,updated_by) VALUES ('nathan','child','{}','{\"clientSecret\":\"x\"}','test')";
+const grantInput = { email: "u-plain@example.test", confirm: "CONFIRM GRANT ADMIN u-plain@example.test" };
+const revokeInput = { id: "u-plain", confirm: "CONFIRM REVOKE ADMIN u-plain" };
+
+test("SF-1 A: grant, don't redeem, revoke, then enroll: the ordinary user adds a passkey and an authenticator app", async () => {
+  const t = setup();
+  t.run(UPSTREAM_ROW);
+  const granted = await grantAdmin(t.env, grantInput, "u-admin");
+  assert.ok(granted.enrollmentCode);
+  assert.ok(codeRow(t, "u-plain"), "the grant issued a code");
+  assert.throws(() => passkey(t, "pk-early", "u-plain"), REFUSED, "while the grant stands, 0041 still refuses");
+  await revokeAdminGrant(t.env, revokeInput, "u-admin");
+  assert.equal(codeRow(t, "u-plain"), undefined, "the revoke deletes the unredeemed code");
+  t.session("s-plain", "u-plain");
+  assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain"), "none");
+  passkey(t, "pk-plain", "u-plain");
+  totp(t, "tf-plain", "u-plain", 0);
+  t.run('UPDATE "twoFactor" SET verified=1 WHERE id=\'tf-plain\'');
+  assert.equal(count(t, "passkey", "u-plain") + count(t, "twoFactor", "u-plain"), 2);
+});
+
+test("SF-1 B: an unredeemed grant, then the upstream is removed and the user re-granted: no code, and the stale row is gone", async () => {
+  const t = setup();
+  t.run(UPSTREAM_ROW);
+  await grantAdmin(t.env, grantInput, "u-admin");
+  t.run("DELETE FROM nathan_oauth_providers WHERE id='nathan'");
+  // Still an active administrator; without the upstream a grant issues no code and wipes nothing.
+  const again = await grantAdmin(t.env, grantInput, "u-admin");
+  assert.equal(again.enrollmentCode, undefined);
+  assert.equal(codeRow(t, "u-plain"), undefined);
+  t.session("s-plain", "u-plain");
+  assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain"), "none");
+  passkey(t, "pk-plain", "u-plain");
+  assert.equal(count(t, "passkey", "u-plain"), 1);
+});
+
+test("SF-1 B: a code row left over from before this fix is cleared by a grant that issues no code", async () => {
+  const t = setup();
+  await issue(t, "u-plain"); // stale, never redeemed; the user is an ordinary user
+  const granted = await grantAdmin(t.env, grantInput, "u-admin");
+  assert.equal(granted.enrollmentCode, undefined);
+  assert.equal(codeRow(t, "u-plain"), undefined);
+  assert.equal(await firstFactorGate(t.env, "u-plain", "s"), "none");
+  passkey(t, "pk-plain", "u-plain");
+  // A grant that fails eligibility leaves another user's code alone.
+  await issue(t, "u-other");
+  t.run('UPDATE "user" SET banned=1 WHERE id=\'u-other\'');
+  await assert.rejects(grantAdmin(t.env, { email: "u-other@example.test", confirm: "CONFIRM GRANT ADMIN u-other@example.test" }, "u-admin"));
+  assert.ok(codeRow(t, "u-other"));
+});
+
+test("SF-1: a 0041 abort through Better Auth's D1 binding is a 403 ENROLLMENT_CODE_REQUIRED; other errors pass through", async () => {
+  const t = setup();
+  const db = enrollmentGuardedD1(t.env.DB);
+  await issue(t, "u-plain");
+  const refusal = e => e?.status === "FORBIDDEN" && e?.statusCode === 403 && e?.body?.code === "ENROLLMENT_CODE_REQUIRED" &&
+    e?.body?.message === ENROLLMENT_CODE_REQUIRED_MESSAGE;
+  const insertPasskey = id => db.prepare('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp") VALUES (?,\'k\',?,?,0,\'singleDevice\',0)')
+    .bind(id, "u-plain", "cred-" + id);
+  for (const method of ["run", "all", "first"]) await assert.rejects(insertPasskey("pk-" + method)[method](), refusal, method);
+  await assert.rejects(db.batch([insertPasskey("pk-batch")]), refusal);
+  await assert.rejects(db.prepare('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (?,\'s\',\'[]\',?,0)').bind("tf", "u-plain").run(), refusal);
+  await assert.rejects(db.prepare("SELECT * FROM no_such_table").all(), e => !refusal(e) && /no such table/.test(e.message));
+  // Ordinary reads and writes, single and batched, work through the wrapper.
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM passkey WHERE userId=?").bind("u-plain").first()).n, 0);
+  await db.batch([db.prepare('UPDATE "user" SET name=? WHERE id=?').bind("Other", "u-other")]);
+  assert.equal((await db.prepare("SELECT name FROM user WHERE id='u-other'").first()).name, "Other");
+  for (const key of ["batch", "exec", "prepare"]) assert.equal(key in db, key in t.env.DB, "Better Auth detects D1 by these: " + key);
 });
