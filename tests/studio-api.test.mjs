@@ -356,7 +356,9 @@ test("audit parity: admin grant", async () => {
   assert.equal(v1.json.data.enabled, true);
   assert.deepEqual(rowsB, [
     { actor: ADMIN.id, action: "admin_grant", target: "u-bob", outcome: "attempted" },
-    { actor: ADMIN.id, action: "admin_grant", target: "u-bob", outcome: "succeeded" }
+    { actor: ADMIN.id, action: "admin_grant", target: "u-bob", outcome: "succeeded" },
+    // NATH-51 review S1: a grant signs the grantee out everywhere.
+    { actor: ADMIN.id, action: "admin_grant_sessions_revoked", target: "u-bob", outcome: "succeeded" }
   ]);
   assert.deepEqual(rowsB, rowsA);
 });

@@ -4,7 +4,8 @@
  *   child plan      --app <slug> --stage <stage> --hostname id.<app host>     read-only proposal + inventory
  *   child provision --app ... --stage ... --hostname ... [--owner-email ...] [--bind-parent] --apply
  *   child verify    --app ... --stage ... --hostname ...                       live discovery, JWKS and Studio checks
- *   child promote   --app ... --stage ... --hostname ... --apply               bind the reserved owner after their first sign-in
+ *   child promote   --app ... --stage ... --hostname ... --apply               bind the reserved owner after their first sign-in,
+ *                                                                              wipe its factors and print a one-time enrollment code
  *   child register  --app ... --stage ... --hostname ... --apply               add the child to the parent registry
  *   child client    --app ... --stage ... --hostname ... --app-url https://<app host> [--better-auth 1.5|1.6|1.7]
  *   child deliver   --stage <ForgeGraph stage> --issuer <child issuer> [--legacy-host <host>] [--cwd <app repo>] --apply
@@ -21,6 +22,7 @@ import {
   assessInventory, childPlan, ownerPromotionStatements, promotionReview, configPath, loadManifest, locateParent, manifestPath, provisionChild, readInventory,
   registerChild, verifyChild
 } from "./child.mjs";
+import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../../src/shared/enrollment-code.mjs";
 import { checkChildHost, checkDiscoveryIssuer, deliveryIssuer, gmackoRedirectUri, manifestForIssuer } from "./child-client.mjs";
 
 const OPTIONS = {
@@ -92,25 +94,50 @@ export async function childCommand(argv) {
       throw Error("No single verified user with that email. The owner signs in at " + plan.origin + "/sign-in first.");
     const userId = rows[0].id;
     const query = sql => api.queryDatabase(manifest.databaseId, sql, [userId]);
+    // NATH-51: promotion needs migrations 0040 (enrollment codes) and 0041 (the database refuses a factor
+    // while the code is outstanding, review S1); 0039 lets the listing mark parent sessions.
+    const tables = new Set((await api.queryDatabase(manifest.databaseId,
+      "SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('nathan_enrollment_codes','nathan_upstream_sessions')) " +
+      "OR (type='trigger' AND name='nathan_enrollment_code_guard_passkey')", [])).map(r => r.name));
+    if (!tables.has("nathan_enrollment_codes") || !tables.has("nathan_enrollment_code_guard_passkey"))
+      throw Error("The child's database is missing the enrollment-code migrations. Apply its D1 migrations (0040 and 0041) before promoting.");
+    const sessionOrigins = tables.has("nathan_upstream_sessions");
     const review = promotionReview({
-      email,
+      email, sessionOrigins,
       accounts: await query('SELECT "providerId","createdAt" FROM "account" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
       passkeys: await query('SELECT "name","createdAt","aaguid","deviceType","backedUp" FROM "passkey" WHERE "userId"=? ORDER BY "createdAt" LIMIT 50'),
       totp: await query('SELECT "id" FROM "twoFactor" WHERE "userId"=? AND "verified"=1 LIMIT 50'),
-      sessions: await query(`SELECT "createdAt","expiresAt","ipAddress","userAgent","impersonatedBy" FROM "session" WHERE "userId"=? AND julianday("expiresAt")>julianday('now') ORDER BY "createdAt" LIMIT 50`)
+      sessions: await query('SELECT s."createdAt",s."expiresAt",s."ipAddress",s."userAgent",s."impersonatedBy"' +
+        (sessionOrigins ? ",EXISTS(SELECT 1 FROM nathan_upstream_sessions u WHERE u.session_id=s.id) AS upstream" : "") +
+        ` FROM "session" s WHERE s."userId"=? AND julianday(s."expiresAt")>julianday('now') ORDER BY s."createdAt" LIMIT 50`)
     });
     console.log(review.lines.join("\n"));
     if (review.refuse) throw Error(review.refuse);
     if (review.typed) {
-      console.log("The parent (" + manifest.parentIssuer + ") can sign in to this account. Continue only if you enrolled every passkey and authenticator app above yourself and recognise every session.");
+      console.log("The parent (" + manifest.parentIssuer + ") can sign in to this account. A parent session listed above that you don't recognise " +
+        "means the parent may be compromised: stop and investigate. Promotion deletes every factor listed above either way.");
       if ((await ask("Type " + review.typed + " to continue")).trim() !== review.typed) throw Error("Cancelled");
     }
-    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + " and sign out all of its sessions?"))) throw Error("Cancelled");
-    // One batch: revoke every session and token, the 0030 trigger binds and audits the owner, revoke again, audit the revocation.
-    await api.batchDatabase(manifest.databaseId, ownerPromotionStatements({ userId, email, seed: "cli:" + manifest.accountId }));
-    return out({ promoted: plan.issuer, sessionsRevoked: true,
-      next: "Every session of " + email + " was signed out. The owner signs in again at " + plan.origin + "/sign-in" +
-        (review.parentVouched ? " with the passkey or authenticator app listed above" : "") + ", completes /security, then verifies for Studio." });
+    if (!(await yesNo("Bind " + email + " as the owner of " + plan.issuer + ", delete its passkeys and authenticator apps and sign out all of its sessions?"))) throw Error("Cancelled");
+    // One batch: revoke every session, token and factor, the 0030 trigger binds and audits the owner, revoke again,
+    // issue the one-time enrollment code (digest only) and audit it all. The code is shown here once and nowhere else.
+    const code = newEnrollmentCode();
+    await api.batchDatabase(manifest.databaseId, ownerPromotionStatements({ userId, email, seed: "cli:" + manifest.accountId, codeDigest: await enrollmentCodeDigest(code) }));
+    console.log([
+      "",
+      "One-time owner enrollment code (valid " + ENROLLMENT_CODE_SECONDS / 60 + " minutes, single use; not stored, logged or shown again):",
+      "",
+      "    " + code,
+      "",
+      "Give it to the owner over a channel the parent doesn't control (in person, or read it out). The owner signs in at",
+      plan.origin + "/sign-in, opens " + plan.origin + "/security, enters the code, then enrolls a passkey or authenticator app",
+      "in the same session. Without the code no session, the parent's included, can enroll the owner's first factor.",
+      "If the code expires, run child promote again to issue a new one.",
+      ""
+    ].join("\n"));
+    return out({ promoted: plan.issuer, sessionsRevoked: true, factorsCleared: true, enrollmentCodeExpiresInMinutes: ENROLLMENT_CODE_SECONDS / 60,
+      next: "The owner signs in again at " + plan.origin + "/sign-in, enters the enrollment code on /security, enrolls their first factor, " +
+        "completes /security, then verifies for Studio." });
   }
   if (command === "register") {
     const plan = planFrom(values);

@@ -77,6 +77,21 @@ test("sign-in: password and SSO only when enabled; an unknown provider gets the 
   assert.ok(!html.includes("x\"<y") && html.includes("Continue with x&quot;&lt;y"));
 });
 
+test("sign-in: the Nathan upstream (NATH-51) is a stock Kumo provider button with its configured label, escaped", async () => {
+  const response = ui.signInPage(["nathan", "github"], false, false,
+    { issuer: "child.example.com", labels: { nathan: "Sign in with gmacko <ID>", github: "Continue with GitHub" } });
+  const html = await response.text();
+  common(response);
+  assertIslandScripts(response, html, ["sign-in"]);
+  assert.doesNotMatch(html, /\sstyle=|\son[a-z]+=/i, "no inline style or handlers");
+  assert.doesNotMatch(html, /\s(?:src|href)="https?:/i, "no remote assets");
+  const nathan = tags(html).find(t => t.name === "button" && t.attrs["data-provider"] === "nathan");
+  assert.ok(nathan && /\bnathan-block\b/.test(nathan.attrs.class) && "disabled" in nathan.attrs, "same Kumo button as the social providers");
+  assert.ok(!html.includes("gmacko <ID>") && html.includes("Sign in with gmacko &lt;ID&gt;"));
+  // Without a configured label the registry default applies.
+  assert.ok((await ui.signInPage(["nathan"], false, false).text()).includes("Sign in with Nathan"));
+});
+
 test("sign-in island keeps the signed oauth_query on every request and follows d.url", () => {
   const src = ui.UI_MANIFEST.islands["sign-in"].src;
   const js = readFileSync(".nathan/ui-assets" + src, "utf8");

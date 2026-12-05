@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { initializeBootstrapOwner } from "./admin-wizard.mjs";
+import { ENROLLMENT_CODE_SECONDS } from "../../src/shared/enrollment-code.mjs";
 import { zoneForHostname } from "./cloudflare.mjs";
 
 export const DEFAULT_PARENT_ISSUER = "https://id.gmac.io/api/auth";
@@ -209,12 +210,14 @@ export async function coveringWildcards(api, zone, hostname) {
  * What `child promote` shows before binding the reserved owner, and what it demands.
  * The parent (provider `nathan`, "Sign in with gmacko") vouches for an account as soon as it is
  * linked to it, whatever else is linked: implicit linking attaches it to a user who first signed
- * in with Google or a password. A compromised parent could then promote its own session and enroll
- * the first authenticator, or enroll one before promotion. So for any account linked to `nathan`:
- * promotion needs an authenticator, every authenticator and session is listed for the operator to
- * recognise, and the operator types PROMOTE <email>. Promotion then revokes every session.
+ * in with Google or a password. A compromised parent can sign in as the pending owner, replace the
+ * owner's passkey or authenticator app with its own and sign out again (NATH-51 review B1). So no
+ * factor survives promotion: the batch deletes every passkey and authenticator app and issues a
+ * one-time enrollment code that only the operator sees. The listing below is for the operator to
+ * spot an intrusion before they continue. For any account linked to `nathan` the operator types
+ * PROMOTE <email>. `sessionOrigins` is true when the child records parent sessions (migration 0039).
  */
-export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [] }) {
+export function promotionReview({ email, accounts = [], passkeys = [], totp = [], sessions = [], sessionOrigins = false }) {
   const text = value => (value === null || value === undefined || value === "" ? "?" : String(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120));
   const methods = [...new Set(accounts.map(a => a.providerId))].sort();
   const parentVouched = methods.includes("nathan");
@@ -222,39 +225,56 @@ export function promotionReview({ email, accounts = [], passkeys = [], totp = []
     "Account " + email,
     "  Sign-in methods (" + accounts.length + "):",
     ...accounts.map(a => "    " + text(a.providerId) + "  linked " + text(a.createdAt)),
-    "  Passkeys (" + passkeys.length + "):",
+    "  Passkeys (" + passkeys.length + "; promotion deletes them all):",
     ...passkeys.map(k => "    " + text(k.name) + "  created " + text(k.createdAt) + "  aaguid " + text(k.aaguid) + "  " + text(k.deviceType) +
       "  " + (k.backedUp ? "backed up" : "not backed up")),
-    "  Authenticator apps, verified (" + totp.length + "):",
+    "  Authenticator apps, verified (" + totp.length + "; promotion deletes them and their backup codes):",
     ...totp.map(t => "    TOTP " + text(t.id).slice(0, 8) + "…  creation time not recorded"),
-    "  Active sessions (" + sessions.length + "; Nathan does not record which sign-in method created a session):",
+    "  Active sessions (" + sessions.length + (sessionOrigins ? "; promotion signs out all of them):" :
+      "; Nathan does not record which sign-in method created a session):"),
     ...sessions.map(x => "    created " + text(x.createdAt) + "  expires " + text(x.expiresAt) + "  ip " + text(x.ipAddress) + "  " + text(x.userAgent) +
+      (sessionOrigins && x.upstream ? "  PARENT SESSION (Sign in with Nathan)" : "") +
       (x.impersonatedBy ? "  impersonated by " + text(x.impersonatedBy) : ""))
   ];
   if (!methods.length) return { lines, refuse: "No linked sign-in method for " + email + "." };
-  if (parentVouched && !passkeys.length && !totp.length)
-    return { lines, refuse: email + " is linked to the parent (nathan). Enroll a passkey or authenticator app at /security first, then promote." };
   return { lines, parentVouched, typed: parentVouched ? "PROMOTE " + email : null };
 }
 
 /**
- * The owner promotion batch: every session and token of the user is revoked, the 0030 trigger
- * binds the owner and audits the grant, everything is revoked again (so nothing created during
- * the batch survives), and the revocation is audited. The order is safe even if a D1 REST batch
- * were not atomic: a failed claim leaves only signed-out sessions.
+ * The owner promotion batch: every session, token, passkey, authenticator app (with its backup
+ * codes) and admin assurance row of the user is removed; the 0030 trigger binds the owner and
+ * audits the grant; everything is removed again (so nothing created during the batch survives);
+ * then a one-time enrollment code is issued (migration 0040; only its digest is stored, the CLI
+ * shows the code once) and the revocation and issuance are audited without the code. The order is
+ * safe even if a D1 REST batch were not atomic: a failed claim leaves a signed-out account with no
+ * factor, which only the operator's code can give a first factor again.
  */
-export function ownerPromotionStatements({ userId, email, seed, now = new Date().toISOString(), uuid = () => crypto.randomUUID() }) {
+export function ownerPromotionStatements({ userId, email, seed, codeDigest, now = new Date().toISOString(), uuid = () => crypto.randomUUID(),
+  codeSeconds = ENROLLMENT_CODE_SECONDS }) {
+  if (!/^[0-9a-f]{64}$/.test(codeDigest ?? "")) throw Error("Owner promotion needs an enrollment code digest");
   const revoke = [
     { sql: 'UPDATE "oauthAccessToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
     { sql: 'UPDATE "oauthRefreshToken" SET revoked=? WHERE userId=? AND revoked IS NULL', params: [now, userId] },
     { sql: 'UPDATE "oauthRefreshToken" SET rotationReplayResponse=NULL, rotationReplayExpiresAt=NULL WHERE userId=? AND rotationReplayExpiresAt IS NOT NULL', params: [userId] },
-    { sql: 'DELETE FROM "session" WHERE userId=?', params: [userId] }
+    { sql: 'DELETE FROM "session" WHERE userId=?', params: [userId] },
+    { sql: 'DELETE FROM "passkey" WHERE userId=?', params: [userId] },
+    { sql: 'DELETE FROM "twoFactor" WHERE userId=?', params: [userId] },
+    { sql: 'UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=?', params: [userId] },
+    { sql: "DELETE FROM nathan_admin_assurance WHERE user_id=?", params: [userId] }
   ];
   return [
     ...revoke,
     { sql: "INSERT INTO nathan_operator_owner_claim(user_id, email, seed, audit_id) VALUES (?, ?, ?, ?)", params: [userId, email, seed, uuid()] },
     ...revoke,
+    { sql: "INSERT INTO nathan_enrollment_codes(user_id, code_digest, issued_by, created_at, expires_at) VALUES (?, ?, ?, unixepoch(), unixepoch() + ?) " +
+        "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest, issued_by=excluded.issued_by, created_at=excluded.created_at, " +
+        "expires_at=excluded.expires_at, used_at=NULL, session_id=NULL, failed_attempts=0",
+      params: [userId, codeDigest, seed, codeSeconds] },
     { sql: "INSERT INTO nathan_security_audit(id, actor, action, target, outcome) VALUES (?, ?, 'owner_promotion_sessions_revoked', ?, 'succeeded')",
+      params: [uuid(), seed, userId] },
+    { sql: "INSERT INTO nathan_security_audit(id, actor, action, target, outcome) VALUES (?, ?, 'owner_promotion_factors_cleared', ?, 'succeeded')",
+      params: [uuid(), seed, userId] },
+    { sql: "INSERT INTO nathan_security_audit(id, actor, action, target, outcome) VALUES (?, ?, 'admin_enrollment_code', ?, 'issued')",
       params: [uuid(), seed, userId] }
   ];
 }

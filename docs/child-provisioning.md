@@ -53,11 +53,19 @@ node scripts/nathan.mjs child verify $H
 # 5. The owner signs in at https://id.fab.forgegraf.com/sign-in with the reserved, verified address.
 #    Configure the child's upstream first: gmacko through NATH-51 once it lands, or a child-specific
 #    Google/GitHub client delivered by Llavero (as for NATH-55).
-#    If the account is linked to the parent ("Sign in with gmacko", provider nathan) at all, even
-#    alongside Google or a password, the owner first enrolls a passkey or authenticator app at /security.
-#    Then bind the reserved owner (see "Owner promotion" below):
+#    The owner doesn't need a factor yet: promotion deletes every factor the account holds anyway.
+#    Promote lists the account's sign-in methods, authenticators and sessions (marking sessions the
+#    parent created, migration 0039), and for an account linked to the parent asks to type
+#    PROMOTE <email>. A parent session you don't recognise means the parent may be compromised: stop.
+#    Then bind the reserved owner (see "Owner promotion" below). Needs migrations 0040 and 0041 on the child:
 node scripts/nathan.mjs child promote $H --apply
-#    Every session was signed out. The owner signs in again, completes /security and verifies for Studio.
+#    Promotion deletes every passkey and authenticator app, revokes every session and prints a one-time
+#    enrollment code (30 minutes, single use) in your terminal only. Hand it to the owner yourself.
+#    The owner signs in again (through the parent is fine), enters the code on /security and, in that
+#    same session, enrolls their first passkey or authenticator app. Without the code no session, the
+#    parent's included, can enroll it. Then they sign in with that factor and complete Studio
+#    verification. Adding or removing factors later needs step-up with an existing one. If the code
+#    expires, run child promote again (it wipes and issues a new one).
 
 # 6. Record the child in the parent's fleet registry (needs migration 0036 on the parent).
 node scripts/nathan.mjs child register $H            # proposal
@@ -68,16 +76,20 @@ node scripts/nathan.mjs child register $H --apply    # writes the row and its au
 
 ### Owner promotion
 
+The flow is: provision → configure the upstream → the owner signs in → `child promote` (deletes factors, revokes sessions, prints the code) → the owner signs in again → enters the code on /security and enrolls the first factor → Studio verification.
+
 `child promote` binds the reserved owner. Before it changes anything, it prints the account:
 
 - every linked sign-in method, with the time it was linked;
 - every passkey: name, created time, AAGUID, device type and whether it is backed up;
 - every verified authenticator app (Better Auth records no creation time for these);
-- every active session: created and expiry time, IP address and user agent. Nathan does not record which sign-in method created a session, so none is marked as coming from the parent.
+- every active session: created and expiry time, IP address and user agent. When the child has migration 0039, sessions that "Sign in with Nathan" created are marked `PARENT SESSION`; on an older child the listing says it can't tell.
 
-If the account is linked to the parent (`nathan`), promote treats the parent as able to sign in as the owner. That holds even when the owner signed up with Google or a password, because implicit linking attaches a verified parent email to the existing user. Without a passkey or verified authenticator app, promote refuses. Otherwise the operator types `PROMOTE <email>`, and should do so only after recognising every authenticator and session listed. Accounts linked only to the child's own methods get the ordinary yes/no.
+If the account is linked to the parent (`nathan`), promote treats the parent as able to sign in as the owner. That holds even when the owner signed up with Google or a password, because implicit linking attaches a verified parent email to the existing user. The operator then types `PROMOTE <email>`. Accounts linked only to the child's own methods get the ordinary yes/no. The listing is for spotting an intrusion. It is no longer what decides which factor the owner keeps: a compromised parent could have signed in as the pending owner, deleted the owner's passkey (`/passkey/delete-passkey`) or authenticator app (`/two-factor/disable`), enrolled its own with a plausible self-reported AAGUID and signed out, and a factor enrolled between the listing and the batch would never be shown (NATH-51 review B1). So **no factor survives promotion**: the operator vouches for the owner's first factor, not the parent.
 
-Promotion runs as one D1 batch. It revokes every session and OAuth token of the user, lets the 0030 trigger bind and audit the owner (`admin_bootstrap`), revokes everything again, and audits the revocation (`owner_promotion_sessions_revoked`). The order is safe even if the batch were not atomic. No session that existed before or during promotion survives, so any session the parent held is gone. Once the owner has an authenticator, a later parent session cannot enroll the first one. The server-side refusal of first-factor enrollment from a parent session comes with NATH-51 (#27).
+Promotion runs as one D1 batch. It revokes every session and OAuth token of the user and deletes every passkey, authenticator app (with its backup codes) and administrator assurance row; lets the 0030 trigger bind and audit the owner (`admin_bootstrap`); does all of that again (so nothing created during the batch survives); issues the one-time enrollment code; and audits `owner_promotion_sessions_revoked`, `owner_promotion_factors_cleared` and `admin_enrollment_code` / `issued`. The order is safe even if the batch were not atomic: a failed claim leaves a signed-out account without factors. Promote refuses to run on a child without migrations 0040 (`nathan_enrollment_codes`) and 0041 (the triggers that refuse a factor while the code is unredeemed, so a registration in flight when the batch commits can't land after it).
+
+**The enrollment code.** 25 Crockford base32 characters (125 random bits), shown as `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`, valid 30 minutes and once. D1 stores only its SHA-256 digest, bound to the owner's user id, with created, expiry and used timestamps (migration 0040). The CLI prints it once in the operator's terminal; it is never logged or written to an audit row. The owner signs in, opens `/security`, enters it under **Enrollment code** (`POST /security/api/enrollment-code`, same-origin only, not from an email-code session) and then enrolls the first passkey or authenticator app **in that same session**, within 30 minutes. Redemption consumes the code atomically and binds it to that session; every other session of the account, the parent's or a local one, still gets `ENROLLMENT_CODE_REQUIRED`. Wrong, expired, used or voided codes fail closed; each attempt is audited (`admin_enrollment_code`: `failed`, `succeeded`, `refused_rate_limited`, …), five attempts a minute are allowed per user, and five wrong codes void the outstanding one. Running `child promote` again issues a new code (and wipes again). On a shared issuer whose policy protects the last administrator passkey, a repeat promotion of an owner who still has a passkey is refused by that trigger. Remove it with a fresh passkey verification first.
 
 ### Group A targets
 
@@ -124,6 +136,6 @@ Deploy the app with the provider configured, then enable the client: Studio → 
 
 ## What still depends on other work
 
-- **Child sign-in through the parent** (one gmacko passkey everywhere) is NATH-51, PR #27. Until it lands, a child's owner signs in with a child-specific provider.
+- **Child sign-in through the parent** (one gmacko passkey everywhere) is NATH-51, PR #27. Until it lands, a child's owner signs in with a child-specific provider. Even then the child's administrators enroll their own factors on the child, with the operator's enrollment code for the first one.
 - **Owned enrollment without a pasted code** (owner decision, 2026-11-29) builds on the private `NATHAN_FLEET_PARENT_SERVICE` binding (`--bind-parent`) and this registry. Until then the invitation and consent flow of PRs #44/#45 applies.
 - The parent must run migration 0036 before `child register`.

@@ -24,7 +24,7 @@ interface ProviderField {
   hint?: string; multiline?: boolean; file?: string;
 }
 interface Provider {
-  id: string; name: string; consoleUrl: string; steps: string[]; gotchas: string[]; emailTrust: string; fields: ProviderField[];
+  id: string; name: string; consoleUrl: string | null; consoleHint: string | null; steps: string[]; gotchas: string[]; emailTrust: string; fields: ProviderField[];
 }
 interface Option { id: string; name: string }
 interface JobStep { stage: string; status: string }
@@ -290,7 +290,9 @@ export function InstallerWizard({ initialHostname = "", initialProvider }: Insta
             <strong>Provider console guide</strong>
             <ol className="nathan-list">{provider.steps.map(s => <li key={s}>{s}</li>)}</ol>
             <p className="nathan-text">
-              <a className="nathan-link" href={provider.consoleUrl} target="_blank" rel="noopener noreferrer">{"Open the " + provider.name + " developer console"}</a>
+              {provider.consoleUrl
+                ? <a className="nathan-link" href={provider.consoleUrl} target="_blank" rel="noopener noreferrer">{"Open the " + provider.name + " developer console"}</a>
+                : provider.consoleHint}
             </p>
             <p className="nathan-text">Authorized redirect URI:</p>
             <pre className="nathan-pre" data-nathan-callback="">{callback}</pre>
