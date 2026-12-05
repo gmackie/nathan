@@ -51,17 +51,17 @@ async function reviewLogin(clientId, email, code, { expires = "+86400", revoked 
     "VALUES (?,?,?,'test',unixepoch()-10,unixepoch()" + expires + ",?)", clientId, email, await reviewCodeHash(clientId, email, code), revoked);
 }
 
-function authorization(client, redirect) {
+function authorization(client, redirect, scope = "openid email") {
   const verifier = randomKey(), state = randomKey(), nonce = randomKey();
   const params = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: redirect,
-    scope: "openid email", state, nonce, resource: RESOURCE,
+    scope, state, nonce, resource: RESOURCE,
     code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
   return { params, verifier, state, nonce };
 }
 /** Start a hosted OIDC sign-in for the client and request the email code; returns the flow.
  * An ineligible address gets the same neutral reply and a published challenge but no mail. */
-async function begin(client, redirect, email, { expectMail = true } = {}) {
-  const flow = authorization(client, redirect);
+async function begin(client, redirect, email, { expectMail = true, scope } = {}) {
+  const flow = authorization(client, redirect, scope);
   const start = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + flow.params, { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate" } });
   const login = new URL(start.headers.get("location") ?? (await start.json()).url, ORIGIN);
   const hosted = await (await mf.dispatchFetch(login.href)).text();
@@ -103,7 +103,7 @@ async function tokensFor(flow, response) {
   assert.equal(exchanged.status, 200, await exchanged.clone().text());
   const tokens = await exchanged.json();
   const keys = createLocalJWKSet(await (await mf.dispatchFetch(ISSUER + "/jwks")).json());
-  return { session, id: (await jwtVerify(tokens.id_token, keys, { issuer: ISSUER, audience: flow.client.client_id })).payload,
+  return { session, tokens, id: (await jwtVerify(tokens.id_token, keys, { issuer: ISSUER, audience: flow.client.client_id })).payload,
     access: (await jwtVerify(tokens.access_token, keys, { issuer: ISSUER, audience: RESOURCE })).payload };
 }
 const audits = (action, outcome) => all("SELECT actor,target,outcome FROM nathan_security_audit WHERE action=? AND outcome=?", action, outcome);
@@ -234,6 +234,55 @@ test("owner, operator, administrator, banned and unprovisioned accounts are refu
     await sql("UPDATE nathan_bootstrap_status SET admin_email=?, admin_user_id=? WHERE id='primary'", owner.admin_email, owner.admin_user_id);
   }
   assert.equal((await audits("review_code_sign_in", "refused_ineligible")).length, before + cases.length);
+});
+
+const refresh = (client, token) => mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({ grant_type: "refresh_token", client_id: client.client_id, refresh_token: token, resource: RESOURCE }) });
+
+test("a review session authorizes, consents and refreshes only for its own client, and only while its login is active", async () => {
+  const email = "sso@review.test", code = newCode();
+  await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email, { scope: "openid email offline_access" });
+  const { session, tokens } = await tokensFor(flow, await submit(flow, code));
+  assert.ok(tokens.refresh_token);
+  for (const [client, redirect] of [[driver, DRIVER], [web, WEB]]) {
+    const other = authorization(client, redirect);
+    const r = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + other.params,
+      { redirect: "manual", headers: { Accept: "text/html", "Sec-Fetch-Mode": "navigate", Cookie: session } });
+    assert.equal(r.status, 403, client.client_id);
+    assert.ok(!/[?&]code=/.test(r.headers.get("location") ?? ""), "no authorization code for " + client.client_id);
+    const consent = await post("/api/auth/oauth2/consent", { accept: true, oauth_query: other.params.toString() }, session);
+    assert.equal(consent.status, 403, client.client_id);
+  }
+  // The issuing client keeps working while the review login is active.
+  const renewed = await refresh(parent, tokens.refresh_token);
+  assert.equal(renewed.status, 200, await renewed.clone().text());
+  // Revoking or expiring the login stops refresh even before its sessions are cleaned up.
+  await sql("UPDATE nathan_review_logins SET revoked_at=unixepoch() WHERE client_id=? AND email=?", parent.client_id, email);
+  const refused = await refresh(parent, (await renewed.json()).refresh_token);
+  assert.notEqual(refused.status, 200);
+  assert.equal((await refused.json()).error, "invalid_grant");
+});
+
+test("a review session cannot manage credentials, and an account with a passkey is not eligible", async () => {
+  const email = "creds@review.test", code = newCode();
+  const subject = await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const flow = await begin(parent, PARENT, email);
+  const { session } = await tokensFor(flow, await submit(flow, code));
+  assert.equal((await mf.dispatchFetch(ISSUER + "/passkey/generate-register-options", { headers: { Cookie: session } })).status, 403);
+  assert.equal((await post("/api/auth/two-factor/enable", { method: "totp" }, session)).status, 403);
+  assert.equal(await one("SELECT 1 FROM twoFactor WHERE userId=?", subject), null);
+  assert.equal(await one("SELECT 1 FROM passkey WHERE userId=?", subject), null);
+
+  const keyed = "passkey@review.test", keyedCode = newCode();
+  const keyedId = await reviewer(keyed);
+  await reviewLogin(parent.client_id, keyed, keyedCode);
+  await sql('INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES (?,?,?,?,0,\'singleDevice\',0)', "pk-" + keyedId, "key", keyedId, "cred-" + keyedId);
+  const keyedFlow = await begin(parent, PARENT, keyed);
+  await refusedLike(await submit(keyedFlow, keyedCode));
+  assert.equal(await one("SELECT 1 FROM nathan_email_otp_sessions WHERE user_id=?", keyedId), null);
 });
 
 test("expired and revoked review logins are refused", async () => {

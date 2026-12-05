@@ -24,11 +24,24 @@ export async function reviewSubject(env: AuthEnv, clientId: string, email: strin
     "JOIN nathan_review_logins r ON r.client_id=c.clientId AND r.email=u.email AND r.revoked_at IS NULL AND r.expires_at>unixepoch() " +
     "WHERE u.id=? AND u.email=? AND u.emailVerified=1 AND COALESCE(u.role,'user')='user' AND COALESCE(u.banned,0)=0 " +
     "AND COALESCE(u.twoFactorEnabled,0)=0 AND NOT EXISTS(SELECT 1 FROM twoFactor WHERE userId=u.id) " +
+    "AND NOT EXISTS(SELECT 1 FROM passkey WHERE userId=u.id) " +
     "AND EXISTS(SELECT 1 FROM nathan_active_app_provisions WHERE user_id=u.id) " +
     "AND NOT EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=u.id OR email=u.email COLLATE NOCASE) " +
     "AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE admin_user_id=u.id OR admin_email=u.email COLLATE NOCASE)")
     .bind(clientId, target.subject_id, email).first<{ id: string }>();
   return row?.id ?? null;
+}
+
+/**
+ * The client a session completed with a review code is bound to, or null for any other session.
+ * A review session may authorize, consent to and receive tokens for that one client only, and may
+ * never manage credentials. A missing client yields "", which matches no request.
+ */
+export async function reviewSessionClient(env: AuthEnv, sessionId: string | null | undefined) {
+  if (!sessionId) return null;
+  const row = await env.DB.prepare("SELECT review_client_id FROM nathan_email_otp_sessions WHERE session_id=? AND method='review_code'")
+    .bind(sessionId).first<{ review_client_id: string | null }>();
+  return row ? row.review_client_id ?? "" : null;
 }
 
 /**

@@ -25,6 +25,7 @@ import { admissionBeforeEmailVerification, withInviteeSupersession } from "./adm
 
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
 import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
+import { reviewSessionClient } from "./review-login";
 
 const ADMIN_CREDENTIAL_PATHS = new Set(["/passkey/generate-register-options", "/passkey/verify-registration", "/passkey/delete-passkey",
   "/set-password", "/change-password", "/change-email", "/link-social", "/unlink-account", "/delete-user"]);
@@ -75,10 +76,34 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        // A session completed with an App Review code is bound to its one native client. It never
+        // authorizes or consents for another client, which would turn the code into general SSO.
+        if (ctx.path === "/oauth2/authorize" || ctx.path === "/oauth2/consent") {
+          const current = await getSessionFromCtx(ctx);
+          const bound = await reviewSessionClient(env, current?.session?.id);
+          if (bound !== null) {
+            // Every client_id the request carries must name the bound client: the query, a POST
+            // body, a signed oauth_query, or Better Auth's OAuth state when it resumes after sign-in.
+            const ids = (value: unknown) => (Array.isArray(value) ? value : [value]).filter(id => id !== undefined && id !== null).map(String);
+            const signed = typeof ctx.body?.oauth_query === "string" ? new URLSearchParams(ctx.body.oauth_query).getAll("client_id") : [];
+            let requested = [...ids(ctx.query?.client_id), ...ids(ctx.body?.client_id), ...signed];
+            if (!requested.length) {
+              const resumed = (await getOAuthState())?.query;
+              requested = new URLSearchParams(typeof resumed === "string" ? resumed : "").getAll("client_id");
+            }
+            if (!requested.length || requested.some(id => id !== bound))
+              throw new APIError("FORBIDDEN", { error: "access_denied",
+                error_description: "This App Review sign-in only works in the app it was issued for. Sign out to use another account." });
+          }
+        }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
         if (ctx.path.startsWith("/two-factor/") || ADMIN_CREDENTIAL_PATHS.has(ctx.path)) {
           const current = await getSessionFromCtx(ctx);
+          // An App Review code is a shared standing credential: its session never enrolls, removes
+          // or changes a credential, whatever the account's role.
+          if (await reviewSessionClient(env, current?.session?.id) !== null)
+            throw new APIError("FORBIDDEN", { message: "An App Review sign-in cannot manage credentials." });
           if (current?.user && "role" in current.user && current.user.role === "admin" &&
               (await isEmailSession(env.DB, current.session.id) ||
                 ((operator || allowsAdminTotp(env)) && !await mayEnrollManagementFactor(env, current.user.id, current.session.id, ctx.path))))
