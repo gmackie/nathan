@@ -18,8 +18,10 @@ const unavailable = () => rejected("The invitation could not be verified. Check 
 export type EnrollmentOffer = z.infer<typeof offer>;
 
 /** Only the named service binding exposes this proof. Its caller supplies no URL or signing payload.
- * Every call is audited (actor `fleet-child:<bound child issuer>`, target the invitation id, outcome);
- * the audit never records the invitation code, nonce or any key material. No proof leaves unaudited. */
+ * Every call is rate limited per bound child first (30 a minute), then audited (actor
+ * `fleet-child:<bound child issuer>`, target the invitation id, outcome). Over the limit, only the
+ * first refusal in each window is audited, so a bound child cannot grow the audit table without limit.
+ * The audit never records the invitation code, nonce or any key material. No proof leaves unaudited. */
 export async function proveInvitation(env: AuthEnv, boundChild: string | undefined, input: unknown): Promise<ParentProof | null> {
   const actor = "fleet-child:" + (typeof boundChild === "string" && boundChild ? boundChild.slice(0, 512) : "unbound");
   const parsed = challengeInput.safeParse(input);
@@ -28,12 +30,18 @@ export async function proveInvitation(env: AuthEnv, boundChild: string | undefin
     try { await audit(env, actor, "fleet_invitation_proof", target, outcome); } catch { /* Refusing regardless. */ }
     return null;
   };
+  // Rate limit before any audited refusal. Fail closed when the limiter itself fails.
+  try {
+    if (!await allowRequests(env, "fleet-invitation-proof", actor, 30)) {
+      if (await allowRequests(env, "fleet-invitation-proof-limited", actor, 1)) return refuse("rate_limited");
+      return null;
+    }
+  } catch { return null; }
   if (env.NATHAN_INSTALL_ACTIVE === "false" || env.NATHAN_FLEET_PARENT !== "true" || !env.NATHAN_CONFIG_KEY) return refuse("unavailable");
   if (!parsed.success) return refuse("invalid_request");
   try {
     const { offer: proposed, nonce } = parsed.data;
     if (proposed.parentIssuer !== fleetIssuer(env) || proposed.childIssuer !== boundChild) return refuse("issuer_mismatch");
-    if (!await allowRequests(env, "fleet-invitation-proof", proposed.childIssuer, 30)) return refuse("rate_limited");
     const row = await env.DB.prepare(`SELECT public_jwk,sealed_private_key,expires_at FROM nathan_fleet_invitations
       WHERE id=? AND parent_issuer=? AND child_issuer=? AND fingerprint=? AND code_digest=? AND expires_at=? AND expires_at>unixepoch() AND closed_at IS NULL`)
       .bind(proposed.id, proposed.parentIssuer, proposed.childIssuer, proposed.fingerprint, await invitationDigest(proposed.code), proposed.expiresAt)
