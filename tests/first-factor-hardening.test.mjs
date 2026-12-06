@@ -291,6 +291,16 @@ test("SF-1 B: a code row left over from before this fix is cleared by a grant th
   assert.ok(codeRow(t, "u-other"));
 });
 
+test("PR #60 review: a grant the policy refuses leaves a stale code row in place", async () => {
+  const t = setup();
+  Object.assign(t.env, { NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp" });
+  t.run("INSERT INTO nathan_security_overrides(id,require_recent_admin_passkey,protect_last_passkey,modified_by) VALUES ('primary',1,0,'test') " +
+    "ON CONFLICT(id) DO UPDATE SET require_recent_admin_passkey=1");
+  await issue(t, "u-plain"); // stale, unredeemed; u-plain has no passkey, so the policy refuses the grant
+  await assert.rejects(grantAdmin(t.env, grantInput, "u-admin"), /required passkey enrollment/);
+  assert.ok(codeRow(t, "u-plain"), "the refused grant didn't delete the code");
+});
+
 test("SF-1: a 0041 abort through Better Auth's D1 binding is a 403 ENROLLMENT_CODE_REQUIRED; other errors pass through", async () => {
   const t = setup();
   const db = enrollmentGuardedD1(t.env.DB);
@@ -308,4 +318,9 @@ test("SF-1: a 0041 abort through Better Auth's D1 binding is a 403 ENROLLMENT_CO
   await db.batch([db.prepare('UPDATE "user" SET name=? WHERE id=?').bind("Other", "u-other")]);
   assert.equal((await db.prepare("SELECT name FROM user WHERE id='u-other'").first()).name, "Other");
   for (const key of ["batch", "exec", "prepare"]) assert.equal(key in db, key in t.env.DB, "Better Auth detects D1 by these: " + key);
+  // Only 0041's exact abort is translated: another error that mentions the code passes through.
+  t.run("CREATE TABLE probe(x)");
+  t.run("CREATE TRIGGER probe_abort BEFORE INSERT ON probe BEGIN SELECT RAISE(ABORT, 'ENROLLMENT_CODE_REQUIRED is mentioned here'); END");
+  await assert.rejects(db.prepare("INSERT INTO probe(x) VALUES (1)").run(),
+    e => !refusal(e) && /mentioned here/.test(e.message));
 });

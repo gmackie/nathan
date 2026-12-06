@@ -11,7 +11,8 @@ import { APIError } from "better-auth/api";
  */
 export const ENROLLMENT_CODE_REQUIRED_MESSAGE =
   "Enter the one-time enrollment code from your operator on this page before adding your first passkey or authenticator app.";
-const TRIGGER_ABORT = /ENROLLMENT_CODE_REQUIRED/;
+// The exact RAISE text in migration 0041, so no other error that happens to mention the code is translated.
+const TRIGGER_ABORT = /\bENROLLMENT_CODE_REQUIRED: redeem the operator enrollment code before enrolling a first factor\b/;
 
 export function enrollmentCodeRefusal() {
   return new APIError("FORBIDDEN", { code: "ENROLLMENT_CODE_REQUIRED", message: ENROLLMENT_CODE_REQUIRED_MESSAGE });

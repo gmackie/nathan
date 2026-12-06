@@ -14,7 +14,7 @@ const manifest = {
 
 /** A small stateful Cloudflare API fake. */
 const fresh = () => ({ databases: [], creates: 0, loseCreateResponse: false, rejectCreate: false, schemaObjects: 0,
-  onList: null, manifestGate: null, manifestFetches: 0, query: null, statements: [], secrets: null, secretReads: [] });
+  onList: null, manifestGate: null, manifestFetches: 0, query: null, statements: [], secrets: null, secretRows: undefined, secretReads: [] });
 const cf = fresh();
 beforeEach(() => Object.assign(cf, fresh()));
 const ok = result => Response.json({ success: true, result });
@@ -49,7 +49,7 @@ async function cloudflare(request) {
   if (secrets && request.method === "GET") {
     cf.secretReads.push(secrets[1]);
     if (!Array.isArray(cf.secrets)) return Response.json({ success: false, errors: [{ message: "forbidden" }] }, { status: 403 });
-    return ok(cf.secrets.map(name => ({ name, type: "secret_text" })));
+    return ok(cf.secretRows ?? cf.secrets.map(name => ({ name, type: "secret_text" })));
   }
   if (/\/d1\/database\/[a-f0-9-]{36}\/query$/.test(path)) {
     if (cf.query) {
@@ -241,6 +241,19 @@ test("SF-2: the bootstrap stage fails closed when the Worker's secret names can'
   assert.equal(response.status, 409);
   assert.match((await response.json()).error, /can't read the identity Worker's secret names/);
   assert.equal(promoted(), false);
+});
+
+test("PR #60 review: secret rows without a string name fail closed instead of passing the check", async () => {
+  for (const rows of [[{ secret_name: "NATHAN_PROVIDER_NATHAN" }], [null], [{ name: 7 }]]) {
+    const id = await atBootstrap();
+    cf.query = bootstrapDatabase();
+    cf.secrets = [];
+    cf.secretRows = rows;
+    const response = await post("/api/install/advance", { id });
+    assert.equal(response.status, 409, JSON.stringify(rows));
+    assert.match((await response.json()).error, /can't read the identity Worker's secret names/);
+    assert.equal(promoted(), false);
+  }
 });
 
 test("SF-2: without the secret, the link or the D1 row, the bootstrap stage binds the owner as before", async () => {

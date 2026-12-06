@@ -360,12 +360,7 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
         "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,issued_by=excluded.issued_by,created_at=excluded.created_at,"+
         "expires_at=excluded.expires_at,used_at=NULL,session_id=NULL,failed_attempts=0"
       ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,id,email)
-    ] : [
-      // Re-review SF-1: no code is due (the upstream can't reach this account), so a stale unredeemed code
-      // row, left from a grant while the upstream was configured, must not keep the first-factor gate at
-      // code_required while migration 0041 refuses every factor insert.
-      env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=? AND "+eligible).bind(id,id,email)
-    ];
+    ] : [];
     const [grant] = (await env.DB.batch([
       ...wipe,
       env.DB.prepare(
@@ -385,7 +380,13 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
         'UPDATE "oauthRefreshToken" SET revoked=? WHERE "userId"=? AND revoked IS NULL']
         .map(sql=>env.DB.prepare(sql+" AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(new Date().toISOString(),id,id)),
       env.DB.prepare('DELETE FROM "session" WHERE "userId"=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)').bind(id,id),
-      env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)
+      env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id),
+      // Re-review SF-1: no code is due (the upstream can't reach this account), so a stale unredeemed code
+      // row, left from a grant while the upstream was configured, must not keep the first-factor gate at
+      // code_required while migration 0041 refuses every factor insert. After the grant, and only once it
+      // is active, so a refused grant leaves the code (and the gate) as they were.
+      ...(digest ? [] : [env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=? AND "+
+        "EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)])
     ]).catch((e:unknown)=>{
       // A grant that became active between the check above and this batch.
       if (/last administrator passkey/.test(String((e as Error)?.message))) throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);

@@ -151,6 +151,8 @@ async function workerHasUpstreamSecret(api:Api,job:InstallJob):Promise<boolean>{
     const rows=await api<Array<{name?:unknown}>>("/accounts/"+sqlId(job.account_id)+"/workers/scripts/"+sqlId(job.worker_name)+"/secrets");
     if(!Array.isArray(rows))throw Error("unexpected");
     names=rows.map(row=>row?.name);
+    // PR #60 review: a row without a string name means an unexpected response shape. Fail closed.
+    if(!names.every(name=>typeof name==="string"))throw Error("unexpected");
   }catch{
     throw Error("The installer can't read the identity Worker's secret names to check for the Nathan upstream, so it won't bind "+
       "the first administrator yet. Retry this step.");
