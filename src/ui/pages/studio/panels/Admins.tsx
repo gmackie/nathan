@@ -5,14 +5,14 @@ import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import { DataTable, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, TextField, useAction, useFields, useLoad, when } from "../kit.tsx";
 
-export function Admins() {
+export function Admins({ classCheck }: { classCheck?: boolean }) {
   const admins = useLoad(() => apiGet("/admins"));
   const action = useAction();
   const f = useFields({ email: "", id: "" });
   const grant = () => {
     const email = f.values.email.trim().toLowerCase();
     return action.run(confirm => apiPost("/admins/grant", { email, confirm }),
-      { confirm: confirmations.admins.grant(email), message: "Administrator granted", secret: (r: any) => Boolean(r?.enrollmentCode), after: () => { void admins.reload(); } });
+      { confirm: confirmations.admins.grant(email, classCheck), message: "Administrator granted", secret: (r: any) => Boolean(r?.enrollmentCode), after: () => { void admins.reload(); } });
   };
   const revoke = (id: string) => action.run(confirm => apiPost("/admins/revoke", { id, confirm }),
     { confirm: confirmations.admins.revoke(id), message: "Administrator revoked", after: () => { void admins.reload(); } });

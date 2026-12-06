@@ -50,6 +50,7 @@ export interface StudioAppProps {
   issuerOrigin: string;
   fleet?: boolean;
   fleetChild?: boolean;
+  classCheck?: boolean;
 }
 
 type IconType = ComponentType<{ className?: string }>;
@@ -62,7 +63,7 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} origin={p.issuerOrigin} /> },
     { id: "parent-link", label: "Parent connection", icon: ic(Buildings), render: () => <ChildConsent /> },
     { id: "fleet", label: "Fleet enrollment", icon: ic(Buildings), render: () => <Fleet /> },
-    { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: () => <Admins /> },
+    { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: p => <Admins classCheck={p.classCheck} /> },
     { id: "audit", label: "Audit log", icon: ic(ClipboardText), render: () => <Audit /> }
   ] },
   { group: "Applications", panels: [
@@ -94,7 +95,7 @@ export function panelFromHash(hash: string): string | null {
   return m && PANELS.has(m[1]) ? m[1] : null;
 }
 
-export function StudioApp({ email, issuerOrigin, fleet = false, fleetChild = false }: StudioAppProps) {
+export function StudioApp({ email, issuerOrigin, fleet = false, fleetChild = false, classCheck }: StudioAppProps) {
   const [panel, setPanel] = useState(DEFAULT_PANEL);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -134,6 +135,7 @@ export function StudioApp({ email, issuerOrigin, fleet = false, fleetChild = fal
             ))}
           </Sidebar.Content>
           <Sidebar.Footer>
+            <LinkButton href="/studio/users" variant="secondary" size="sm">Manage users</LinkButton>
             <LinkButton href="/security" variant="ghost" size="sm">My security</LinkButton>
             <LinkButton href="/sign-in" variant="ghost" size="sm">Switch identity</LinkButton>
           </Sidebar.Footer>
@@ -148,7 +150,7 @@ export function StudioApp({ email, issuerOrigin, fleet = false, fleetChild = fal
             <Banner variant="alert" icon={<Info size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />} title="Account admission changed"
               description={notice} action={<LinkButton href="#/admission" variant="secondary" size="sm">Choose the admission mode</LinkButton>} />
           ) : null}
-          {current.render({ email, issuerOrigin, refreshNotice })}
+          {current.render({ email, issuerOrigin, classCheck, refreshNotice })}
         </main>
       </Sidebar.Provider>
     </ConfirmProvider>

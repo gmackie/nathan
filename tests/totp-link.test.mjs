@@ -17,6 +17,13 @@ const { securityPage } = await import(pathToFileURL(bundle).href + "?" + Date.no
 
 const uri = "otpauth://totp/gmacko:owner%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=gmacko&digits=6&period=30";
 
+test("management security renders operator recovery and a fresh sign-in for passkey enrollment before status loads", async () => {
+  const html = await securityPage("owner@example.com", true).text();
+  assert.ok(html.includes("Cloudflare account operator for recovery"));
+  assert.ok(html.includes("Sign in again to add a passkey"));
+  assert.ok(!html.includes("store backup codes") && !html.includes('id="recovery-codes"') && !html.includes("Copy recovery codes"));
+});
+
 test("authenticatorLink passes a TOTP otpauth URI through unchanged", () => {
   assert.equal(authenticatorLink(uri), uri);
 });
@@ -62,6 +69,7 @@ test("the security island takes the link's href only from authenticatorLink()", 
   assert.ok(link, "the link is a Kumo LinkButton");
   assert.match(link[0], /href=\{openHref \?\? undefined\}/, "its href is the guard's result, nothing else");
   assert.equal((panel.match(/href=\{/g) || []).length, 1, "only the guarded authenticator link has a dynamic href");
+  assert.match(panel, /href="\/studio\/users"/);
   assert.match(panel, /href="\/studio"/);
   // The guard itself reaches the island bundle unchanged.
   const manifest = JSON.parse(readFileSync("src/ui/generated/ui-manifest.json", "utf8"));

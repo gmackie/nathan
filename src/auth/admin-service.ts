@@ -2,6 +2,7 @@ import { resolveAppearance } from "../ui/appearance.ts";
 import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../shared/enrollment-code.mjs";
 import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import { allowsAdminTotp, managementEmail, type AuthEnv } from "./env.ts";
+import { userBanned } from "../shared/token-claims.mjs";
 
 export type AdminActor = { id:string; email:string; role:"admin"; emailVerified:true };
 export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
@@ -10,6 +11,9 @@ export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
   const emails=(env.NATHAN_ADMIN_EMAILS||"").split(",").map(e=>e.trim().toLowerCase()).filter(Boolean);
   return Boolean(u.emailVerified===true && u.role==="admin" && typeof u.id==="string"
     && typeof u.email==="string" && emails.includes(u.email.toLowerCase()));
+}
+function isManualAdmin(user: unknown, env: AuthEnv) {
+  return env.NATHAN_BOOTSTRAP_REQUIRED !== "true" && isAdminUser(user, env);
 }
 export async function audit(env:AuthEnv,actor:string,action:string,target:string,outcome:string) {
   await env.DB.prepare("INSERT INTO nathan_security_audit (id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
@@ -198,12 +202,25 @@ export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,
   return {clientId,disabled,note:"Existing bearer access tokens may remain valid until expiration; revoke tokens separately if required."};
 }
 
-/** Read-only administrative user directory. Never expose credentials or sessions. */
-export async function listUsers(env:AuthEnv) {
+export type DirectoryUser = {id:string;name:string;email:string;emailVerified:number;role:string|null;banned:number|null;
+  banExpires:string|number|null;createdAt:string;owner:number;adminGrant:number;deprovisioned:number};
+
+/** Search the full directory, including accounts older than the recent-users list. */
+export async function listUsers(env:AuthEnv, query = "", offset = 0, limit = 100) {
   const rows=await env.DB.prepare(
-    'SELECT "id","name","email","emailVerified","role","banned","createdAt" FROM "user" ORDER BY "createdAt" DESC LIMIT 100'
-  ).all();
-  return rows.results;
+    `SELECT u.id,u.name,u.email,u.emailVerified,u.role,u.banned,u.banExpires,u.createdAt,
+      EXISTS(SELECT 1 FROM nathan_bootstrap_status b WHERE b.id='primary' AND b.admin_user_id=u.id) AS owner,
+      EXISTS(SELECT 1 FROM nathan_admin_grants g WHERE g.user_id=u.id AND g.email=lower(u.email) AND g.enabled=1) AS adminGrant,
+      EXISTS(SELECT 1 FROM nathan_scim_users d WHERE d.user_id=u.id AND d.link_state='deprovisioned' AND d.override_cause IS NULL) AS deprovisioned
+     FROM "user" u WHERE ?1='' OR instr(lower(u.email),lower(?1))>0 OR instr(lower(u.name),lower(?1))>0
+     ORDER BY u.createdAt DESC,u.id LIMIT ?2 OFFSET ?3`
+  ).bind(query,limit,offset).all<DirectoryUser>();
+  return rows.results.map(({banExpires,...u}) => {
+    const blocked = userBanned({...u,banExpires});
+    const administrator = !blocked && !u.deprovisioned && u.emailVerified === 1 && u.role === "admin" &&
+      (u.adminGrant === 1 || isManualAdmin({...u,emailVerified:true},env));
+    return {...u,blocked,administrator};
+  });
 }
 
 function validatedProviderId(value:any):string{
@@ -261,8 +278,8 @@ export async function verifyEnterpriseDomain(auth:any,env:AuthEnv,headers:Header
  * require a verified account, an admin role and an explicit current D1 grant.
  */
 export async function isBootstrapOwner(user:unknown,env:AuthEnv):Promise<boolean>{
+  if(env.NATHAN_BOOTSTRAP_REQUIRED!=="true")return isManualAdmin(user,env);
   if(!isAdminUser(user,env))return false;
-  if(env.NATHAN_BOOTSTRAP_REQUIRED!=="true")return true;
   const u=user as AdminActor;
   const row=await env.DB.prepare(
     "SELECT admin_user_id,admin_email,state FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
@@ -318,11 +335,13 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
   if(input?.confirm!=="CONFIRM GRANT ADMIN "+email)
     throw Error("Explicit admin grant confirmation required");
   const users=await env.DB.prepare(
-    'SELECT "id" AS id,"emailVerified" AS verified,"banned" AS banned FROM "user" WHERE lower("email")=? LIMIT 2'
-  ).bind(email).all<{id:string;verified:number;banned:number}>();
-  if(users.results.length!==1||users.results[0].verified!==1||users.results[0].banned===1)
+    'SELECT id,emailVerified AS verified,banned,banExpires FROM "user" WHERE lower(email)=? LIMIT 2'
+  ).bind(email).all<{id:string;verified:number;banned:number|null;banExpires:string|number|null}>();
+  const [selected] = users.results;
+  if(users.results.length!==1 || selected.verified!==1 || userBanned(selected))
     throw Error("User must exist, have a verified email and not be suspended");
-  const id=users.results[0].id;
+  const id=selected.id;
+  if (input.id !== undefined && input.id !== id) throw Error("The selected account has changed");
   const original=await env.DB.prepare(
     "SELECT admin_user_id FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
   ).first<{admin_user_id:string|null}>();
@@ -346,32 +365,40 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
     // last-passkey trigger). Refuse it plainly; revoke and grant again to re-enroll them.
     if (reenroll && await env.DB.prepare("SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1 LIMIT 1").bind(id).first())
       throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
-    // Check policy and insert the grant atomically with respect to tightening or factor removal.
+    // Recheck the selected account and shared-issuer passkey policy in the same transaction as the grant.
     const sharedPolicy = Number(allowsAdminTotp(env));
-    const eligible = "EXISTS(SELECT 1 FROM user WHERE id=? AND lower(email)=? AND emailVerified=1 AND COALESCE(banned,0)=0)";
+    // Exactly the account conditions of the grant below (the selected, unchanged ban state included),
+    // so the factor wipe and the enrollment code land whenever the grant does. The grant also requires
+    // the stored code, so a re-enrollment grant can never land without them.
+    const account = "u.emailVerified=1 AND u.banned IS ? AND u.banExpires IS ? AND (SELECT count(*) FROM user WHERE lower(email)=lower(u.email))=1 "+
+      "AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id) "+
+      "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL)";
+    const eligible = "EXISTS(SELECT 1 FROM user u WHERE u.id=? AND lower(u.email)=? AND "+account+")";
+    const who = [id,email,selected.banned,selected.banExpires] as const;
     const wipe = digest ? [
       // Before the grant, so the last-passkey trigger (0028/0029) doesn't yet see an administrator.
-      env.DB.prepare('DELETE FROM "passkey" WHERE "userId"=? AND '+eligible).bind(id,id,email),
-      env.DB.prepare('DELETE FROM "twoFactor" WHERE "userId"=? AND '+eligible).bind(id,id,email),
-      env.DB.prepare('UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=? AND '+eligible).bind(id,id,email),
+      env.DB.prepare('DELETE FROM "passkey" WHERE "userId"=? AND '+eligible).bind(id,...who),
+      env.DB.prepare('DELETE FROM "twoFactor" WHERE "userId"=? AND '+eligible).bind(id,...who),
+      env.DB.prepare('UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=? AND '+eligible).bind(id,...who),
       env.DB.prepare(
         "INSERT INTO nathan_enrollment_codes(user_id,code_digest,issued_by,created_at,expires_at) "+
         "SELECT ?,?,?,unixepoch(),unixepoch()+? WHERE "+eligible+" "+
         "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,issued_by=excluded.issued_by,created_at=excluded.created_at,"+
         "expires_at=excluded.expires_at,used_at=NULL,session_id=NULL,failed_attempts=0"
-      ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,id,email)
+      ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,...who)
     ] : [];
     const [grant] = (await env.DB.batch([
       ...wipe,
-      env.DB.prepare(
-        "INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled) "+
-        "SELECT id,lower(email),?,1 FROM user WHERE id=? AND lower(email)=? AND emailVerified=1 AND COALESCE(banned,0)=0 "+
-        "AND (?=0 OR ?=1 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1) "+
-        "OR EXISTS(SELECT 1 FROM passkey WHERE userId=user.id)) "+
-        "ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch() "+
-        "RETURNING user_id"
-      ).bind(actor,id,email,sharedPolicy,Number(reenroll)),
+      env.DB.prepare(`INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled)
+        SELECT u.id,lower(u.email),?,1 FROM user u WHERE u.id=? AND lower(u.email)=? AND ${account}
+        AND (?=0 OR ?=1 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
+          OR EXISTS(SELECT 1 FROM passkey WHERE userId=u.id))
+        AND (? IS NULL OR EXISTS(SELECT 1 FROM nathan_enrollment_codes c WHERE c.user_id=u.id AND c.code_digest=? AND c.used_at IS NULL))
+        ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch()
+        RETURNING user_id`).bind(actor,...who,sharedPolicy,Number(reenroll),digest,digest),
       env.DB.prepare("UPDATE user SET role='admin' WHERE id=? AND changes()=1").bind(id),
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+        "SELECT ?,?,'admin_grant',?,'succeeded' WHERE changes()=1").bind(crypto.randomUUID(),actor,id),
       // A deletion started as an ordinary user must see last-key protection once promotion commits.
       env.DB.prepare("UPDATE nathan_security_overrides SET protect_last_passkey=1 WHERE id='primary' " +
         "AND ?=1 AND changes()=1 AND require_recent_admin_passkey=1 AND protect_last_passkey=0").bind(sharedPolicy),
@@ -393,7 +420,7 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
       throw e;
     })).slice(wipe.length);
     if (!grant.results.length) throw Error("Check the verified user and their required passkey enrollment");
-    await audit(env,actor,"admin_grant",id,"succeeded");
+    // The admin_grant success row is written in the grant's own transaction above.
     await audit(env,actor,"admin_grant_sessions_revoked",id,"succeeded");
     if (code) await audit(env,actor,"admin_enrollment_code",id,"issued");
     return {id,email,enabled:true,
@@ -418,12 +445,13 @@ export async function revokeAdminGrant(env:AuthEnv,input:any,actor:string){
     .bind(id).first<{enabled:number}>();
   if(!grant||grant.enabled!==1)throw Error("Active admin grant not found");
   await env.DB.batch([
-    env.DB.prepare("UPDATE nathan_admin_grants SET enabled=0,updated_at=unixepoch() WHERE user_id=?")
+    env.DB.prepare("UPDATE nathan_admin_grants SET enabled=0,grant_generation=grant_generation+1,updated_at=unixepoch() WHERE user_id=?")
       .bind(id),
     env.DB.prepare('UPDATE "user" SET "role"=? WHERE "id"=?')
       .bind("user",id),
     env.DB.prepare('DELETE FROM "session" WHERE "userId"=?').bind(id),
     env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id),
+    env.DB.prepare("DELETE FROM verification WHERE value=? AND identifier GLOB 'reset-password:*'").bind(id),
     // Re-review SF-1: an enrollment code belongs to the grant. Left unredeemed, its row would make
     // migration 0041 refuse every passkey and authenticator app this (now ordinary) user adds.
     env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=?").bind(id)

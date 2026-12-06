@@ -65,7 +65,8 @@ export const noInput = z.looseObject({});
 
 // ---- Administrators -------------------------------------------------------------------------------
 
-export const adminGrantInput = z.looseObject({ email: emailAddress, confirm });
+export const directoryQuery = z.looseObject({ q: text(254).optional() });
+export const adminGrantInput = z.looseObject({ email: emailAddress, id: userId.optional(), confirm });
 export const adminRevokeInput = z.looseObject({ id: userId, confirm });
 
 // ---- OAuth clients and protected applications -----------------------------------------------------

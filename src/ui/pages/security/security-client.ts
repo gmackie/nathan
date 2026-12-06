@@ -8,14 +8,18 @@ export interface BootstrapStatus {
   configured?: boolean;
   state?: string;
   isInitialAdmin?: boolean;
+  isAdministrator?: boolean;
+  managementHost?: boolean;
+  managementTotp?: boolean;
   passkeys?: number;
   totpVerified?: boolean;
   ready?: boolean;
   sessionReady?: boolean;
-  isAdministrator?: boolean;
   requiresSignIn?: boolean;
   requiresPasskeyRecovery?: boolean;
-  requirements?: { passkey?: boolean; totp?: boolean; recentPasskey?: boolean };
+  requiresFactorRecovery?: boolean;
+  pendingLegacyTotp?: boolean;
+  requirements?: { passkey?: boolean; totp?: boolean; recentPasskey?: boolean; stepUp?: "none" | "passkey" | "passkey-or-totp" };
   /** NATH-51: "code_required" until this session enters the operator's enrollment code. */
   enrollmentCode?: "none" | "granted" | "code_required";
   warning?: string;

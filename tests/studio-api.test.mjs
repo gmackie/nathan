@@ -278,6 +278,14 @@ test("a stepped-up administrator reads every GET route with the ok envelope", as
   assert.equal(policy.json.data.requireRecentPasskey, true);
 });
 
+test("the typed directory finds accounts by name or email and rejects overlong searches", async () => {
+  const t = setup();
+  const read = query => call(t, "/users?q=" + encodeURIComponent(query), { session: "admin" });
+  assert.deepEqual((await read("BoB")).json.data.users.map(u => u.id), ["u-bob"]);
+  assert.deepEqual((await read("%")).json.data.users, [], "search treats wildcard characters literally");
+  assert.equal((await read("a".repeat(255))).status, 400);
+});
+
 // ---- Errors and validation ------------------------------------------------------------------------
 
 test("unknown routes, wrong methods, bad JSON and oversized bodies have stable codes", async () => {

@@ -5,6 +5,7 @@ import { admissionUserCreateGuard, admissionUserCreated } from "./admission";
 import { scimSessionGuard } from "./scim/session-guard";
 import { claimInvitationStatement } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
+import { ownerPasswordUnchanged, type OwnerPasswordSnapshot } from "./management-password";
 import { reviewSubject } from "./review-login";
 import { NATHAN_UPSTREAM_ID } from "../shared/providers.mjs";
 import { isUpstreamSession } from "./bootstrap";
@@ -107,6 +108,18 @@ export function nathanDatabaseHooks(env: AuthEnv, flow?: EmailFlow) {
           if (flow?.review && await reviewSubject(env, flow.review.clientId, flow.email, session.userId) !== session.userId) throw refuseEmail();
         },
         after: async (session: any, ctx: any) => {
+          const original = ctx?.ownerPasswordAtStart as OwnerPasswordSnapshot | undefined;
+          if (original) {
+            // A reset can commit after password verification and before session insertion.
+            // Check here before Better Auth sets the session cookie or returns its token.
+            try {
+              if (!await ownerPasswordUnchanged(env, original, session.userId))
+                throw new APIError("UNAUTHORIZED", { message: "Your password changed. Sign in again with your new password." });
+            } catch (error) {
+              await env.DB.prepare('DELETE FROM "session" WHERE id=?').bind(session.id).run();
+              throw error;
+            }
+          }
           if (createdByUpstream(ctx) || await replacesUpstream(env, ctx, session)) {
             // NATH-51: remember that the parent vouched for this session (see upstreamCredentialRefused).
             // Fail closed: a session the guard cannot recognise as the parent's is not issued.

@@ -15,6 +15,10 @@ import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused, firstFactorGate, factorRemovalRefused, FIRST_FACTOR_PATHS, type FirstFactorGate} from "./bootstrap";
 import {isAdminPrincipal, audit} from "./admin-service";
+import { managementAllowsTotp } from "./security-policy";
+import { mailManagementPassword, ownerPasswordSnapshot } from "./management-password";
+import { managementPasskeyEndpoint } from "./management-passkey";
+import { managementTotpEndpoint } from "./management-totp";
 import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
 import { supersedeUnprovenAccount } from "./admission-policy.mjs";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
@@ -60,6 +64,13 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       ? { github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET } } : {})
   });
 
+  const twoFactor = hostedTwoFactor(instanceName(env));
+  const passkeys = passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env),
+    ...(env[managementEmail] && env.NATHAN_ADMIN_ORIGIN ? { origin: env.NATHAN_ADMIN_ORIGIN } : {}) });
+  if (managementAllowsTotp(env)) {
+    twoFactor.endpoints.verifyTOTP = managementTotpEndpoint(env, twoFactor.endpoints.verifyTOTP);
+    passkeys.endpoints.verifyPasskeyRegistration = managementPasskeyEndpoint(env, passkeys.endpoints.verifyPasskeyRegistration);
+  }
   // OAuth provider management also has authenticated plugin entrypoints outside Studio.
   // On a shared Access deployment, only the verified administrator host can authorize these.
   const mayManageOAuth = async ({ user, session }: { user?: { id: string } | null; session?: { id: string } | null }) =>
@@ -144,6 +155,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
               throw new APIError("FORBIDDEN", { error: "access_denied",
                 error_description: "This App Review sign-in only works in the app it was issued for. Sign out to use another account." });
           }
+        }
+        // Returns early for the operator's password sign-in, after the request-wide guards above; the
+        // credential guards below never apply to /sign-in/email.
+        if (operator && ctx.path === "/sign-in/email") {
+          const original = await ownerPasswordSnapshot(env);
+          if (original) return { context: { ownerPasswordAtStart: original } };
         }
         // An email-authenticated administrator needs an existing authenticator before changing
         // credentials, including enrolling the passkey that would grant privileged step-up.
@@ -246,8 +263,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     emailAndPassword: {
       enabled: env.ENABLE_PASSWORD === "true",
       requireEmailVerification: true,
-      sendResetPassword: async ({ user, url }) =>
-        sendAuthEmail(env, user.email, "Reset your Nathan password", url)
+      sendResetPassword: async ({ user, url, token }) => managementAllowsTotp(env)
+        ? mailManagementPassword(env,user,token) : sendAuthEmail(env, user.email, "Reset your Nathan password", url)
     },
     emailVerification: {
       // A pending owner can resend verification by presenting the original management password.
@@ -271,10 +288,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       admin(),
       organization(),
       // NATH-43: authenticator apps label the TOTP entry with this issuer (Better Auth's default is "Better Auth").
-      hostedTwoFactor(instanceName(env)),
+      twoFactor,
       ...(email ? [hostedEmailOTP(email.browser + "." + email.flow.generation)] : []),
-      passkey({ rpID: issuer.hostname, rpName: passkeyRpName(env),
-        ...(env[managementEmail] && env.NATHAN_ADMIN_ORIGIN ? { origin: env.NATHAN_ADMIN_ORIGIN } : {}) }),
+      passkeys,
       jwt({disableSettingJwtHeader:true,jwks:{rotationInterval:30*24*60*60,gracePeriod:30*24*60*60}}),
       oauthProvider({
         loginPage: "/sign-in",

@@ -13,10 +13,11 @@ import { renderPage } from "../../render.tsx";
 import { Island } from "../../island.tsx";
 import { StudioApp } from "./StudioApp.tsx";
 
-export function studioPage(userEmail: string, issuerOrigin: string, { fleet = false, fleetChild = false } = {}): Response {
+export function studioPage(userEmail: string, issuerOrigin: string, { fleet = false, fleetChild = false, classCheck = false } = {}): Response {
   return renderPage(
     <>
-      <Island id="studio" component={StudioApp} props={{ email: userEmail, issuerOrigin, ...(fleet ? { fleet } : {}), ...(fleetChild ? { fleetChild } : {}) }} />
+      <Island id="studio" component={StudioApp} props={{ email: userEmail, issuerOrigin, ...(fleet ? { fleet } : {}), ...(fleetChild ? { fleetChild } : {}),
+        ...(classCheck ? { classCheck } : {}) }} />
       <noscript><p className="nathan-text nathan-studio-noscript">Turn on JavaScript to use Identity Studio.</p></noscript>
     </>,
     { title: "Identity Studio", islands: ["studio"], bodyClass: "nathan-studio-body" }

@@ -15,8 +15,9 @@ export function Users() {
           <DataTable label="Users" empty="No accounts yet." rows={d.users}
             columns={[{ key: "email", label: "Email" }, { key: "name", label: "Name" },
               { key: "emailVerified", label: "Verified", render: r => r.emailVerified ? "Yes" : "No" },
-              { key: "role", label: "Role" },
-              { key: "banned", label: "State", render: r => <Badge variant={r.banned ? "error" : "success"}>{r.banned ? "Blocked" : "Active"}</Badge> },
+              { key: "administrator", label: "Nathan access", render: r => r.owner ? "Owner" : r.administrator ? "Administrator" : "User" },
+              { key: "blocked", label: "State", render: r => <Badge variant={r.blocked || r.deprovisioned ? "error" : "success"}>
+                {r.deprovisioned ? "Deprovisioned" : r.blocked ? "Blocked" : "Active"}</Badge> },
               { key: "createdAt", label: "Created", render: r => when(r.createdAt) }, { key: "id", label: "User ID" }]} />
         )}</Loaded>
         <Row><RefreshButton onClick={() => void users.reload()} label="Refresh users" /></Row>

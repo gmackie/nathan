@@ -87,18 +87,23 @@ test("S1: while a user's code is unredeemed, no passkey or authenticator app can
   passkey(t, "pk-other", "u-other");
   await issue(t, "u-plain");
   assert.throws(() => passkey(t, "pk-late", "u-plain"), REFUSED);
-  assert.throws(() => totp(t, "tf-late", "u-plain", 0), REFUSED, "even the unverified first step");
-  assert.throws(() => totp(t, "tf-late", "u-plain", 1), REFUSED);
+  // A second app row is also refused by 0044's one-authenticator trigger, whichever fires first;
+  // 0041's own refusal of a first row is asserted below, once tf-pending is gone.
+  assert.throws(() => totp(t, "tf-late", "u-plain", 0), /ENROLLMENT_CODE_REQUIRED|Authenticator setup already exists/);
+  assert.throws(() => totp(t, "tf-late", "u-plain", 1), /ENROLLMENT_CODE_REQUIRED|Authenticator setup already exists/);
   assert.throws(() => t.run('UPDATE "twoFactor" SET verified=1 WHERE id=\'tf-pending\''), REFUSED);
   assert.throws(() => t.run('UPDATE "passkey" SET "userId"=\'u-plain\' WHERE id=\'pk-other\''), REFUSED);
   totp(t, "tf-other", "u-other", 0);
-  assert.throws(() => t.run('UPDATE "twoFactor" SET "userId"=\'u-plain\' WHERE id=\'tf-other\''), REFUSED);
+  // 0044 refuses moving any authenticator to another user; 0041's move check is shown by the passkey above.
+  assert.throws(() => t.run('UPDATE "twoFactor" SET "userId"=\'u-plain\' WHERE id=\'tf-other\''), /ENROLLMENT_CODE_REQUIRED|Authenticator enrollment changed/);
   assert.equal(count(t, "passkey", "u-plain"), 0);
   assert.equal(t.db.prepare('SELECT verified FROM "twoFactor" WHERE id=\'tf-pending\'').get().verified, 0);
   // Other users are unaffected; so are changes that add nothing (a failed-attempt counter, a deletion).
   passkey(t, "pk-other-2", "u-other");
   t.run('UPDATE "twoFactor" SET "failedVerificationCount"=1 WHERE id=\'tf-pending\'');
   t.run('DELETE FROM "twoFactor" WHERE id=\'tf-pending\'');
+  assert.throws(() => totp(t, "tf-late", "u-plain", 0), REFUSED, "even the unverified first step");
+  assert.throws(() => totp(t, "tf-late", "u-plain", 1), REFUSED);
   // An expired or voided code that was never redeemed keeps refusing until a new one is issued.
   t.run("UPDATE nathan_enrollment_codes SET created_at=created_at-3600, expires_at=created_at-3599");
   assert.throws(() => passkey(t, "pk-expired", "u-plain"), REFUSED);
@@ -160,6 +165,22 @@ test("nit 3: once the code is spent, removing the upstream and re-granting doesn
   assert.equal(again.enrollmentCode, undefined);
   t.session("s-plain-2", "u-plain");
   assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain-2"), "none");
+});
+
+// A ban that has lapsed but whose flag Better Auth has not cleared yet (banned=1, past banExpires) is
+// eligible for a grant. The factor wipe and the stored code must land with that grant, never without it.
+test("S1: granting a user whose ban has lapsed still wipes their factors and stores the code it shows", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_oauth_providers(id,client_id,config,secret_fields,updated_by) VALUES ('nathan','child','{}','{\"clientSecret\":\"x\"}','test')");
+  passkey(t, "pk-parent", "u-plain"); // A factor enrolled before the grant, e.g. from a parent session.
+  t.run('UPDATE "user" SET banned=1, banExpires=? WHERE id=\'u-plain\'', Date.now() - 3_600_000);
+  const granted = await grantAdmin(t.env, { email: "u-plain@example.test", confirm: "CONFIRM GRANT ADMIN u-plain@example.test" }, "u-admin");
+  assert.ok(granted.enrollmentCode, "the grant shows a code");
+  assert.equal(count(t, "passkey", "u-plain"), 0, "the earlier factor was wiped");
+  assert.equal(t.db.prepare("SELECT code_digest FROM nathan_enrollment_codes WHERE user_id='u-plain' AND used_at IS NULL").get()?.code_digest,
+    await enrollmentCodeDigest(granted.enrollmentCode), "the code shown is the code stored");
+  t.session("s-plain", "u-plain");
+  assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain"), "code_required");
 });
 
 // ---- nit 4: re-granting an active administrator the upstream can reach -----------------------------

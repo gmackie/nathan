@@ -90,6 +90,7 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
     assert.equal(parentHtml.includes(link), p.id !== "parent-link", "parent Studio: " + p.id);
     assert.equal(childHtml.includes(link), p.id !== "fleet", "child Studio: " + p.id);
   }
+  assert.ok(all.some(t => t.name === "a" && t.attrs.href === "/studio/users"), "the dashboard links to user management");
   assert.match(html, /Overview/);
 });
 
@@ -99,6 +100,12 @@ test("the administrator's email is escaped in the markup and in the island props
   assert.doesNotMatch(html, /<script>alert/);
   const container = tags(html).find(t => t.attrs["data-nathan-island"] === "studio");
   assert.deepEqual(JSON.parse(container.attrs["data-props"]), { email: hostile, issuerOrigin: "https://id.example.com" });
+});
+
+test("ClassCheck discloses customer access changes before confirming an administrator grant", () => {
+  const email = "staff@example.test";
+  assert.match(ui.confirmations.admins.grant(email, true).question, /ClassCheck customer sign-in will stop/);
+  assert.doesNotMatch(ui.confirmations.admins.grant(email).question, /ClassCheck/);
 });
 
 test("hash routing follows only known panels", () => {
@@ -220,7 +227,8 @@ test("the admin policy and admission dialogs say what changes", () => {
 
 test("/studio stays admin-only in the Worker and the legacy string-built Studio is gone", () => {
   const worker = readFileSync("src/auth/worker.ts", "utf8");
-  const route = /if \(url\.pathname === "\/studio" && request\.method === "GET"\) \{([\s\S]*?)\n  \}/.exec(worker)[1];
+  const route = /if \(\(url\.pathname === "\/studio" \|\| url\.pathname === "\/studio\/users"\) && request\.method === "GET"\) \{([\s\S]*?)\n  \}/.exec(worker)?.[1];
+  assert.ok(route, "Studio and the directory share the server authorization gate");
   assert.match(route, /if \(!await isAdmin\(session, env\)\) \{/);
   assert.match(route, /return reject\(403, "Admin session required"\);/);
   assert.match(route, /if \(!await mayAdminister\(env,session!\.user\.id,session!\.session\.id\)\) return Response\.redirect\(issuer\.origin\+"\/security\?setup=admin",302\);/);
