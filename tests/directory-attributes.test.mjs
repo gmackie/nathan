@@ -26,23 +26,43 @@ test("full SCIM users carry enterprise, core and Nathan attributes; absent ones 
   assert.deepEqual(user.attributes, { manager: MANAGER, costCenter: "4100", department: "Engineering", employeeNumber: "1042",
     title: "Staff Engineer", employeeType: "Employee", level: "IC5", isManager: "false" });
   assert.deepEqual(validateScimUser(base).attributes, {});
+  assert.deepEqual(validateScimUser(base).attributeRejections, []);
   // Entra's create fixture sends the enterprise extension with a department.
   assert.deepEqual(validateScimUser(entra.createUser).attributes, { department: "Engineering" });
   // Schema URNs and sub-attribute names are case-insensitive.
-  assert.equal(scimUserAttributes({ [ENTERPRISE_URN.toLowerCase()]: { COSTCENTER: "9" } }).costCenter, "9");
+  assert.equal(scimUserAttributes({ [ENTERPRISE_URN.toLowerCase()]: { COSTCENTER: "9" } }).attributes.costCenter, "9");
 });
 
-test("invalid attribute values are refused, blanks clear", () => {
-  for (const bad of [
-    { [ENTERPRISE_URN]: { costCenter: "x".repeat(129) } },
-    { [ENTERPRISE_URN]: { department: "a\nb" } },
-    { [ENTERPRISE_URN]: { manager: { value: "not-a-scim-id" } } },
-    { [ENTERPRISE_URN]: "Engineering" },
-    { [NATHAN_URN]: { isManager: "yes" } },
-    { title: ["a"] }
-  ]) assert.throws(() => validateScimUser({ ...base, ...bad }), AttributeError);
-  assert.deepEqual(scimUserAttributes({ title: "  ", [ENTERPRISE_URN]: { costCenter: "", manager: { value: null } } }), {});
+test("invalid attribute values never fail the request: they are dropped and their keys reported; blanks clear", () => {
+  for (const [bad, key] of [
+    [{ [ENTERPRISE_URN]: { costCenter: "x".repeat(129) } }, "costCenter"],
+    [{ [ENTERPRISE_URN]: { department: "a\nb" } }, "department"],
+    // Okta often maps manager to a login or employee id, not this connection's SCIM id.
+    [{ [ENTERPRISE_URN]: { manager: { value: "bob@acme.example" } } }, "manager"],
+    [{ [NATHAN_URN]: { isManager: "yes" } }, "isManager"],
+    [{ title: ["a"] }, "title"]
+  ]) {
+    const user = validateScimUser({ ...base, [ENTERPRISE_URN]: { division: "Ops" }, ...bad });
+    assert.deepEqual(user.attributeRejections, [key], JSON.stringify(bad));
+    assert.equal(user.attributes[key], undefined);
+  }
+  assert.deepEqual(validateScimUser({ ...base, [ENTERPRISE_URN]: "Engineering" }).attributeRejections,
+    ["costCenter", "department", "division", "employeeNumber", "manager", "organization"]);
+  assert.deepEqual(scimUserAttributes({ title: "  ", [ENTERPRISE_URN]: { costCenter: "", manager: { value: null } } }), { attributes: {}, rejected: [] });
   assert.throws(() => attributeValue("salary", "1"), AttributeError);
+});
+
+test("a deactivation applies even when the same PATCH or PUT carries an invalid attribute", () => {
+  const current = { ...validateScimUser(base), emails: [], attributes: { title: "Engineer" } };
+  const next = applyUserPatch(current, patch(
+    { op: "Replace", path: "active", value: "False" },
+    { op: "Add", path: ENTERPRISE_URN + ":manager", value: "not-a-scim-id" },
+    { op: "Replace", path: "title", value: "a\u0000b" }));
+  assert.equal(next.active, false);
+  assert.deepEqual(next.attributes, { title: "Engineer" }, "invalid values leave attributes unchanged");
+  assert.deepEqual(next.attributeRejections, ["manager", "title"]);
+  const put = validateScimUser({ ...base, active: false, [ENTERPRISE_URN]: { manager: { value: "bob" } } });
+  assert.equal(put.active, false);
 });
 
 test("PATCH sets, merges and removes attributes, including Entra's bare manager string", () => {
@@ -64,8 +84,9 @@ test("PATCH sets, merges and removes attributes, including Entra's bare manager 
   assert.deepEqual(next.attributes, { title: "Engineer", employeeType: "Contractor" });
   // Unknown enterprise sub-attributes stay accepted and ignored.
   assert.deepEqual(applyUserPatch(next, patch({ op: "add", path: ENTERPRISE_URN + ":manager.displayName", value: "Bob" })).attributes, next.attributes);
-  assert.throws(() => applyUserPatch(next, patch({ op: "add", path: NATHAN_URN + ":isManager", value: "maybe" })),
-    e => e instanceof ScimError && e.status === 400);
+  const rejected = applyUserPatch(next, patch({ op: "add", path: NATHAN_URN + ":isManager", value: "maybe" }));
+  assert.deepEqual(rejected.attributes, next.attributes);
+  assert.deepEqual(rejected.attributeRejections, ["isManager"]);
 });
 
 test("an attribute change is a change (replay of the same value is not)", () => {
@@ -80,7 +101,7 @@ test("stored attributes are returned in SCIM form", () => {
   assert.deepEqual(out.schemas, [ENTERPRISE_URN, NATHAN_URN]);
   assert.deepEqual(out.members, { title: "Eng", userType: "Employee", [ENTERPRISE_URN]: { costCenter: "4100", manager: { value: MANAGER } },
     [NATHAN_URN]: { level: "IC5", isManager: true } });
-  assert.deepEqual(scimUserAttributes({ ...out.members }), { manager: MANAGER, costCenter: "4100", title: "Eng", employeeType: "Employee", level: "IC5", isManager: "true" });
+  assert.deepEqual(scimUserAttributes({ ...out.members }).attributes, { manager: MANAGER, costCenter: "4100", title: "Eng", employeeType: "Employee", level: "IC5", isManager: "true" });
   assert.equal(patchScimAttribute({}, "add", "emails", []), false);
 });
 
@@ -157,7 +178,14 @@ test("a source that loses its link no longer resolves the manager", () => {
   db.exec("UPDATE nathan_scim_users SET user_id=NULL, link_state='unlinked' WHERE scim_id='" + BOB_SCIM + "'");
   run(db, refreshReportsOf("scim", "acme", BOB_SCIM));
   assert.equal(profile(db, "alice").manager_user_id, null);
-  db.exec("UPDATE nathan_scim_users SET user_id='bob', link_state='linked', deleted=1 WHERE scim_id='" + BOB_SCIM + "'");
+  db.exec("UPDATE nathan_scim_users SET user_id='bob', link_state='linked' WHERE scim_id='" + BOB_SCIM + "'");
+  run(db, refreshReportsOf("scim", "acme", BOB_SCIM));
+  assert.equal(profile(db, "alice").manager_user_id, "bob");
+  // A deactivated or deprovisioned directory manager is nobody's manager.
+  db.exec("UPDATE nathan_scim_users SET active=0, link_state='deprovisioned' WHERE scim_id='" + BOB_SCIM + "'");
+  run(db, refreshReportsOf("scim", "acme", BOB_SCIM));
+  assert.equal(profile(db, "alice").manager_user_id, null, "a deactivated directory manager does not resolve");
+  db.exec("UPDATE nathan_scim_users SET active=1, link_state='linked', deleted=1 WHERE scim_id='" + BOB_SCIM + "'");
   run(db, refreshReportsOf("scim", "acme", BOB_SCIM));
   assert.equal(profile(db, "alice").manager_user_id, null, "a deleted directory manager does not resolve");
 });

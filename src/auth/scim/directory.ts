@@ -20,7 +20,7 @@ type UserRow={id:string;external_id:string;user_name:string;display_name:string;
   active:number;deleted:number;revision:number;created_at:number;updated_at:number};
 type GroupRow={id:string;display_name:string;external_id:string|null;deleted:number;revision:number;created_at:number;updated_at:number};
 type Outcome={applied:number;deprovisioned:boolean;more:boolean;removalsPending:boolean};
-type Staged=ReturnType<typeof validateScimUser>;
+type Staged=Omit<ReturnType<typeof validateScimUser>,"attributeRejections">&{attributeRejections?:string[]};
 function fail(status:number,detail:string,scimType="invalidValue",extra:Record<string,string>={}) {
   return Response.json({schemas:[SCIM_ERROR],status:String(status),detail,...(scimType?{scimType}:{})},{status,headers:{...HEADERS,...extra}});
 }
@@ -65,6 +65,8 @@ export class NathanScimDirectory {
   private chain:Promise<unknown>=Promise.resolve();
   /** The first resource a mutation staged (its own change), for deciding whether it was applied. */
   private primary:{kind:"User"|"Group";id:string}|null=null;
+  /** NATH-61: directory attribute keys this mutation dropped as invalid, for the connection's error log. */
+  private rejectedAttributes:{id:string;keys:string[]}|null=null;
   constructor(ctx:DurableObjectState,env:AuthEnv){
     this.ctx=ctx;
     this.env=env;
@@ -188,6 +190,7 @@ export class NathanScimDirectory {
         JSON.stringify(data.emails),JSON.stringify(data.attributes),data.active?1:0,now,now);
       this.saveEvent("User",id,"create",1);
     });
+    this.noteRejected(id,data.attributeRejections);
     return json(this.user(this.getUser(id)!,base),201,{"Location":base+"/Users/"+id,ETag:version(1)});
   }
   private createGroup(body:any,base:string){
@@ -201,7 +204,11 @@ export class NathanScimDirectory {
     return json(this.group(this.getGroup(id)!,base),201,{"Location":base+"/Groups/"+id,ETag:version(1)});
   }
   /** Writes a User's next state if it differs from the current one (one transaction). */
+  private noteRejected(id:string,keys:string[]|undefined){
+    if(keys?.length)this.rejectedAttributes={id,keys};
+  }
   private writeUser(existing:UserRow,next:Staged,event:string,base:string){
+    this.noteRejected(existing.id,next.attributeRejections);
     if(next.externalId!==existing.external_id)
       throw new ScimError(409,"mutability","Immutable directory externalId cannot change without a reviewed migration");
     if(!sameUser(next,this.staged(existing))){
@@ -454,6 +461,7 @@ export class NathanScimDirectory {
     // Earlier staged changes must reach D1 before anything new is accepted.
     if((await this.reconcile(budget)).more)throw new ReconcileError("Earlier directory changes are still being applied");
     this.primary=null;
+    this.rejectedAttributes=null;
     let response:Response;
     if(request.method==="DELETE"){
       if(!id)return fail(405,"SCIM method requires resource ID");
@@ -479,6 +487,9 @@ export class NathanScimDirectory {
     // group whose remaining work is only additions may finish in the background (alarm).
     const result=await this.reconcile(budget);
     if(result.deprovisioned)await this.deliver();
+    const rejected=this.rejectedAttributes as {id:string;keys:string[]}|null,connectionId=this.connection();
+    if(rejected&&connectionId)await recordError(this.env,connectionId,"User",rejected.id,
+      "Ignored invalid directory attributes (values not stored): "+rejected.keys.join(", ")).catch(()=>{});
     // saveEvent() set this during staging (TypeScript cannot see that through the method call).
     const primary=this.primary as {kind:"User"|"Group";id:string}|null;
     const own=primary&&this.query<{n:number}>("SELECT COUNT(*) AS n FROM scim_outbox WHERE kind=? AND resource_id=?",primary.kind,primary.id)[0]?.n;

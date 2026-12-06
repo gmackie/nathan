@@ -817,3 +817,21 @@ test("NATH-61: directory attributes reach the D1 profile; a pending manager reso
   assert.equal(await profile("u-attr-report"), null);
   assert.equal((await one("SELECT count(*) AS n FROM nathan_user_attribute_values WHERE user_id='u-attr-report'")).n, 0);
 });
+
+test("NATH-61 review: an invalid directory attribute never blocks a deactivation; the error log names keys, not values", async () => {
+  const ENT = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+  await ok(await resync("acme"));
+  await user("u-attr-leaver", "attr.leaver@acme.example");
+  const created = await ok(await scim("acme", "POST", "/Users", { ...directoryUser("attr.leaver@acme.example", "ext-attr-leaver"),
+    schemas: [...okta.createUser.schemas, ENT], [ENT]: { costCenter: "4100", manager: { value: "boss-login@acme.example" } } }), 201);
+  assert.equal(created[ENT].manager, undefined, "a manager that is not a SCIM id of this connection is dropped");
+  assert.equal((await one("SELECT cost_center AS c FROM nathan_user_profiles WHERE user_id='u-attr-leaver'")).c, "4100");
+  await ok(await scim("acme", "PATCH", "/Users/" + created.id, { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations: [
+    { op: "Replace", path: "active", value: "False" },
+    { op: "Add", path: ENT + ":manager", value: "secret-manager-login" },
+    { op: "Replace", path: "title", value: "x".repeat(300) }] }));
+  assert.equal(await banned("u-attr-leaver"), true, "the deactivation applied");
+  const errors = (await all("SELECT message FROM nathan_scim_errors WHERE connection_id='acme' AND resource_id=?", created.id)).map(r => r.message);
+  assert.ok(errors.some(m => m === "Ignored invalid directory attributes (values not stored): manager, title"), JSON.stringify(errors));
+  assert.ok(!errors.some(m => m.includes("secret-manager-login")), "values never reach the error log");
+});

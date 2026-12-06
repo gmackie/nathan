@@ -10,7 +10,9 @@
  * Resolution per key: the Studio value wins, then the source with the lowest priority
  * (nathan_attribute_sources, default 100), then source kind and id for a stable order. A manager is
  * resolved through the source: a SCIM manager is the Nathan user linked to that SCIM id in the same
- * connection; a Studio manager is a Nathan user id. A user is never their own manager.
+ * connection while that directory user is active and not deprovisioned (a leaver stops being anyone's
+ * manager, so reports re-resolve when the manager's state changes); a Studio manager is a Nathan user
+ * id. A user is never their own manager.
  *
  * @typedef {{ sql: string, params: unknown[] }} Statement
  */
@@ -25,7 +27,8 @@ const RANK = "CASE v.source_kind WHEN 'studio' THEN 0 ELSE coalesce((SELECT s.pr
 const winner = (key, expr = "v.value") =>
   "(SELECT " + expr + " FROM nathan_user_attribute_values v WHERE v.user_id=u.\"id\" AND v.key='" + key + "' ORDER BY " + RANK + " LIMIT 1)";
 const MANAGER = winner("manager", "CASE v.source_kind " +
-  "WHEN 'scim' THEN (SELECT su.user_id FROM nathan_scim_users su WHERE su.connection_id=v.source_id AND su.scim_id=v.value AND su.deleted=0) " +
+  "WHEN 'scim' THEN (SELECT su.user_id FROM nathan_scim_users su WHERE su.connection_id=v.source_id AND su.scim_id=v.value " +
+  "AND su.deleted=0 AND su.active=1 AND su.link_state='linked') " +
   "WHEN 'studio' THEN (SELECT x.\"id\" FROM \"user\" x WHERE x.\"id\"=v.value) END");
 
 const PROFILE_SQL =
@@ -46,7 +49,7 @@ const PROFILE_SQL =
  */
 export function refreshProfiles(usersSql, params = []) {
   return [
-    { sql: PROFILE_SQL.replace("USERS", usersSql), params },
+    { sql: PROFILE_SQL.replace("USERS", () => usersSql), params },
     { sql: "DELETE FROM nathan_user_profiles WHERE user_id IN (" + usersSql + ") AND NOT EXISTS " +
       "(SELECT 1 FROM nathan_user_attribute_values v WHERE v.user_id=nathan_user_profiles.user_id)", params }
   ];

@@ -16,7 +16,7 @@
  * phoneNumbers, unknown extension sub-attributes, ...) are accepted and ignored.
  */
 import { SCIM_PATCH } from "./validation.mjs";
-import { patchScimAttribute, sameAttributes, AttributeError } from "../../shared/directory-attributes.mjs";
+import { patchScimAttribute, sameAttributes } from "../../shared/directory-attributes.mjs";
 
 export class ScimError extends Error {
   /** @param {number} status @param {string} scimType @param {string} detail */
@@ -90,15 +90,18 @@ function boundedEmails(emails) {
 }
 
 /**
- * @typedef {{ userName: string, externalId: string, displayName: string, emails: {value:string,type:string,primary:boolean}[], active: boolean, attributes: Record<string,string> }} StagedUser
+ * `attributeRejections` (output only): keys of directory attributes whose values were invalid and left unchanged.
+ * @typedef {{ userName: string, externalId: string, displayName: string, emails: {value:string,type:string,primary:boolean}[], active: boolean, attributes: Record<string,string>, attributeRejections?: string[] }} StagedUser
  * @param {StagedUser} current @param {any} body @returns {StagedUser}
  */
 export function applyUserPatch(current, body) {
+  /** @type {string[]} */
+  const rejected = [];
   const next = { ...current, emails: current.emails.map(e => ({ ...e })), attributes: { ...(current.attributes ?? {}) } };
   /** @param {string} op @param {string} rawPath @param {unknown} value */
   const apply = (op, rawPath, value) => {
-    try { if (patchScimAttribute(next.attributes, op, rawPath, value)) return; }
-    catch (error) { if (error instanceof AttributeError) throw invalidValue(error.message); throw error; }
+    // NATH-61: never fails the request (a deprovisioning in the same PATCH must apply).
+    if (patchScimAttribute(next.attributes, op, rawPath, value, rejected)) return;
     const path = normalize(rawPath);
     if (path === "#enterprise" || IGNORED_USER.has(path.split(".")[0].split("[")[0])) return;
     if (path === "active") {
@@ -143,7 +146,7 @@ export function applyUserPatch(current, body) {
     for (const [key, item] of Object.entries(value)) if (!RESOURCE_KEYS.has(key.toLowerCase())) apply(op, key, item);
   }
   if (!EMAIL.test(next.userName) || next.userName.length > 254) throw invalidValue("SCIM userName must be a valid email");
-  return next;
+  return { ...next, attributeRejections: [...new Set(rejected)].sort() };
 }
 
 /** @param {unknown} members */

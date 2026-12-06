@@ -11,7 +11,7 @@ import type { AuthEnv } from "./env";
 import { audit } from "./admin-service";
 import { auditStatement } from "../shared/rbac-store.mjs";
 import { ATTRIBUTE_KEYS, ATTRIBUTE_LABELS, attributeValue, isAttributeKey, AttributeError, MAX_ATTRIBUTE_LENGTH } from "../shared/directory-attributes.mjs";
-import { replaceSourceValues, refreshLevelRanks, refreshProfiles, profileQueries } from "../shared/directory-profile.mjs";
+import { refreshLevelRanks, refreshProfile, refreshProfiles, profileQueries } from "../shared/directory-profile.mjs";
 
 type Statement = { sql: string; params: unknown[] };
 const STUDIO = { kind: "studio", id: "studio" } as const;
@@ -77,32 +77,42 @@ async function currentStudioValues(env: AuthEnv, userId: string) {
 
 /**
  * Sets or clears Studio overrides. `attributes` maps keys to a value (set) or null (clear the
- * override, so the sources apply again); keys not named stay as they are. The manager is given by
- * email and stored as that user's id.
+ * override, so the sources apply again); keys not named stay as they are. Each named key is written
+ * on its own (no read-modify-write of the whole set), so concurrent edits of different keys never
+ * undo each other. The manager is given by email and stored as that user's id.
  */
 async function setOverrides(env: AuthEnv, body: any, actor: string) {
   const user = await userById(env, body?.userId);
   const input = body?.attributes;
   if (!input || typeof input !== "object" || Array.isArray(input) || !Object.keys(input).length) throw refuse("Select at least one attribute");
-  const next = await currentStudioValues(env, user.id);
-  const changed: string[] = [];
+  const current = await currentStudioValues(env, user.id);
+  const changed: string[] = [], writes: Statement[] = [];
   for (const [key, raw] of Object.entries(input)) {
     if (!isAttributeKey(key)) throw refuse("Unknown directory attribute");
     let value: string | null;
-    try { value = attributeValue(key, raw); }
-    catch (error) { throw refuse(error instanceof AttributeError ? error.message : "Invalid directory attribute"); }
+    if (key === "manager") {
+      // An email (up to 254 characters), not a stored attribute value.
+      if (raw !== null && (typeof raw !== "string" || raw.length > 254 || /[\x00-\x1f\x7f]/.test(raw))) throw refuse("Invalid value for manager");
+      value = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    } else {
+      try { value = attributeValue(key, raw); }
+      catch (error) { throw refuse(error instanceof AttributeError ? error.message : "Invalid directory attribute"); }
+    }
     if (key === "manager" && value !== null) {
       const manager = await env.DB.prepare('SELECT "id" AS id FROM "user" WHERE lower("email")=lower(?)').bind(value).first<{ id: string }>();
       if (!manager) throw refuse("Manager not found: give a Nathan user's email");
       if (manager.id === user.id) throw refuse("A user cannot be their own manager");
       value = manager.id;
     }
-    if ((next[key] ?? null) === value) continue;
-    if (value === null) delete next[key]; else next[key] = value;
+    if ((current[key] ?? null) === value) continue;
+    writes.push({ sql: "DELETE FROM nathan_user_attribute_values WHERE user_id=? AND key=? AND source_kind=? AND source_id=?",
+      params: [user.id, key, STUDIO.kind, STUDIO.id] });
+    if (value !== null) writes.push({ sql: "INSERT INTO nathan_user_attribute_values(user_id,key,source_kind,source_id,value,updated_by) VALUES (?,?,?,?,?,?)",
+      params: [user.id, key, STUDIO.kind, STUDIO.id, value, actor] });
     changed.push(key);
   }
   if (changed.length) await commit(env, [
-    ...replaceSourceValues({ userId: user.id, sourceKind: STUDIO.kind, sourceId: STUDIO.id, attributes: next, actor }),
+    ...writes, ...refreshProfile(user.id),
     auditStatement(actor, "directory_attributes_set", user.id + ":" + changed.sort().join(","), "succeeded")
   ]);
   return { userId: user.id, changed: changed.sort() };

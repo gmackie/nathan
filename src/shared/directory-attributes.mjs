@@ -68,14 +68,24 @@ export function attributeValue(key, value) {
   return text;
 }
 
-/** SCIM manager references must be SCIM resource ids of the same connection. @param {Record<string,string>} attrs */
-function checkScimManager(attrs) {
-  if (attrs.manager !== undefined && !SCIM_ID.test(attrs.manager)) throw new AttributeError("manager must reference a SCIM User id");
-  if (attrs.manager !== undefined) attrs.manager = attrs.manager.toLowerCase();
-  return attrs;
+/**
+ * A SCIM value for `key`, or `undefined` when the directory sent something Nathan cannot store
+ * (too long, control characters, wrong type, a manager that is not a SCIM id of this connection).
+ * SCIM never fails a request over a directory attribute: deprovisioning (`active`) in the same
+ * request must always apply (independent review, NATH-61). The caller records the key, never the value.
+ * @param {string} key @param {unknown} value @returns {string|null|undefined}
+ */
+function scimValue(key, value) {
+  try {
+    const next = attributeValue(key, value);
+    if (key !== "manager" || next === null) return next;
+    return SCIM_ID.test(next) ? next.toLowerCase() : undefined;
+  } catch { return undefined; }
 }
+/** An extension object, or null when absent; `undefined` when it is not an object. @param {unknown} value */
+const extension = value => value === undefined || value === null ? null : typeof value === "object" && !Array.isArray(value) ? value : undefined;
 
-/** Sorted copy without cleared keys, so equal attribute sets serialize identically. @param {Record<string, string|null>} attrs */
+/** Sorted copy without cleared keys, so equal attribute sets serialize identically. @param {Record<string, string|null|undefined>} attrs */
 export function normalizeAttributes(attrs) {
   /** @type {Record<string,string>} */
   const out = {};
@@ -95,25 +105,29 @@ function prop(obj, name) {
 
 /**
  * Attributes carried by a full SCIM User (POST or PUT). Anything absent is cleared, because a PUT
- * replaces the resource. @param {any} body @returns {Record<string,string>}
+ * replaces the resource. Invalid values are left out and their keys listed in `rejected`.
+ * @param {any} body @returns {{ attributes: Record<string,string>, rejected: string[] }}
  */
 export function scimUserAttributes(body) {
-  /** @type {Record<string, string|null>} */
+  /** @type {Record<string, string|null|undefined>} */
   const attrs = {};
-  try {
-    for (const [name, key] of Object.entries(CORE_KEYS)) attrs[key] = attributeValue(key, prop(body, name));
-    const enterprise = prop(body, ENTERPRISE_URN);
-    if (enterprise !== undefined && enterprise !== null && (typeof enterprise !== "object" || Array.isArray(enterprise)))
-      throw new AttributeError("Invalid enterprise extension");
-    for (const [name, key] of Object.entries(ENTERPRISE_KEYS)) attrs[key] = attributeValue(key, prop(enterprise, name));
-    const nathan = prop(body, NATHAN_URN);
-    if (nathan !== undefined && nathan !== null && (typeof nathan !== "object" || Array.isArray(nathan)))
-      throw new AttributeError("Invalid Nathan extension");
-    for (const [name, key] of Object.entries(NATHAN_KEYS)) attrs[key] = attributeValue(key, prop(nathan, name));
-  } catch (error) {
-    throw error instanceof AttributeError ? error : new AttributeError("Invalid directory attributes");
+  /** @type {string[]} */
+  const rejected = [];
+  /** @param {Record<string,string>} keys @param {unknown} source */
+  const read = (keys, source) => {
+    for (const [name, key] of Object.entries(keys)) {
+      const value = scimValue(key, prop(source, name));
+      if (value === undefined) rejected.push(key);
+      else attrs[key] = value;
+    }
+  };
+  read(CORE_KEYS, body);
+  for (const [urn, keys] of /** @type {[string, Record<string,string>][]} */ ([[ENTERPRISE_URN, ENTERPRISE_KEYS], [NATHAN_URN, NATHAN_KEYS]])) {
+    const ext = extension(prop(body, urn));
+    if (ext === undefined) rejected.push(...Object.values(keys));
+    else read(keys, ext);
   }
-  return checkScimManager(normalizeAttributes(attrs));
+  return { attributes: normalizeAttributes(attrs), rejected: [...new Set(rejected)].sort() };
 }
 
 /**
@@ -138,33 +152,32 @@ export function scimAttributePath(path) {
 /**
  * Applies one PATCH operation on an attribute path to `attrs` (mutated). Returns false when the path
  * is not an attribute path, so the caller can handle it. Adding or replacing a whole extension object
- * merges the sub-attributes it carries; removing it clears every attribute of that schema.
- * @param {Record<string,string>} attrs @param {string} op @param {string} path @param {unknown} value
+ * merges the sub-attributes it carries; removing it clears every attribute of that schema. An invalid
+ * value leaves that attribute unchanged and its key is pushed to `rejected`; it never throws.
+ * @param {Record<string,string>} attrs @param {string} op @param {string} path @param {unknown} value @param {string[]} [rejected]
  */
-export function patchScimAttribute(attrs, op, path, value) {
+export function patchScimAttribute(attrs, op, path, value, rejected = []) {
   const target = scimAttributePath(path);
   if (!target) return false;
   if ("ignored" in target) return true;
-  try {
-    if ("key" in target) {
-      const next = op === "remove" ? null : attributeValue(target.key, value);
-      if (next === null) delete attrs[target.key];
-      else attrs[target.key] = next;
-    } else {
-      const keys = target.schema === ENTERPRISE_URN ? ENTERPRISE_KEYS : NATHAN_KEYS;
-      if (op === "remove") { for (const key of Object.values(keys)) delete attrs[key]; return true; }
-      if (!value || typeof value !== "object" || Array.isArray(value)) throw new AttributeError("Extension value must be an object");
-      for (const [name, key] of Object.entries(keys)) {
-        const item = prop(value, name);
-        if (item === undefined) continue;
-        const next = attributeValue(key, item);
-        if (next === null) delete attrs[key];
-        else attrs[key] = next;
-      }
-    }
-    checkScimManager(attrs);
-  } catch (error) {
-    throw error instanceof AttributeError ? error : new AttributeError("Invalid directory attributes");
+  /** @param {string} key @param {unknown} item */
+  const set = (key, item) => {
+    const next = scimValue(key, item);
+    if (next === undefined) rejected.push(key);
+    else if (next === null) delete attrs[key];
+    else attrs[key] = next;
+  };
+  if ("key" in target) {
+    if (op === "remove") delete attrs[target.key];
+    else set(target.key, value);
+    return true;
+  }
+  const keys = target.schema === ENTERPRISE_URN ? ENTERPRISE_KEYS : NATHAN_KEYS;
+  if (op === "remove") { for (const key of Object.values(keys)) delete attrs[key]; return true; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) { rejected.push(...Object.values(keys)); return true; }
+  for (const [name, key] of Object.entries(keys)) {
+    const item = prop(value, name);
+    if (item !== undefined) set(key, item);
   }
   return true;
 }

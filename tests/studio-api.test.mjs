@@ -746,7 +746,8 @@ test("directory attributes: Studio overrides by key, manager by email, ladder ra
     [{ op: "set", userId: "u-user", attributes: { salary: "1" } }, "Unknown directory attribute"],
     [{ op: "set", userId: "u-user", attributes: { title: "a\u0000b" } }, "Invalid value for title"],
     [{ op: "set", userId: "u-nobody", attributes: { title: "x" } }, "User not found"],
-    [{ op: "priority", kind: "scim", id: "missing", priority: 5 }, "Unknown attribute source"]
+    [{ op: "priority", kind: "scim", id: "missing", priority: 5 }, "Unknown attribute source"],
+    [{ op: "set", userId: "u-user", attributes: { manager: "x".repeat(140) + "@example.test" } }, "Manager not found: give a Nathan user's email"]
   ]) {
     const refused = await post(body);
     assert.equal(refused.status, 409, JSON.stringify(body));
