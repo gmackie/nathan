@@ -242,3 +242,21 @@ test("previews show the effect of a rule without changing anything", async () =>
   assert.equal(t.members("p").length, before);
   await refused(previewRule(t.env, as("owner1"), { rule: { isManager: true } }), "Only administrators preview rules outside a group");
 });
+
+test("rules name managers by email; MCP group tools have exact confirmations", async () => {
+  const t = setup(3);
+  await op(t, ADMIN, { op: "group.create", id: "by-email", name: "By email", kind: "rule", rule: { reportsTo: { email: "ALICE@example.test", depth: "direct" } } });
+  assert.deepEqual(JSON.parse(t.db.prepare("SELECT rule_json FROM nathan_groups WHERE id='by-email'").get().rule_json), { reportsTo: { user: "alice", depth: "direct" } });
+  assert.equal(t.members("by-email").length, 3);
+  await refused(op(t, ADMIN, { op: "rule.set", group: "by-email", rule: { reportsTo: { email: "nobody@example.test", depth: "all" } } }), "No Nathan user has that email");
+  const { READ_TOOLS, WRITE_TOOLS, requiredConfirm, isWriteTool } = await import("../src/mcp/protocol.mjs");
+  for (const name of ["nathan_groups_list", "nathan_group_get", "nathan_group_preview", "nathan_group_generators_list"])
+    assert.ok(READ_TOOLS.some(t => t.name === name && t.annotations.readOnlyHint), name);
+  for (const name of ["nathan_group_create", "nathan_group_set_rule", "nathan_group_member", "nathan_group_override", "nathan_group_owner",
+    "nathan_group_unfreeze", "nathan_group_attest", "nathan_group_generator", "nathan_group_delete"]) assert.ok(isWriteTool(name), name);
+  assert.equal(requiredConfirm("nathan_group_owner", { group: "g", email: "A@B.test", role: "primary" }), "CONFIRM TRANSFER g TO a@b.test");
+  assert.equal(requiredConfirm("nathan_group_owner", { group: "g", email: "a@b.test", role: "none" }), "CONFIRM REMOVE OWNER g a@b.test");
+  assert.equal(requiredConfirm("nathan_group_unfreeze", { group: "g" }), "CONFIRM UNFREEZE g");
+  assert.equal(requiredConfirm("nathan_group_member", { group: "g", email: "a@b.test", action: "add" }), "CONFIRM MEMBER add g a@b.test");
+  assert.equal(new Set([...READ_TOOLS, ...WRITE_TOOLS].map(t => t.name)).size, READ_TOOLS.length + WRITE_TOOLS.length);
+});

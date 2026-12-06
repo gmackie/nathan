@@ -6,9 +6,11 @@
  * profile matches the rule, plus include overrides, minus exclude overrides. Evaluation:
  * - computes the difference with the evaluator-owned rows (reason 'rule' or 'override');
  * - always removes blocked users at once (deprovisioning is never held back);
- * - otherwise, if the group is frozen, or the change is more than 25% of members and at least 5
- *   people (owner decision 2026-12-06), holds the change in nathan_group_pending and freezes the group
- *   instead; a group's first population, and a change its primary owner approved, never freeze;
+ * - otherwise, if the group is frozen, or the changes in the last 24 hours (this one included) are
+ *   more than 25% of the members at the start of that window and at least 5 people (owner decision
+ *   2026-12-06), holds the change in nathan_group_pending and freezes the group instead; directories
+ *   change people one request at a time, so the window stops a large change arriving piecemeal; a
+ *   group's first population, and a change its primary owner approved, never freeze;
  * - applies removals first, in batches that each start with a compare-and-set on eval_seq, so two
  *   evaluators never both apply (no duplicate feed rows); a group too large for one invocation is
  *   recomputed and continued, and marked populated only when complete.
@@ -25,13 +27,15 @@ type Statement = { sql: string; params: unknown[] };
 const statement = (sql: string, ...params: unknown[]): Statement => ({ sql, params });
 export const GROUP_LIMITS = { members: 20000, statementsPerBatch: 90, generatedGroups: 5000, generatorValues: 2000 };
 export const ATTESTATION = { dueDays: 90, freezeDays: 120 };
+/** Changes count toward the freeze over this window (seconds). */
+export const FREEZE_WINDOW = 86400;
 const SYSTEM = "system:groups";
 const NOT_BLOCKED = "ifnull(u.\"banned\",0) NOT IN (1,'1')";
 
 export type GroupRow = {
   id: string; name: string; description: string; kind: "static" | "rule" | "generated"; source: string; state: "active" | "frozen";
   frozen_reason: string | null; frozen_at: number | null; rule_json: string | null; rule_version: number; populated: number;
-  approved_change: number; eval_seq: number; generator_id: string | null; generator_key: string | null; orphaned: number;
+  approved_change: number; eval_seq: number; window_start: number | null; window_base: number; window_changes: number; generator_id: string | null; generator_key: string | null; orphaned: number;
   attested_at: number | null; attested_by: string | null; evaluated_at: number | null; created_at: number;
 };
 export type EvaluationResult = { group: string; added: number; removed: number; frozen: boolean; held: number; more: boolean };
@@ -118,8 +122,13 @@ export async function evaluateGroup(env: AuthEnv, groupId: string, budget?: Budg
   const diff = await membershipDiff(env, group);
   let seq = Number(group.eval_seq);
   const changes = diff.adds.length + diff.removes.length;
+  const now = Math.floor(Date.now() / 1000);
+  const fresh = !group.window_start || now - Number(group.window_start) > FREEZE_WINDOW;
+  const window = fresh ? { start: now, base: diff.current, changes: 0 } : { start: Number(group.window_start), base: Number(group.window_base), changes: Number(group.window_changes) };
+  const approved = Boolean(Number(group.approved_change));
+  const reset = approved || !Number(group.populated);
   const hold = group.state === "frozen" ||
-    (!Number(group.approved_change) && freezes({ current: diff.current, adds: diff.adds.length, removes: diff.removes.length, populated: Boolean(Number(group.populated)) }));
+    (!approved && freezes({ current: window.base, adds: window.changes + diff.adds.length, removes: diff.removes.length, populated: Boolean(Number(group.populated)) }));
   const batches: Statement[][] = [];
   let batch: Statement[] = [];
   const push = (...items: Statement[]) => {
@@ -162,7 +171,10 @@ export async function evaluateGroup(env: AuthEnv, groupId: string, budget?: Budg
       // A group counts as populated once it has members: an empty rule group (a typo, a missing
       // ladder) that later fills is still its first population, which never freezes.
       statement("UPDATE nathan_groups SET populated=CASE WHEN EXISTS (SELECT 1 FROM nathan_group_members WHERE group_id=?) THEN 1 ELSE populated END, " +
-        "approved_change=0, evaluated_at=unixepoch() WHERE id=?", groupId, groupId),
+        "approved_change=0, evaluated_at=unixepoch(), window_start=?, window_base=?, window_changes=? WHERE id=?", groupId,
+        // The first population and an approved change start a new window from the membership they produced.
+        reset ? now : window.start, reset ? diff.current + diff.adds.length - diff.removes.length - diff.blockedRemoves.length : window.base,
+        reset ? 0 : window.changes + changes, groupId),
       statement("DELETE FROM nathan_group_pending WHERE group_id=?", groupId));
     else if (last) body.push(statement("UPDATE nathan_groups SET evaluated_at=unixepoch() WHERE id=?", groupId));
     if (budget && budget.remaining < body.length + 1) { result.more = true; break; }

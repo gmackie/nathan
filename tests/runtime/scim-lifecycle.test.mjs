@@ -835,3 +835,70 @@ test("NATH-61 review: an invalid directory attribute never blocks a deactivation
   assert.ok(errors.some(m => m === "Ignored invalid directory attributes (values not stored): manager, title"), JSON.stringify(errors));
   assert.ok(!errors.some(m => m.includes("secret-manager-login")), "values never reach the error log");
 });
+
+test("NATH-62..65 end to end: SCIM attributes fill a rule group; owners act with a passkey step-up; a large HR change freezes until the primary owner approves", async () => {
+  const ENT = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+  await ok(await resync("acme"));
+  const v1 = (path, body) => studio("/studio/api/v1" + path, body);
+  const waitFor = async (check, label) => { for (let i = 0; i < 60; i++) { if (await check()) return; await sleep(100); } assert.fail("timed out: " + label); };
+  // A manager and eight reports, all pushed by the directory.
+  await user("u-grp-lead", "grp.lead@acme.example");
+  const lead = await ok(await scim("acme", "POST", "/Users", directoryUser("grp.lead@acme.example", "ext-grp-lead")), 201);
+  const reports = [];
+  for (let i = 0; i < 8; i++) {
+    await user("u-grp-" + i, "grp." + i + "@acme.example");
+    reports.push(await ok(await scim("acme", "POST", "/Users", { ...directoryUser("grp." + i + "@acme.example", "ext-grp-" + i),
+      schemas: [...okta.createUser.schemas, ENT], [ENT]: { costCenter: "7700", manager: { value: lead.id } } }), 201));
+  }
+  await user("u-grp-owner", "grp.owner@acme.example");
+  const created = await v1("/groups", { op: "group.create", id: "lead-team", name: "Lead's team", kind: "rule", owner: "grp.owner@acme.example",
+    rule: { reportsTo: { email: "grp.lead@acme.example", depth: "direct" } } });
+  assert.equal(created.status, 200, await created.clone().text());
+  const count = async () => (await one("SELECT count(*) AS n FROM nathan_group_members WHERE group_id='lead-team'")).n;
+  assert.equal(await count(), 8);
+
+  // The owner (not an administrator) needs a fresh passkey verification to change anything.
+  const owner = await insertSession(db, BETTER_AUTH_SECRET, "u-grp-owner");
+  const ownerApi = (path, body) => auth.fetch(AUTH_ORIGIN + "/groups/api" + path, body === undefined ? { headers: { Cookie: owner.cookie } } : {
+    method: "POST", body: JSON.stringify(body), headers: { Cookie: owner.cookie, Origin: AUTH_ORIGIN, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" } });
+  const listed = await ok(await ownerApi("/list"));
+  assert.deepEqual(listed.data.groups.map(g => [g.id, g.myRole, g.members]), [["lead-team", "primary", 8]]);
+  const exclude = { op: "override.set", group: "lead-team", email: "grp.0@acme.example", effect: "exclude", reason: "Contractor" };
+  const refused = await ownerApi("/apply", exclude);
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error.code, "step_up_required");
+  assert.equal((await ownerApi("/apply", { op: "generator.upsert", id: "x" })).status, 403);
+  await sql("INSERT INTO nathan_admin_assurance(session_id,user_id,method,verified_at) VALUES (?,?,'passkey',unixepoch())", owner.id, "u-grp-owner");
+  await ok(await ownerApi("/apply", exclude));
+  assert.equal(await count(), 7);
+  // Another account sees nothing of the group.
+  const stranger = await insertSession(db, BETTER_AUTH_SECRET, "u-grp-1");
+  assert.equal((await auth.fetch(AUTH_ORIGIN + "/groups/api/detail?id=lead-team", { headers: { Cookie: stranger.cookie } })).status, 404);
+
+  // HR moves five reports to another manager, one SCIM request each. The first four apply (four
+  // changes is under the floor of 5); the fifth makes 5 of 7 in 24 hours, more than 25%: it freezes.
+  await user("u-grp-lead2", "grp.lead2@acme.example");
+  const lead2 = await ok(await scim("acme", "POST", "/Users", directoryUser("grp.lead2@acme.example", "ext-grp-lead2")), 201);
+  for (const r of reports.slice(1, 6)) await ok(await scim("acme", "PATCH", "/Users/" + r.id, { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+    Operations: [{ op: "Replace", path: ENT + ":manager", value: lead2.id }] }));
+  await waitFor(async () => (await one("SELECT state FROM nathan_groups WHERE id='lead-team'")).state === "frozen", "freeze");
+  // Evaluations run after each request and may batch two changes; whatever the timing, the members
+  // left once the held removals apply are the two who did not move.
+  let detail, frozenCount;
+  await waitFor(async () => {
+    detail = await ok(await ownerApi("/detail?id=lead-team"));
+    frozenCount = await count();
+    return detail.data.held && frozenCount - detail.data.held.removes === 2;
+  }, "every move applied or held");
+  assert.equal(detail.data.held.adds, 0);
+  assert.ok(detail.data.held.removes >= 1);
+  // Deprovisioning is never held back: a deactivated member leaves at once.
+  await ok(await scim("acme", "PATCH", "/Users/" + reports[7].id, { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations: [{ op: "Replace", path: "active", value: false }] }));
+  await waitFor(async () => await count() === frozenCount - 1, "blocked member removed");
+  await ok(await ownerApi("/apply", { op: "unfreeze", group: "lead-team", confirm: "CONFIRM UNFREEZE lead-team" }));
+  await waitFor(async () => await count() === 1, "approved change applied");
+  assert.deepEqual((await all("SELECT user_id FROM nathan_group_members WHERE group_id='lead-team'")).map(r => r.user_id), ["u-grp-6"]);
+  const kinds = (await all("SELECT kind FROM nathan_rbac_changes WHERE principal_id='lead-team' ORDER BY seq")).map(r => r.kind);
+  assert.ok(kinds.includes("group.frozen") && kinds.includes("group.unfrozen"), JSON.stringify(kinds));
+  assert.ok((await all("SELECT action FROM nathan_security_audit WHERE actor='u-grp-owner'")).some(r => r.action === "group_unfreeze"));
+});

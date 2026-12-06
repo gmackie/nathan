@@ -86,6 +86,24 @@ function parseRule(rule: unknown) {
   try { return validateRule(rule); }
   catch (error) { throw refuse(error instanceof RuleError ? error.message : "Invalid rule"); }
 }
+/**
+ * Accepts `reportsTo: { email }` as well as `{ user }` (people know emails, rules store ids), then
+ * validates. A copy is returned; the input is not changed.
+ */
+async function resolveRule(env: AuthEnv, rule: unknown): Promise<any> {
+  const walk = async (node: any, depth: number): Promise<any> => {
+    if (depth > 10 || !node || typeof node !== "object" || Array.isArray(node)) return node;
+    if (Array.isArray(node.all)) return { ...node, all: await Promise.all(node.all.map((c: any) => walk(c, depth + 1))) };
+    if (Array.isArray(node.any)) return { ...node, any: await Promise.all(node.any.map((c: any) => walk(c, depth + 1))) };
+    if (node.not) return { ...node, not: await walk(node.not, depth + 1) };
+    if (node.reportsTo && typeof node.reportsTo === "object" && node.reportsTo.email !== undefined && node.reportsTo.user === undefined) {
+      const { email, ...rest } = node.reportsTo;
+      return { ...node, reportsTo: { ...rest, user: (await userByEmail(env, email)).id } };
+    }
+    return node;
+  };
+  return parseRule(await walk(rule, 0));
+}
 async function ruleUsersExist(env: AuthEnv, rule: unknown) {
   for (const id of ruleUsers(rule))
     if (!await first(env, 'SELECT 1 AS ok FROM "user" WHERE "id"=?', id)) throw refuse("A reportsTo user does not exist");
@@ -211,7 +229,7 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
 
 /** What a rule would do to a group (or, without a group, who it matches). Read-only. */
 export async function previewRule(env: AuthEnv, actor: GroupActor, input: { group?: unknown; rule: unknown }) {
-  const rule = parseRule(input.rule);
+  const rule = await resolveRule(env, input.rule);
   await ruleUsersExist(env, rule);
   let target: { id: string; rule_json: string | null; populated: number; approved_change: number } = { id: "", rule_json: null, populated: 0, approved_change: 0 };
   if (input.group !== undefined && input.group !== null && input.group !== "") target = (await authorize(env, actor, input.group, "owner")).group;
@@ -240,7 +258,7 @@ async function createGroup(env: AuthEnv, actor: GroupActor, body: any) {
   const description = text(body.description, 200, "Description");
   const kind = body.kind === "rule" ? "rule" : body.kind === "static" || body.kind === undefined ? "static" : null;
   if (!kind) throw refuse("A new group is static or rule");
-  const rule = kind === "rule" ? parseRule(body.rule) : null;
+  const rule = kind === "rule" ? await resolveRule(env, body.rule) : null;
   if (rule) await ruleUsersExist(env, rule);
   if (await first(env, "SELECT 1 AS ok FROM nathan_groups WHERE id=?", body.id)) throw refuse("A group with that id already exists");
   if (Number((await first<{ n: number }>(env, "SELECT count(*) AS n FROM nathan_groups WHERE kind<>'generated'"))?.n ?? 0) >= MAX_STATIC_AND_RULE_GROUPS) throw refuse("Too many groups");
@@ -262,7 +280,7 @@ async function setRule(env: AuthEnv, actor: GroupActor, body: any) {
   if (group.source === "scim") throw refuse("Membership of SCIM-mapped groups is managed by the directory");
   if (group.kind === "generated") throw refuse("A generated group's rule comes from its generator; change the generator");
   if (group.kind === "static" && !actor.admin) throw refuse("Only administrators turn a static group into a rule group", 403);
-  const rule = parseRule(body.rule);
+  const rule = await resolveRule(env, body.rule);
   await ruleUsersExist(env, rule);
   const json = JSON.stringify(rule);
   if (json === group.rule_json) return { group: group.id, changed: false };
@@ -455,7 +473,7 @@ async function upsertGenerator(env: AuthEnv, actor: GroupActor, body: any) {
     throw refuse("Choose an attribute: cost center, department, division, organization, title, employee type or level");
   const scope = kind === "manager" ? body.scope : null;
   if (kind === "manager" && scope !== "direct" && scope !== "all") throw refuse("Choose direct reports or the whole organization");
-  const filter = body.filter === undefined || body.filter === null ? null : parseRule(body.filter);
+  const filter = body.filter === undefined || body.filter === null ? null : await resolveRule(env, body.filter);
   if (filter) await ruleUsersExist(env, filter);
   const owner = body.owner ? await userByEmail(env, body.owner) : null;
   const shape = { kind, attribute, scope, filter_json: filter ? JSON.stringify(filter) : null };
@@ -497,7 +515,7 @@ export async function previewGenerator(env: AuthEnv, actor: GroupActor, body: an
   if (!actor.admin) throw refuse("Only administrators manage generators", 403);
   const kind = body.kind === "attribute" || body.kind === "manager" ? body.kind : null;
   if (!kind) throw refuse("A generator makes groups per attribute value or per manager");
-  const filter = body.filter ? parseRule(body.filter) : null;
+  const filter = body.filter ? await resolveRule(env, body.filter) : null;
   const shape = { kind, attribute: kind === "attribute" ? body.attribute : null, scope: kind === "manager" ? body.scope ?? "direct" : null, filter_json: filter ? JSON.stringify(filter) : null };
   let keys: Map<string, string>;
   try { keys = await generatorKeys(env, shape as GeneratorRow); } catch (error) { throw refuse(error instanceof Error ? error.message : "Invalid generator"); }

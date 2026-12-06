@@ -19,6 +19,11 @@ ALTER TABLE nathan_groups ADD COLUMN populated INTEGER NOT NULL DEFAULT 0 CHECK(
 -- several invocations if large, without freezing again; cleared once membership matches.
 ALTER TABLE nathan_groups ADD COLUMN approved_change INTEGER NOT NULL DEFAULT 0 CHECK(approved_change IN (0,1));
 ALTER TABLE nathan_groups ADD COLUMN eval_seq INTEGER NOT NULL DEFAULT 0 CHECK(eval_seq >= 0);
+-- The 25% freeze counts changes over a 24-hour window against membership at the window's start, so a
+-- directory that moves people one SCIM request at a time cannot slip a large change past it.
+ALTER TABLE nathan_groups ADD COLUMN window_start INTEGER;
+ALTER TABLE nathan_groups ADD COLUMN window_base INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nathan_groups ADD COLUMN window_changes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE nathan_groups ADD COLUMN evaluated_at INTEGER;
 ALTER TABLE nathan_groups ADD COLUMN attested_at INTEGER;
 ALTER TABLE nathan_groups ADD COLUMN attested_by TEXT;

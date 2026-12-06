@@ -7,6 +7,7 @@ import { isAdminPrincipal, listClients, listApplications, listSso, listUsers, re
 import {loadVerifiedRealm,listRealmClients} from "./domain-realm";
 import { liveSession } from "../shared/token-claims.mjs";
 import { registerClient, updateRedirects, rotateSecret, deleteClient } from "./mcp-clients";
+import { applyGroupOperation, groupDetail, listGenerators, listGroups, previewRule } from "./groups/service";
 import { MCP_VERSION, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
 
@@ -96,6 +97,12 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
   if(name==="nathan_sso_list")return {providers:await listSso(env)};
   if(name==="nathan_scim_list")return {connections:await listScimConnections(env)};
   if(name==="nathan_audit_recent")return {events:await recentAudit(env)};
+  // NATH-65: the MCP principal is a stepped-up Nathan administrator (authenticatedPrincipal).
+  const admin={userId:principal.actor,admin:true};
+  if(name==="nathan_groups_list")return listGroups(env,admin,{search:args.search,kind:args.kind,attention:args.attention===true});
+  if(name==="nathan_group_get")return groupDetail(env,admin,args.group,{offset:Number(args.offset??0),search:args.search});
+  if(name==="nathan_group_preview")return previewRule(env,admin,{group:args.group,rule:args.rule});
+  if(name==="nathan_group_generators_list")return listGenerators(env);
   if(isWriteTool(name)){
     if(!await checkWritePrivilege(env,principal))throw Error("Write tools require explicit server enablement, nathan:admin scope and a live session");
     if(args.confirm!==requiredConfirm(name,args))throw Error("Explicit confirmation string does not match requested change");
@@ -112,6 +119,20 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     if(name==="nathan_client_update_redirects")return updateRedirects(env,principal,args);
     if(name==="nathan_client_rotate_secret")return rotateSecret(env,principal,args);
     if(name==="nathan_client_delete")return deleteClient(env,principal,args);
+    // NATH-65: group writes go through the same service (and its audit) as Studio.
+    const groupOp:Record<string,(a:any)=>any>={
+      nathan_group_create:a=>({op:"group.create",id:a.id,name:a.name,description:a.description,kind:a.kind,rule:a.rule,owner:a.owner}),
+      nathan_group_set_rule:a=>({op:"rule.set",group:a.group,rule:a.rule}),
+      nathan_group_member:a=>({op:a.action==="remove"?"member.remove":"member.add",group:a.group,email:a.email}),
+      nathan_group_override:a=>a.effect==="none"?{op:"override.remove",group:a.group,email:a.email}
+        :{op:"override.set",group:a.group,email:a.email,effect:a.effect,expiresAt:a.expiresAt,reason:a.reason},
+      nathan_group_owner:a=>({op:"owner.set",group:a.group,email:a.email,role:a.role,confirm:a.confirm}),
+      nathan_group_unfreeze:a=>({op:"unfreeze",group:a.group,confirm:a.confirm}),
+      nathan_group_attest:a=>({op:"attest",group:a.group,note:a.note}),
+      nathan_group_generator:a=>({op:"generator.upsert",id:a.id,name:a.name,kind:a.kind,attribute:a.attribute,scope:a.scope,filter:a.filter,owner:a.owner,enabled:a.enabled}),
+      nathan_group_delete:a=>({op:"group.delete",group:a.group,confirm:a.confirm})
+    };
+    if(groupOp[name])return applyGroupOperation(env,{userId:principal.actor,admin:true},groupOp[name](args));
   }
   throw Error("Tool not supported");
 }
