@@ -18,6 +18,7 @@
 import type { AuthEnv } from "../env";
 import { scimCallerHeaders } from "./caller.ts";
 import { changeStatement, auditStatement } from "../../shared/rbac-store.mjs";
+import { clearSourceValues, refreshReportsOf } from "../../shared/directory-profile.mjs";
 import { guarded, reject, requireConnection } from "./lifecycle-admin.ts";
 import { otherActiveAdmins, recordError, scimBanReason } from "./lifecycle.ts";
 
@@ -166,6 +167,10 @@ async function unlink(env: AuthEnv, connection: string, input: any, actor: strin
       "Unlinked by an administrator; not linked automatically again", "Unlinked by an administrator", connection, user.scimId),
     statement("UPDATE nathan_scim_reviews SET state='superseded', decided_by=?, decided_at=unixepoch() WHERE connection_id=? AND scim_id=? AND state IN ('pending','approved')",
       actor, connection, user.scimId),
+    // NATH-61: the connection's directory attributes leave with the link, and reports naming this
+    // user as manager through the connection no longer resolve to them.
+    ...clearSourceValues(user.userId, "scim", connection),
+    ...refreshReportsOf("scim", connection, user.scimId),
     changeStatement({ kind: "user.unlinked", principalType: "user", principalId: user.userId, detail: { connection }, actor }),
     auditStatement(actor, "scim_user_unlink", connection + ":" + user.userId, "succeeded")
   ]);

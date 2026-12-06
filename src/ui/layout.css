@@ -425,3 +425,34 @@
 @media (max-width: 767px) {
   .nathan-studio-main { padding: 12px 16px 32px; }
 }
+
+/*
+ * NATH-65: group management (Studio's Groups panel and the owners' /groups page). Structure only, on
+ * Kumo tokens, like the rest of Studio.
+ */
+.nathan-groups-page { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.nathan-groups-page-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; justify-content: space-between; }
+.nathan-groups-page-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+.nathan-groups-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.nathan-groups-tile {
+  display: grid; gap: 2px; text-align: left; padding: 12px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-base); color: inherit; font: inherit;
+}
+.nathan-groups-tile:hover { background: var(--color-kumo-recessed); }
+.nathan-groups-tile:focus-visible { outline: 2px solid var(--color-kumo-brand, currentColor); outline-offset: 2px; }
+.nathan-groups-tile[aria-pressed="true"] { border-color: var(--color-kumo-brand, currentColor); box-shadow: inset 0 0 0 1px var(--color-kumo-brand, currentColor); }
+.nathan-groups-tile-count { font-size: 22px; font-weight: 600; color: var(--text-color-kumo-strong); line-height: 1.2; }
+.nathan-groups-tile-label { font-size: 14px; font-weight: 600; }
+.nathan-groups-tile-hint { font-size: 12px; }
+.nathan-groups-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+.nathan-groups-name { display: grid; gap: 2px; justify-items: start; }
+.nathan-groups-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.nathan-groups-header { display: grid; gap: 8px; }
+.nathan-groups-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.nathan-groups-builder { gap: 12px; }
+.nathan-groups-condition {
+  display: grid; gap: 8px; padding: 12px; border-radius: 8px;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-recessed);
+}
+.nathan-groups-condition-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; }
+.nathan-groups-nested { display: grid; gap: 8px; padding-left: 12px; border-left: 2px solid var(--color-kumo-hairline); }

@@ -184,6 +184,12 @@ export type Outcome =
   | { kind: "ok"; message: string; data?: unknown; secret?: boolean }
   | { kind: "error"; error: ApiError | Error };
 
+/**
+ * NATH-65: pages outside Studio (the owners' /groups page) confirm a step-up in place with a
+ * passkey instead of sending people to admin setup.
+ */
+export const StepUpRecovery = createContext<(() => ReactNode) | null>(null);
+
 function recovery(error: ApiError | Error): ReactNode {
   if (!(error instanceof ApiError)) return null;
   if (error.code === "step_up_required") return <LinkButton href="/security?setup=admin" variant="secondary" size="sm">Verify your authenticator</LinkButton>;
@@ -193,9 +199,11 @@ function recovery(error: ApiError | Error): ReactNode {
 }
 
 export function ErrorBanner({ error }: { error: ApiError | Error }) {
+  const stepUp = useContext(StepUpRecovery);
+  const action = stepUp && error instanceof ApiError && error.code === "step_up_required" ? stepUp() : recovery(error);
   const issues = error instanceof ApiError && error.issues?.length
     ? error.issues.map(i => (i.path ? i.path + ": " : "") + i.message).join("; ") : undefined;
-  return <Banner variant="error" icon={icon(XCircle)} title={error.message} description={issues} action={recovery(error)} />;
+  return <Banner variant="error" icon={icon(XCircle)} title={error.message} description={issues} action={action} />;
 }
 
 /**

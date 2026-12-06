@@ -58,6 +58,8 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_enrollment_code_guard_totp ON twoFactor", "nathan_enrollment_code_guard_totp_verify ON twoFactor",
       "nathan_enrollment_code_spent_passkey ON passkey", "nathan_enrollment_code_spent_totp ON twoFactor",
       "nathan_enrollment_code_spent_totp_verify ON twoFactor", "nathan_erase_app_credentials ON user",
+      "nathan_group_dirty_profile_delete ON nathan_user_profiles", "nathan_group_dirty_profile_insert ON nathan_user_profiles",
+      "nathan_group_dirty_profile_update ON nathan_user_profiles", "nathan_group_dirty_user_ban ON user",
       "nathan_invalidate_changed_totp ON twoFactor", "nathan_keep_required_admin_passkey ON passkey",
       "nathan_rbac_feed_user_ban ON user", "nathan_rbac_feed_user_delete ON user",
       "nathan_realm_client_link_disabled ON nathan_realm_clients", "nathan_realm_client_starts_disabled ON oauthClient",

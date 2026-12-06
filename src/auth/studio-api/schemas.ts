@@ -207,6 +207,46 @@ export const rbacInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("sync"), app: appId, manifest: z.record(z.string(), z.unknown()),
     prune: z.boolean().optional(), dryRun: z.boolean().optional(), confirm: confirm.optional(), confirmPrune: confirm.optional() })
 ]);
+// ---- Groups (NATH-62..65) ------------------------------------------------------------------------
+
+const groupId = z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/, "Lowercase letters, digits, - or _, starting with a letter");
+/** Rules are validated by src/shared/group-rules.mjs; here only their size is bounded. */
+const groupRule = z.unknown();
+export const groupsQuery = z.looseObject({ search: text(100).optional(), kind: z.enum(["static", "rule", "generated"]).optional(), attention: z.enum(["1", "true"]).optional() });
+export const groupDetailQuery = z.looseObject({ id: groupId, offset: z.string().regex(/^\d{1,6}$/).optional(), search: text(100).optional() });
+export const groupPreviewInput = z.looseObject({ group: groupId.optional(), rule: groupRule });
+export const generatorPreviewInput = z.looseObject({ kind: z.enum(["attribute", "manager"]), attribute: text(32).optional(),
+  scope: z.enum(["direct", "all"]).optional(), filter: groupRule.optional() });
+export const groupInput = z.discriminatedUnion("op", [
+  z.looseObject({ op: z.literal("group.create"), id: groupId, name: text(100), description: text(200).optional(),
+    kind: z.enum(["static", "rule"]).optional(), rule: groupRule.optional(), owner: emailAddress.optional() }),
+  z.looseObject({ op: z.literal("group.update"), group: groupId, name: text(100).optional(), description: text(200).optional() }),
+  z.looseObject({ op: z.literal("group.delete"), group: groupId, confirm }),
+  z.looseObject({ op: z.literal("rule.set"), group: groupId, rule: groupRule }),
+  z.looseObject({ op: z.literal("member.add"), group: groupId, email: emailAddress }),
+  z.looseObject({ op: z.literal("member.remove"), group: groupId, email: emailAddress }),
+  z.looseObject({ op: z.literal("override.set"), group: groupId, email: emailAddress, effect: z.enum(["include", "exclude"]),
+    expiresAt: z.union([text(40), z.number().int(), z.null()]).optional(), reason: text(200).optional() }),
+  z.looseObject({ op: z.literal("override.remove"), group: groupId, email: emailAddress }),
+  z.looseObject({ op: z.literal("owner.set"), group: groupId, email: emailAddress, role: z.enum(["primary", "secondary", "none"]), confirm: confirm.optional() }),
+  z.looseObject({ op: z.literal("unfreeze"), group: groupId, fingerprint: text(64), confirm }),
+  z.looseObject({ op: z.literal("attest"), group: groupId, note: text(500).optional() }),
+  z.looseObject({ op: z.literal("generator.upsert"), id: text(31), name: text(100), kind: z.enum(["attribute", "manager"]),
+    attribute: text(32).optional(), scope: z.enum(["direct", "all"]).optional(), filter: groupRule.optional(), owner: emailAddress.optional(), enabled: z.boolean().optional() }),
+  z.looseObject({ op: z.literal("generator.delete"), id: text(31), confirm }),
+  z.looseObject({ op: z.literal("work.run") })
+]);
+
+// ---- Directory attributes (NATH-61) --------------------------------------------------------------
+
+export const directoryUserQuery = z.looseObject({ id: userId });
+export const directoryInput = z.discriminatedUnion("op", [
+  z.looseObject({ op: z.literal("set"), userId,
+    attributes: z.record(z.string().max(64), z.union([text(254), z.boolean(), z.null()])) }),
+  z.looseObject({ op: z.literal("ladder"), levels: z.array(text(128)).max(200), confirm }),
+  z.looseObject({ op: z.literal("priority"), kind: z.enum(["scim", "hris", "sis"]), id: connectionId,
+    priority: z.number().int().min(1).max(1000) })
+]);
 export const directoryClientInput = z.looseObject({ name: z.string().min(1).max(100), confirm });
 
 // ---- Access tokens --------------------------------------------------------------------------------

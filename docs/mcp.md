@@ -53,6 +53,7 @@ This initial implementation uses Nathan's own strict stateless JSON-RPC adapter 
 - \`nathan_apps_list\`
 - \`nathan_sso_list\`
 - \`nathan_audit_recent\`
+- Groups (NATH-65, see [groups.md](groups.md)): \`nathan_groups_list\` (\`attention: true\` for groups that need action), \`nathan_group_get\`, \`nathan_group_preview\` (who a rule matches and whether a change would freeze), \`nathan_group_generators_list\`.
 
 ## Write tools
 
@@ -63,6 +64,21 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
 - \`nathan_app_set_enabled\`: \`CONFIRM ENABLE app-id\` or \`CONFIRM DISABLE app-id\`.
 - \`nathan_client_set_disabled\`: \`CONFIRM DISABLE client-id\` or \`CONFIRM ENABLE client-id\`.
 - \`nathan_client_register\`, \`nathan_client_update_redirects\`, \`nathan_client_rotate_secret\`, \`nathan_client_delete\`: see [Registering app clients](#registering-app-clients-nath-57).
+- Groups (NATH-65), through the same service, rules and audit as Studio:
+
+  | Tool | Confirmation |
+  | --- | --- |
+  | \`nathan_group_create\` | \`CONFIRM CREATE GROUP <id>\` |
+  | \`nathan_group_set_rule\` | \`CONFIRM RULE <group>\` |
+  | \`nathan_group_member\` (static groups) | \`CONFIRM MEMBER <add or remove> <group> <email>\` |
+  | \`nathan_group_override\` (include, exclude or none; optional \`expiresAt\`) | \`CONFIRM OVERRIDE <INCLUDE, EXCLUDE or NONE> <group> <email>\` |
+  | \`nathan_group_owner\` | \`CONFIRM OWNER <group> <email>\` (secondary), \`CONFIRM TRANSFER <group> TO <email>\` (primary), \`CONFIRM REMOVE OWNER <group> <email>\` (none) |
+  | \`nathan_group_unfreeze\` (pass \`fingerprint\` from \`nathan_group_get\` → \`held.fingerprint\`) | \`CONFIRM UNFREEZE <group>\` |
+  | \`nathan_group_attest\` | \`CONFIRM ATTEST <group>\` |
+  | \`nathan_group_generator\` | \`CONFIRM GENERATOR <id>\` |
+  | \`nathan_group_delete\` | \`CONFIRM DELETE GROUP <group>\` |
+
+  Emails in confirmations are lowercase. The MCP principal is a stepped-up administrator, so group tools act with administrator rights. Group owners who are not administrators use the \`/groups\` page.
 
 Every write checks current admin status, current session status, account role, the scope, and an explicit operation-specific confirmation. Successful and unsuccessful write attempts are recorded in \`nathan_security_audit\`.
 

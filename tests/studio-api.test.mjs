@@ -704,3 +704,69 @@ test("legacy installations never skip the forced step-up for fleet and fleet-chi
   t.env.NATHAN_BOOTSTRAP_REQUIRED = "true";
   assert.equal((await call(t, "/fleet/invitations", { session: "admin" })).status, 200);
 });
+
+// ---- Directory attributes (NATH-61) -------------------------------------------------------------
+
+test("directory attributes: Studio overrides by key, manager by email, ladder ranks, audit names keys never values", async () => {
+  const t = setup();
+  const post = body => call(t, "/directory", { method: "POST", session: "admin", body });
+  t.run("INSERT INTO nathan_user_attribute_values(user_id,key,source_kind,source_id,value,updated_by) VALUES ('u-user','costCenter','scim','acme','4100','scim:acme'),('u-user','level','scim','acme','IC5','scim:acme')");
+  let r = await post({ op: "set", userId: "u-user", attributes: { costCenter: "9999", manager: "BOB@example.test", isManager: true } });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.deepEqual(r.json.data.changed, ["costCenter", "isManager", "manager"]);
+  r = await call(t, "/directory/user?id=u-user", { session: "admin" });
+  assert.equal(r.status, 200);
+  const view = r.json.data;
+  assert.equal(view.profile.costCenter, "9999");
+  assert.equal(view.profile.manager.email, "bob@example.test");
+  assert.equal(view.profile.isManager, true);
+  assert.equal(view.profile.isManagerSource, "flag");
+  assert.equal(view.profile.level, "IC5");
+  assert.equal(view.profile.levelRank, null);
+  assert.deepEqual(view.values.find(v => v.key === "manager"), { key: "manager", source: "studio", value: "bob@example.test", updatedBy: "u-admin", updatedAt: view.values.find(v => v.key === "manager").updatedAt });
+  assert.ok(view.values.some(v => v.key === "costCenter" && v.source === "scim:acme" && v.value === "4100"), "source values stay visible under the override");
+
+  // Clearing the override lets the source apply again; a replay changes nothing.
+  r = await post({ op: "set", userId: "u-user", attributes: { costCenter: null } });
+  assert.deepEqual(r.json.data.changed, ["costCenter"]);
+  assert.deepEqual((await post({ op: "set", userId: "u-user", attributes: { costCenter: null } })).json.data.changed, []);
+  assert.equal((await call(t, "/directory/user?id=u-user", { session: "admin" })).json.data.profile.costCenter, "4100");
+
+  // Ladder: lowest first, explicit confirmation, re-ranks existing profiles.
+  assert.equal((await post({ op: "ladder", levels: ["IC4", "IC5"], confirm: "yes" })).status, 409);
+  assert.equal((await post({ op: "ladder", levels: ["IC4", "ic4"], confirm: "CONFIRM LEVEL LADDER" })).status, 409, "duplicates (any case) are refused");
+  assert.equal((await post({ op: "ladder", levels: ["IC3", "IC4", "IC5"], confirm: "CONFIRM LEVEL LADDER" })).status, 200);
+  assert.equal((await call(t, "/directory/user?id=u-user", { session: "admin" })).json.data.profile.levelRank, 2);
+  assert.deepEqual((await call(t, "/directory/settings", { session: "admin" })).json.data.levels, ["IC3", "IC4", "IC5"]);
+
+  // Refusals: own manager, unknown manager, unknown key, bad value, unknown user, unknown source.
+  for (const [body, message] of [
+    [{ op: "set", userId: "u-user", attributes: { manager: "user@example.test" } }, "A user cannot be their own manager"],
+    [{ op: "set", userId: "u-user", attributes: { manager: "nobody@example.test" } }, "Manager not found: give a Nathan user's email"],
+    [{ op: "set", userId: "u-user", attributes: { salary: "1" } }, "Unknown directory attribute"],
+    [{ op: "set", userId: "u-user", attributes: { title: "a\u0000b" } }, "Invalid value for title"],
+    [{ op: "set", userId: "u-nobody", attributes: { title: "x" } }, "User not found"],
+    [{ op: "priority", kind: "scim", id: "missing", priority: 5 }, "Unknown attribute source"],
+    [{ op: "set", userId: "u-user", attributes: { manager: "x".repeat(140) + "@example.test" } }, "Manager not found: give a Nathan user's email"]
+  ]) {
+    const refused = await post(body);
+    assert.equal(refused.status, 409, JSON.stringify(body));
+    assert.equal(refused.json.error.message, message);
+  }
+  const rows = t.auditRows().filter(a => a.action.startsWith("directory_"));
+  assert.ok(rows.some(a => a.action === "directory_attributes_set" && a.target === "u-user:costCenter,isManager,manager" && a.outcome === "succeeded"));
+  assert.ok(rows.some(a => a.action === "directory_attributes_set" && a.target === "u-user" && a.outcome === "rejected"));
+  assert.ok(rows.some(a => a.action === "directory_level_ladder_set" && a.outcome === "succeeded"));
+  assert.ok(!JSON.stringify(rows).includes("9999") && !JSON.stringify(rows).includes("bob@"), "values never reach the audit log");
+});
+
+test("directory source priority re-resolves the source's users", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_scim_connections(id,domain,created_by) VALUES ('acme','example.test','t'),('hr2','example.test','t')");
+  t.run("INSERT INTO nathan_user_attribute_values(user_id,key,source_kind,source_id,value,updated_by) VALUES ('u-user','department','scim','acme','A','s'),('u-user','department','scim','hr2','B','s')");
+  const post = body => call(t, "/directory", { method: "POST", session: "admin", body });
+  assert.equal((await post({ op: "priority", kind: "scim", id: "hr2", priority: 5 })).status, 200);
+  assert.equal((await call(t, "/directory/user?id=u-user", { session: "admin" })).json.data.profile.department, "B");
+  assert.equal((await post({ op: "priority", kind: "scim", id: "hr2", priority: 500 })).status, 200);
+  assert.equal((await call(t, "/directory/user?id=u-user", { session: "admin" })).json.data.profile.department, "A");
+});
