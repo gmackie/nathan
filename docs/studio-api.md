@@ -130,6 +130,9 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/rbac/groups` | rbac.groups.read | — | | `listGroups` |
 | GET | `/rbac/group?id=` | rbac.group.read | `rbacGroupQuery` | | `groupMembers` |
 | POST | `/rbac` | rbac.apply | `rbacInput` (`op`) | 64 KB | `applyRbacOperation` |
+| GET | `/directory/user?id=` | directory.user.read | `directoryUserQuery` | | `directoryProfile` |
+| GET | `/directory/settings` | directory.settings.read | — | | `directorySettings` |
+| POST | `/directory` | directory.apply | `directoryInput` (`op`: `set`, `ladder`, `priority`) | 32 KB | `applyDirectoryOperation` |
 | POST | `/directory/clients` | directory.clients.create | `directoryClientInput` | 64 KB | `createDirectoryClient` |
 | GET | `/tokens` | tokens.read | — | | `tokenOverview` |
 | POST | `/tokens` | tokens.apply | `tokenInput` (`op`) | 8 KB | `applyTokenOperation` |

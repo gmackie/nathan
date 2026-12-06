@@ -5,6 +5,7 @@ import {applyUserPatch,applyGroupPatch,sameUser,sameGroup,ScimError} from "./pat
 import {loadPolicy,applyUser,applyGroup,markSynced,recordError,Budget,RECONCILE_LIMITS,type UserSnapshot,type GroupSnapshot,type ConnectionPolicy} from "./lifecycle";
 import {deliverLogouts} from "../logout-queue";
 import {isScimCaller} from "./caller.ts";
+import {scimAttributeMembers,ENTERPRISE_URN,NATHAN_URN} from "../../shared/directory-attributes.mjs";
 
 const SCIM_ERROR="urn:ietf:params:scim:api:messages:2.0:Error";
 const ID=/^[0-9a-f-]{36}$/i;
@@ -15,7 +16,7 @@ const RATE_LIMIT=600;
 /** Internal administrator operations: only src/auth/scim/lifecycle-admin.ts and reviews.ts call them,
  * with X-Nathan-SCIM-Admin naming the operation; the public SCIM route never forwards /__ paths. */
 const ADMIN_OPS:Record<string,string>={"/__nathan/resync":"POST","/__nathan/requeue":"POST","/__nathan/outbox":"GET","/__nathan/skip":"POST"};
-type UserRow={id:string;external_id:string;user_name:string;display_name:string;emails_json:string;
+type UserRow={id:string;external_id:string;user_name:string;display_name:string;emails_json:string;attributes_json:string;
   active:number;deleted:number;revision:number;created_at:number;updated_at:number};
 type GroupRow={id:string;display_name:string;external_id:string|null;deleted:number;revision:number;created_at:number;updated_at:number};
 type Outcome={applied:number;deprovisioned:boolean;more:boolean;removalsPending:boolean};
@@ -29,6 +30,11 @@ const version=(revision:number)=>'W/"'+revision+'"';
 const instant=(value:number)=>new Date(value).toISOString();
 function checkedVersion(ifMatch:string|null,revision:number){
   if(ifMatch && ifMatch!=="*" && ifMatch!==version(revision))throw new Error("SCIM ETag no longer matches the current resource");
+}
+/** Stored attributes; a row written before NATH-61 has none. */
+function attributesOf(row:{attributes_json?:string|null}):Record<string,string>{
+  try{const value=JSON.parse(row.attributes_json||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?value:{}}
+  catch{return {}}
 }
 /** Reconciliation could not apply a staged change to D1; the request must fail so the directory retries. */
 class ReconcileError extends Error {}
@@ -70,6 +76,10 @@ export class NathanScimDirectory {
       this.sql.exec("ALTER TABLE scim_groups ADD COLUMN external_id TEXT");
     this.sql.exec(DIRECTORY_LIFECYCLE_SCHEMA);
     this.sql.exec(DIRECTORY_TOMBSTONE_SCHEMA);
+    // NATH-61: directory attributes (manager, cost center, level, ...) staged with each user.
+    for(const table of ["scim_users","scim_user_tombstones"])
+      if(!this.query<{name:string}>("PRAGMA table_info("+table+")").some(c=>c.name==="attributes_json"))
+        this.sql.exec("ALTER TABLE "+table+" ADD COLUMN attributes_json TEXT NOT NULL DEFAULT '{}'");
     if(!this.query<{value:string}>("SELECT value FROM scim_meta WHERE key='tombstones'").length)
       ctx.storage.transactionSync(()=>this.sql.exec(DIRECTORY_TOMBSTONE_MIGRATION));
   }
@@ -109,8 +119,9 @@ export class NathanScimDirectory {
       kind,id,revision,force?1:0,Date.now());
   }
   private user(row:UserRow,base:string){
-    return {schemas:[SCIM_USER],id:row.id,externalId:row.external_id,userName:row.user_name,
-      displayName:row.display_name,emails:JSON.parse(row.emails_json),active:row.active===1,
+    const attributes=scimAttributeMembers(attributesOf(row));
+    return {schemas:[SCIM_USER,...attributes.schemas],id:row.id,externalId:row.external_id,userName:row.user_name,
+      displayName:row.display_name,emails:JSON.parse(row.emails_json),active:row.active===1,...attributes.members,
       meta:{resourceType:"User",created:instant(row.created_at),lastModified:instant(row.updated_at),
         version:version(row.revision),location:base+"/Users/"+row.id}};
   }
@@ -127,7 +138,7 @@ export class NathanScimDirectory {
   private getGroup(id:string){return this.query<GroupRow>("SELECT * FROM scim_groups WHERE id=? AND deleted=0",id)[0]||null}
   private staged(row:UserRow):Staged{
     return {userName:row.user_name,externalId:row.external_id,displayName:row.display_name,
-      emails:JSON.parse(row.emails_json),active:row.active===1};
+      emails:JSON.parse(row.emails_json),active:row.active===1,attributes:attributesOf(row)};
   }
   private membersExist(ids:string[]){
     for(const id of ids){
@@ -172,9 +183,9 @@ export class NathanScimDirectory {
   private createUser(body:any,base:string){
     const data=validateScimUser(body),id=crypto.randomUUID(),now=Date.now();
     this.ctx.storage.transactionSync(()=>{
-      this.sql.exec("INSERT INTO scim_users(id,external_id,user_name,display_name,emails_json,active,created_at,updated_at) "+
-        "VALUES(?,?,?,?,?,?,?,?)",id,data.externalId,data.userName,data.displayName,
-        JSON.stringify(data.emails),data.active?1:0,now,now);
+      this.sql.exec("INSERT INTO scim_users(id,external_id,user_name,display_name,emails_json,attributes_json,active,created_at,updated_at) "+
+        "VALUES(?,?,?,?,?,?,?,?,?)",id,data.externalId,data.userName,data.displayName,
+        JSON.stringify(data.emails),JSON.stringify(data.attributes),data.active?1:0,now,now);
       this.saveEvent("User",id,"create",1);
     });
     return json(this.user(this.getUser(id)!,base),201,{"Location":base+"/Users/"+id,ETag:version(1)});
@@ -195,8 +206,8 @@ export class NathanScimDirectory {
       throw new ScimError(409,"mutability","Immutable directory externalId cannot change without a reviewed migration");
     if(!sameUser(next,this.staged(existing))){
       this.ctx.storage.transactionSync(()=>{
-        this.sql.exec("UPDATE scim_users SET user_name=?,display_name=?,emails_json=?,active=?,revision=revision+1,updated_at=? WHERE id=? AND deleted=0",
-          next.userName,next.displayName,JSON.stringify(next.emails),next.active?1:0,Date.now(),existing.id);
+        this.sql.exec("UPDATE scim_users SET user_name=?,display_name=?,emails_json=?,attributes_json=?,active=?,revision=revision+1,updated_at=? WHERE id=? AND deleted=0",
+          next.userName,next.displayName,JSON.stringify(next.emails),JSON.stringify(next.attributes),next.active?1:0,Date.now(),existing.id);
         this.saveEvent("User",existing.id,event,existing.revision+1);
       });
     }
@@ -250,8 +261,8 @@ export class NathanScimDirectory {
       const groups=kind==="User"?this.query<{group_id:string}>("SELECT group_id FROM scim_group_members WHERE user_id=?",id):[];
       if(kind==="User"){
         this.sql.exec("DELETE FROM scim_group_members WHERE user_id=?",id);
-        this.sql.exec("INSERT INTO scim_user_tombstones(id,external_id,user_name,display_name,emails_json,revision,created_at,updated_at) "+
-          "SELECT id,external_id,user_name,display_name,emails_json,revision+1,created_at,? FROM scim_users WHERE id=?",Date.now(),id);
+        this.sql.exec("INSERT INTO scim_user_tombstones(id,external_id,user_name,display_name,emails_json,attributes_json,revision,created_at,updated_at) "+
+          "SELECT id,external_id,user_name,display_name,emails_json,attributes_json,revision+1,created_at,? FROM scim_users WHERE id=?",Date.now(),id);
         this.sql.exec("DELETE FROM scim_users WHERE id=?",id);
       }else{
         this.sql.exec("DELETE FROM scim_group_members WHERE group_id=?",id);
@@ -280,6 +291,7 @@ export class NathanScimDirectory {
       "SELECT g.id AS id,g.external_id AS external_id FROM scim_group_members m JOIN scim_groups g ON g.id=m.group_id WHERE m.user_id=? AND g.deleted=0",id);
     return {id:row.id,externalId:row.external_id,userName:row.user_name,displayName:row.display_name,
       emails:JSON.parse(row.emails_json),active:row.active===1,deleted:row.deleted===1,revision:row.revision,
+      attributes:attributesOf(row),
       groups:groups.map(g=>({id:g.id,externalId:g.external_id}))};
   }
   private groupSnapshot(id:string):GroupSnapshot|null{
@@ -503,9 +515,10 @@ export class NathanScimDirectory {
           sort:{supported:false},etag:{supported:true},authenticationSchemes:[{type:"oauthbearertoken",name:"Bearer",description:"Connection-bound token",primary:true}]
         });
         if(url.pathname==="/ResourceTypes")return json([{schemas:["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
-          id:"User",name:"User",endpoint:"/Users",schema:SCIM_USER},{schemas:["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+          id:"User",name:"User",endpoint:"/Users",schema:SCIM_USER,
+          schemaExtensions:[{schema:ENTERPRISE_URN,required:false},{schema:NATHAN_URN,required:false}]},{schemas:["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
           id:"Group",name:"Group",endpoint:"/Groups",schema:SCIM_GROUP}]);
-        return json([{id:SCIM_USER},{id:SCIM_GROUP}]);
+        return json([{id:SCIM_USER},{id:SCIM_GROUP},{id:ENTERPRISE_URN},{id:NATHAN_URN}]);
       }
       const path=/^\/(Users|Groups)(?:\/([0-9a-f-]{36}))?\/?$/i.exec(url.pathname);
       if(!path)return fail(404,"SCIM endpoint unavailable");

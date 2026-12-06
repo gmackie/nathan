@@ -118,6 +118,30 @@ Once mapped, the group is `source = 'scim'`: Studio refuses manual member change
 
 Change-feed kinds added by SCIM: `user.linked`, `user.deprovisioned`, `user.reactivated`, `user.unlinked`, `user.scim_override`, `group.scim_mapped` and `group.scim_unmapped`. Memberships appear as `member.added` and `member.removed`, with `detail.source = "scim"`.
 
+## Directory attributes (NATH-61)
+
+Nathan stores HR attributes from SCIM so that dynamic groups (NATH-60) can be built from direct reports, level, cost center and manager or individual contributor. **Attributes grant nothing by themselves.**
+
+| SCIM attribute | Nathan attribute |
+| --- | --- |
+| enterprise `manager` (`{ "value": <SCIM id> }`, or a bare SCIM id as Entra sends in PATCH) | `manager` |
+| enterprise `costCenter`, `department`, `division`, `organization`, `employeeNumber` | same names |
+| core `title`; core `userType` | `title`; `employeeType` |
+| `urn:nathan:scim:1.0:User` `level`, `isManager` | `level`, `isManager` |
+
+Enterprise is `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`. POST, PUT and PATCH accept these attributes, including a PATCH path on an extension URN or a sub-attribute (`…:User:costCenter`, `…:User:manager.value`) and Okta's pathless object form. A PUT replaces them all, and anything it leaves out is cleared. Values are at most 128 characters with no control characters, and an empty string clears the attribute. Other sub-attributes, such as `manager.displayName`, are accepted and ignored. `/ResourceTypes` and `/Schemas` list both extensions.
+
+Each value is held in the connection's Durable Object (`attributes_json`). For a **linked** user it is also stored in D1 `nathan_user_attribute_values` (migration 0044), in the same batch that applies the user. That batch also recomputes the user's resolved `nathan_user_profiles` row.
+
+- **The manager** is the Nathan user linked to the referenced SCIM id in the same connection. If that person is not linked yet, the manager stays unresolved and is filled in when they link. Unlinking or deleting the manager in the directory clears it again. Nobody is their own manager. Longer manager cycles are left to the group evaluator, which walks the reporting chain with a path check (NATH-62).
+- **Manager or individual contributor:** an explicit `isManager` wins. Without one, a person is a manager when at least one profile names them as manager. This is worked out when it is read, so it never goes stale.
+- **Precedence per attribute:** a Studio override comes first, then the source with the lowest `nathan_attribute_sources.priority` (default 100), then source kind and id.
+- **Levels** are ranked by an administrator's level ladder (Users → Level ladder, lowest first, case-insensitive), so rules can match ranges.
+- **Removal:** a DELETE in the directory, an administrator unlink, or deleting the Nathan account removes that source's values.
+- **Personal data:** values never go to tokens, the RBAC change feed or audit targets. Audit rows name the changed keys only.
+
+Identity Studio → Users → **Attributes** shows the resolved values and every source's values, and lets an administrator set or clear Studio overrides (`directory_attributes_set`, step-up, audited). See `POST /studio/api/v1/directory` in [studio-api.md](studio-api.md).
+
 ## Replay safety and PATCH semantics
 
 - Every staged change bumps the resource's revision (ETag `W/"<n>"`) and appends an outbox row **in the same Durable Object transaction**. Reconciliation applies the resource's current state to D1 and removes the outbox row only after D1 commits.

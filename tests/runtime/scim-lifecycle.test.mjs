@@ -780,3 +780,40 @@ test("Studio review list: pending first and oldest first, counts per state, filt
   const bad = await auth.fetch(AUTH_ORIGIN + "/studio/api/scim/connection?id=acme&reviewOffset=-5", { headers: { Cookie: admin.cookie } });
   assert.equal(bad.status, 400);
 });
+
+test("NATH-61: directory attributes reach the D1 profile; a pending manager resolves when they link; DELETE clears them", async () => {
+  const ENT = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User", NAT = "urn:nathan:scim:1.0:User";
+  const PATCH = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+  await user("u-attr-report", "attr.report@acme.example");
+  await user("u-attr-manager", "attr.manager@acme.example");
+  await ok(await resync("acme"));
+  const profile = id => one("SELECT * FROM nathan_user_profiles WHERE user_id=?", id);
+  // Dana's manager is a SCIM id that has no Nathan link yet (Erin is pushed later).
+  const erinScim = crypto.randomUUID();
+  const dana = await ok(await scim("acme", "POST", "/Users", { ...directoryUser("attr.report@acme.example", "ext-attr-report"),
+    schemas: [...okta.createUser.schemas, ENT, NAT], title: "Engineer",
+    [ENT]: { costCenter: "4100", department: "Platform", manager: { value: erinScim } }, [NAT]: { level: "IC4", isManager: false } }), 201);
+  assert.deepEqual(dana[ENT], { costCenter: "4100", department: "Platform", manager: { value: erinScim } });
+  assert.deepEqual(dana[NAT], { level: "IC4", isManager: false });
+  assert.equal((await link("acme", "ext-attr-report")).user_id, "u-attr-report", JSON.stringify(await link("acme", "ext-attr-report")));
+  let p = await profile("u-attr-report");
+  assert.equal(p.cost_center, "4100");
+  assert.equal(p.title, "Engineer");
+  assert.equal(p.is_manager_flag, 0);
+  assert.equal(p.manager_user_id, null);
+  // Erin's SCIM id is assigned by Nathan, so point Dana at it with an Entra-style bare-string PATCH.
+  const erin = await ok(await scim("acme", "POST", "/Users", directoryUser("attr.manager@acme.example", "ext-attr-manager")), 201);
+  await ok(await scim("acme", "PATCH", "/Users/" + dana.id, { schemas: [PATCH],
+    Operations: [{ op: "Add", path: ENT + ":manager", value: erin.id }, { op: "Replace", path: ENT + ":costCenter", value: "4200" }] }));
+  p = await profile("u-attr-report");
+  assert.equal(p.manager_user_id, "u-attr-manager");
+  assert.equal(p.cost_center, "4200");
+  // Attribute values never reach the change feed.
+  assert.ok(!(await all("SELECT detail FROM nathan_rbac_changes WHERE principal_id='u-attr-report'")).some(r => r.detail.includes("4200")));
+  // Deleting Erin in the directory leaves Dana without a resolved manager; deleting Dana clears her values.
+  await ok(await scim("acme", "DELETE", "/Users/" + erin.id), 204);
+  assert.equal((await profile("u-attr-report")).manager_user_id, null);
+  await ok(await scim("acme", "DELETE", "/Users/" + dana.id), 204);
+  assert.equal(await profile("u-attr-report"), null);
+  assert.equal((await one("SELECT count(*) AS n FROM nathan_user_attribute_values WHERE user_id='u-attr-report'")).n, 0);
+});

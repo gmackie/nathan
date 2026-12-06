@@ -275,3 +275,13 @@ export const samlIdp = {
   }),
   retire: (): Confirmation => ({ title: "Retire key", typed: true, destructive: true, phrase: "CONFIRM RETIRE SAML IDP KEY", question: "SPs stop trusting signatures made with this key." })
 };
+
+// ---- Directory attributes (NATH-61) -----------------------------------------------------------
+
+export const directory = {
+  ladder: (levels: string[]): Confirmation => ({
+    title: "Replace level ladder", phrase: "CONFIRM LEVEL LADDER", confirmLabel: "Replace ladder",
+    question: "Order levels from lowest to highest as: " + (levels.join(" < ") || "(empty)") + "?" + NL +
+      "Range rules (for example level at least IC5) use this order. Levels not on the ladder have no rank and match no range."
+  })
+};

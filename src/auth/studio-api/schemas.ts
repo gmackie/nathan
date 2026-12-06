@@ -207,6 +207,16 @@ export const rbacInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("sync"), app: appId, manifest: z.record(z.string(), z.unknown()),
     prune: z.boolean().optional(), dryRun: z.boolean().optional(), confirm: confirm.optional(), confirmPrune: confirm.optional() })
 ]);
+// ---- Directory attributes (NATH-61) --------------------------------------------------------------
+
+export const directoryUserQuery = z.looseObject({ id: userId });
+export const directoryInput = z.discriminatedUnion("op", [
+  z.looseObject({ op: z.literal("set"), userId,
+    attributes: z.record(z.string().max(64), z.union([text(254), z.boolean(), z.null()])) }),
+  z.looseObject({ op: z.literal("ladder"), levels: z.array(text(128)).max(200), confirm }),
+  z.looseObject({ op: z.literal("priority"), kind: z.enum(["scim", "hris", "sis"]), id: connectionId,
+    priority: z.number().int().min(1).max(1000) })
+]);
 export const directoryClientInput = z.looseObject({ name: z.string().min(1).max(100), confirm });
 
 // ---- Access tokens --------------------------------------------------------------------------------

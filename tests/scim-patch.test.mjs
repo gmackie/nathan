@@ -47,8 +47,12 @@ test("Entra filtered email paths, dotted pathless keys and enterprise attributes
   assert.equal(updated.userName, current.userName, "userName is not changed by an email update");
   const renamed = applyUserPatch(current, entra.pathlessReplace);
   assert.equal(renamed.displayName, "Test User");
+  // NATH-61: the enterprise manager (Entra sends a bare SCIM id) and title are directory attributes.
+  assert.equal(updated.attributes.manager, "26118915-6090-4610-87e4-49d8ca9f808d");
+  assert.equal(renamed.attributes.title, "Engineer");
+  assert.ok(!sameUser(applyUserPatch(current, { schemas: [SCIM_PATCH], Operations: [{ op: "Add", path: "title", value: "x" }] }), current));
   // Attributes Nathan does not store are accepted and ignored, never an error the IdP keeps retrying.
-  assert.ok(sameUser(applyUserPatch(current, { schemas: [SCIM_PATCH], Operations: [{ op: "Add", path: "title", value: "x" }] }), current));
+  assert.ok(sameUser(applyUserPatch(current, { schemas: [SCIM_PATCH], Operations: [{ op: "Add", path: "nickName", value: "x" }] }), current));
 });
 
 test("unknown paths, externalId changes, removals of required attributes and bad payloads are rejected", () => {
