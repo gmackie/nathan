@@ -75,9 +75,11 @@ export async function changeScimMapping(env: AuthEnv, input: any, actor: string)
       throw reject("Invalid SCIM group reference");
     if (!isGroupId(input.group)) throw reject("Invalid group id");
     if (input.confirm !== "CONFIRM MAP " + connection + "/" + ref + " TO " + input.group) throw reject("Exact confirmation required");
-    const group = await env.DB.prepare("SELECT id, source, (SELECT count(*) FROM nathan_group_members WHERE group_id=g.id) AS members FROM nathan_groups g WHERE id=?")
-      .bind(input.group).first<{ id: string; source: string; members: number }>();
+    const group = await env.DB.prepare("SELECT id, source, kind, (SELECT count(*) FROM nathan_group_members WHERE group_id=g.id) AS members FROM nathan_groups g WHERE id=?")
+      .bind(input.group).first<{ id: string; source: string; kind: string; members: number }>();
     if (!group) throw reject("Unknown group");
+    // NATH-62: a rule or generated group is maintained by its rule, not by a directory group.
+    if (group.kind !== "static") throw reject("Only static groups can be mapped; rule groups get members from their rule");
     if (await env.DB.prepare("SELECT 1 FROM nathan_scim_group_mappings WHERE group_id=?").bind(group.id).first())
       throw reject("This Nathan group is already fed by a SCIM group");
     if (await env.DB.prepare("SELECT 1 FROM nathan_scim_group_mappings WHERE connection_id=? AND ref_type=? AND ref_value=?").bind(connection, input.refType, ref).first())

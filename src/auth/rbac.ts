@@ -132,10 +132,12 @@ async function userByEmail(env: AuthEnv, email: unknown): Promise<string> {
 }
 async function requireGroup(env: AuthEnv, groupId: unknown, { editable = false } = {}) {
   if (!isGroupId(groupId)) throw Error("Invalid group id");
-  const group = await env.DB.prepare("SELECT id, source FROM nathan_groups WHERE id=?").bind(groupId).first<{ id: string; source: string }>();
+  const group = await env.DB.prepare("SELECT id, source, kind FROM nathan_groups WHERE id=?").bind(groupId).first<{ id: string; source: string; kind: string }>();
   if (!group) throw Error("Unknown group");
   // Extension point (NATH-11): SCIM-mapped groups are maintained by the directory, not by hand.
   if (editable && group.source === "scim") throw Error("Membership of SCIM-mapped groups is managed by the directory");
+  // NATH-62: rule and generated groups are maintained by their rule (Groups: overrides).
+  if (editable && group.kind !== "static") throw Error("Membership of rule groups comes from the rule; use an override under Groups");
   return group.id;
 }
 const description = (value: unknown) => {

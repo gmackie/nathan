@@ -1,5 +1,5 @@
 /**
- * NATH-61: D1 statements that keep nathan_user_profiles (migration 0044) equal to the resolved raw
+ * NATH-61: D1 statements that keep nathan_user_profiles (migration 0045) equal to the resolved raw
  * attribute values. Every writer adds these to the same batch as its change, so a profile is never
  * out of step with its values:
  * - a source replaces its own values for a user (replaceSourceValues), then the user's profile is
