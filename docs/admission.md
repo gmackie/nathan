@@ -44,6 +44,8 @@ An invitation is claimed only by a method that has **proven** the address. For e
 | SAML just-in-time | same hook, after the SAML connection guard (just-in-time connection, verified domain) | The address the IdP signed, inside the connection's verified domain; claimed when the account is created. |
 | SCIM just-in-time | `admitJustInTime` in `src/auth/scim/lifecycle.ts` (SCIM writes D1 directly) | The directory address, inside the connection's verified domain. The invitation is claimed in the same D1 batch that creates the account, so a SCIM claim racing a Better Auth claim for the same invitation leaves exactly one account. |
 
+An upstream that was ever configured stays relevant after it is removed. Nathan doesn't record which session or provider enrolled a passkey or authenticator app, so if the Nathan upstream was ever configured on an instance, wipe the account's factors before any `nathan admin promote`. `admin promote` refuses only while the parent can reach the account. Use `nathan child promote`, which deletes the factors and sessions and issues the one-time enrollment code ([nathan-upstream.md](nathan-upstream.md), [child-provisioning.md](child-provisioning.md#owner-promotion)).
+
 There is one Better Auth guard (`src/auth/database-hooks.ts` → `admissionUserCreateGuard`). It runs the SAML guard and the enterprise OIDC guard first, then the shared policy in `src/auth/admission-policy.mjs`. SCIM calls the same policy. Any `/sso/` route other than the SAML ACS and the OIDC callback creates no account.
 
 A refused sign-in creates no user row and shows a clear reason. Better Auth error code `ACCOUNT_NOT_ADMITTED`:

@@ -14,7 +14,7 @@ const manifest = {
 
 /** A small stateful Cloudflare API fake. */
 const fresh = () => ({ databases: [], creates: 0, loseCreateResponse: false, rejectCreate: false, schemaObjects: 0,
-  onList: null, manifestGate: null, manifestFetches: 0 });
+  onList: null, manifestGate: null, manifestFetches: 0, query: null, statements: [], secrets: null, secretRows: undefined, secretReads: [] });
 const cf = fresh();
 beforeEach(() => Object.assign(cf, fresh()));
 const ok = result => Response.json({ success: true, result });
@@ -45,7 +45,20 @@ async function cloudflare(request) {
     if (cf.loseCreateResponse) return Response.json({ success: false, errors: [{ message: "timeout" }] }, { status: 504 });
     return ok(db);
   }
-  if (/\/d1\/database\/[a-f0-9-]{36}\/query$/.test(path)) return ok([{ success: true, results: [{ n: cf.schemaObjects }] }]);
+  const secrets = path.match(/^\/accounts\/[a-f0-9]{32}\/workers\/scripts\/([a-z0-9-]+)\/secrets$/);
+  if (secrets && request.method === "GET") {
+    cf.secretReads.push(secrets[1]);
+    if (!Array.isArray(cf.secrets)) return Response.json({ success: false, errors: [{ message: "forbidden" }] }, { status: 403 });
+    return ok(cf.secretRows ?? cf.secrets.map(name => ({ name, type: "secret_text" })));
+  }
+  if (/\/d1\/database\/[a-f0-9-]{36}\/query$/.test(path)) {
+    if (cf.query) {
+      const { sql, params } = await request.json();
+      cf.statements.push(sql);
+      return ok([{ success: true, results: cf.query(sql, params) }]);
+    }
+    return ok([{ success: true, results: [{ n: cf.schemaObjects }] }]);
+  }
   return new Response("unexpected " + request.method + " " + path, { status: 599 });
 }
 async function assets(request) {
@@ -185,4 +198,78 @@ test("a request whose lease was taken over performs no further Cloudflare writes
   assert.equal(cf.creates, 0, "the stale request must not create a database");
   const row = await jobRow(id);
   assert.equal(row.error, null, "a stale request must not overwrite the new holder's error state");
+});
+
+// ---- NATH-51 re-review SF-2: the bootstrap stage checks the NATHAN_PROVIDER_NATHAN Worker secret ----
+/** A target D1 at the bootstrap stage: a verified owner account, a pending claim, no upstream in D1. */
+function bootstrapDatabase({ reachable = false } = {}) {
+  return sql => {
+    if (/FROM "user" WHERE lower\("email"\)/.test(sql)) return [{ id: "u-owner", email: "owner@example.test", emailVerified: 1, role: "user" }];
+    if (/SELECT cloudflare_user_id,admin_email,admin_user_id,state FROM nathan_bootstrap_status/.test(sql))
+      return [{ cloudflare_user_id: "cf-user-1", admin_email: "owner@example.test", admin_user_id: null, state: "pending" }];
+    if (/"providerId"=\'nathan\'/.test(sql)) return reachable ? [{ reachable: 1 }] : [];
+    if (/SELECT state FROM nathan_bootstrap_status/.test(sql)) return [{ state: "identity_verified" }];
+    return [];
+  };
+}
+async function atBootstrap() {
+  await setup();
+  const id = await startInstall();
+  await (await mf.getD1Database("INSTALLER_DB"))
+    .prepare("UPDATE nathan_install_jobs SET stage='bootstrap', database_id=? WHERE id=?").bind(crypto.randomUUID(), id).run();
+  return id;
+}
+const promoted = () => cf.statements.some(sql => /UPDATE "user" SET "role"/.test(sql) || /UPDATE nathan_bootstrap_status/.test(sql));
+
+test("SF-2: the bootstrap stage refuses to bind the owner when the identity Worker holds NATHAN_PROVIDER_NATHAN", async () => {
+  const id = await atBootstrap();
+  cf.query = bootstrapDatabase();
+  cf.secrets = ["BETTER_AUTH_SECRET", "NATHAN_PROVIDER_NATHAN"];
+  const response = await post("/api/install/advance", { id });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /Nathan upstream configured \(Worker secret NATHAN_PROVIDER_NATHAN\)[\s\S]*child promote/);
+  assert.deepEqual(cf.secretReads, ["nathan-test"], "it reads the installed Worker's secret names");
+  assert.equal(promoted(), false, "no role or claim change");
+  assert.equal((await status(id)).stage, "bootstrap");
+});
+
+test("SF-2: the bootstrap stage fails closed when the Worker's secret names can't be read", async () => {
+  const id = await atBootstrap();
+  cf.query = bootstrapDatabase();
+  cf.secrets = null;
+  const response = await post("/api/install/advance", { id });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /can't read the identity Worker's secret names/);
+  assert.equal(promoted(), false);
+});
+
+test("PR #60 review: secret rows without a string name fail closed instead of passing the check", async () => {
+  for (const rows of [[{ secret_name: "NATHAN_PROVIDER_NATHAN" }], [null], [{ name: 7 }]]) {
+    const id = await atBootstrap();
+    cf.query = bootstrapDatabase();
+    cf.secrets = [];
+    cf.secretRows = rows;
+    const response = await post("/api/install/advance", { id });
+    assert.equal(response.status, 409, JSON.stringify(rows));
+    assert.match((await response.json()).error, /can't read the identity Worker's secret names/);
+    assert.equal(promoted(), false);
+  }
+});
+
+test("SF-2: without the secret, the link or the D1 row, the bootstrap stage binds the owner as before", async () => {
+  const id = await atBootstrap();
+  cf.query = bootstrapDatabase();
+  cf.secrets = ["BETTER_AUTH_SECRET", "NATHAN_PROVIDER_GITHUB"];
+  const response = await post("/api/install/advance", { id });
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await response.json()).job.actionRequired?.kind, "security-enrollment");
+  assert.ok(promoted(), "the owner is bound");
+  // The D1 checks still come first: a reachable account is refused before the secret inventory is read.
+  const second = await atBootstrap();
+  cf.query = bootstrapDatabase({ reachable: true });
+  cf.secretReads = [];
+  const refused = await post("/api/install/advance", { id: second });
+  assert.equal(refused.status, 409);
+  assert.match((await refused.json()).error, /upstream can reach this account/);
+  assert.deepEqual(cf.secretReads, []);
 });

@@ -5,7 +5,7 @@ import { loadRelease, releaseFile, type NathanRelease, type ReleaseFile } from "
 import { validateInstallPlan, validateHostname, EMPTY_DATABASE_SQL, INSTALLER_PROVIDER_STATE_SQL, INSTALLER_PROVIDER_AUDIT_SQL } from "./validation.mjs";
 import { realmIssuerHostname } from "../shared/realm.mjs";
 import { generateConfigKey,sealProviderCredentials } from "../auth/config-crypto.mjs";
-import { firstAdminProvider, validateProviderCredentials } from "../shared/providers.mjs";
+import { envBundleName, firstAdminProvider, validateProviderCredentials } from "../shared/providers.mjs";
 import { mintAppleClientSecret } from "../auth/apple-secret.mjs";
 import {sha256} from "../gateway/crypto";
 import { verifyIdentityHostname } from "./verify-idp";
@@ -141,6 +141,23 @@ export async function installStatus(env:InstallerEnv,session:ApiSession,id:strin
   const job=await fetchJob(env,id,user.id);
   if(!job)throw Error("Installation job not found");
   return describe(job);
+}
+const UPSTREAM_SECRET=envBundleName("nathan");
+/** Whether the installed identity Worker holds the Nathan upstream's credential secret. Throws when its
+ * secret names can't be read, so the bootstrap stage fails closed. */
+async function workerHasUpstreamSecret(api:Api,job:InstallJob):Promise<boolean>{
+  let names:unknown[];
+  try{
+    const rows=await api<Array<{name?:unknown}>>("/accounts/"+sqlId(job.account_id)+"/workers/scripts/"+sqlId(job.worker_name)+"/secrets");
+    if(!Array.isArray(rows))throw Error("unexpected");
+    names=rows.map(row=>row?.name);
+    // PR #60 review: a row without a string name means an unexpected response shape. Fail closed.
+    if(!names.every(name=>typeof name==="string"))throw Error("unexpected");
+  }catch{
+    throw Error("The installer can't read the identity Worker's secret names to check for the Nathan upstream, so it won't bind "+
+      "the first administrator yet. Retry this step.");
+  }
+  return names.includes(UPSTREAM_SECRET);
 }
 async function query(write:Write,job:InstallJob,sql:string,params:any[]=[]):Promise<any[]>{
   if(!job.database_id||!/^[a-f0-9-]{36}$/.test(job.database_id))throw Error("D1 database not ready");
@@ -401,6 +418,12 @@ export async function advanceInstall(env:InstallerEnv,session:ApiSession,id:stri
           if(reach.length)
             throw Error("The Nathan upstream can reach this account, so the installer can't bind it as the first administrator. "+
               "Remove the upstream, or bind the owner with nathan child promote (docs/nathan-upstream.md).");
+          // Re-review SF-2: the upstream can also be configured through the NATHAN_PROVIDER_NATHAN Worker secret
+          // (the CLI path), which grantAdmin and `admin promote` count as reach too. Fails closed, like
+          // refuseUpstreamReachableOwner: an unreadable secret inventory never binds the owner.
+          if(await workerHasUpstreamSecret(api,job))
+            throw Error("This instance has the Nathan upstream configured (Worker secret "+UPSTREAM_SECRET+"), so the installer can't bind "+
+              "the first administrator. Remove the secret, or bind the owner with nathan child promote (docs/nathan-upstream.md).");
         }
         if(rows[0].role!=="admin"){
           await query(write,job,

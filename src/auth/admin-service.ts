@@ -380,7 +380,13 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
         'UPDATE "oauthRefreshToken" SET revoked=? WHERE "userId"=? AND revoked IS NULL']
         .map(sql=>env.DB.prepare(sql+" AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(new Date().toISOString(),id,id)),
       env.DB.prepare('DELETE FROM "session" WHERE "userId"=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)').bind(id,id),
-      env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)
+      env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id),
+      // Re-review SF-1: no code is due (the upstream can't reach this account), so a stale unredeemed code
+      // row, left from a grant while the upstream was configured, must not keep the first-factor gate at
+      // code_required while migration 0041 refuses every factor insert. After the grant, and only once it
+      // is active, so a refused grant leaves the code (and the gate) as they were.
+      ...(digest ? [] : [env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=? AND "+
+        "EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)])
     ]).catch((e:unknown)=>{
       // A grant that became active between the check above and this batch.
       if (/last administrator passkey/.test(String((e as Error)?.message))) throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
@@ -417,7 +423,10 @@ export async function revokeAdminGrant(env:AuthEnv,input:any,actor:string){
     env.DB.prepare('UPDATE "user" SET "role"=? WHERE "id"=?')
       .bind("user",id),
     env.DB.prepare('DELETE FROM "session" WHERE "userId"=?').bind(id),
-    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id)
+    env.DB.prepare('DELETE FROM nathan_admin_assurance WHERE user_id=?').bind(id),
+    // Re-review SF-1: an enrollment code belongs to the grant. Left unredeemed, its row would make
+    // migration 0041 refuse every passkey and authenticator app this (now ordinary) user adds.
+    env.DB.prepare("DELETE FROM nathan_enrollment_codes WHERE user_id=?").bind(id)
   ]);
   await audit(env,actor,"admin_revoke",id,"succeeded");
   return {id,enabled:false,note:"Better Auth sessions were revoked; existing external JWTs need expiry/online introspection."};
