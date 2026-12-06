@@ -1,5 +1,7 @@
 import { serveUiAsset } from "../ui/assets.ts";
 import { pruneReviewSessions, withoutReviewSession } from "./review-login";
+import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
+import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
@@ -188,6 +190,11 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       { issuer: issuer.host,
         // NATH-59: say plainly that this is administrator access and where the code will go.
         ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
+  }
+  // NATH-65: group owners (not necessarily administrators) manage their groups here.
+  if (url.pathname.startsWith("/groups/api/")) {
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
+    return handleOwnerGroupsApi(request, env, url, session as OwnerSession);
   }
   if (url.pathname === "/security" && request.method === "GET") {
     const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
@@ -667,8 +674,25 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   return reject(404, "Not found");
 }
 
+/** Last opportunistic group-work pass in this isolate (NATH-62): at most one a minute. */
+let groupWorkAt = 0;
+/**
+ * Dynamic groups follow directory and group changes without a frequent cron: after SCIM pushes and
+ * group or directory writes, and at most once a minute otherwise, a bounded pass runs after the
+ * response (src/auth/groups/engine.ts). The daily cron is the backstop.
+ */
+function scheduleGroupWork(request: Request, env: AuthEnv, ctx: ExecutionContext) {
+  const path = new URL(request.url).pathname;
+  const write = request.method !== "GET" && request.method !== "HEAD" &&
+    (path.startsWith("/scim/v2/") || path.startsWith("/groups/api/") || path.startsWith("/studio/api/"));
+  if (!write && Date.now() - groupWorkAt < 60_000) return;
+  groupWorkAt = Date.now();
+  ctx.waitUntil(runGroupWork(env).catch(() => {}));
+}
+
 export async function handleNathanRequest(request: Request, env: AuthEnv, ctx: ExecutionContext) {
   const response = await managementIngress(request, env, ctx, handle);
+  try { scheduleGroupWork(request, env, ctx); } catch { /* never affects the response */ }
   if (response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/html") return response;
   // Preserve the HTML after management ingress seals cookies and sets its cache policy.
   const page = new Response(response.body, response);
@@ -681,6 +705,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
     await deliverLogouts(env,{limit:100});
     // Review sessions end within a minute of their login expiring, not at the daily run.
     await pruneReviewSessions(env);
+    await runGroupWork(env).catch(()=>{});
     return;
   }
   await env.DB.prepare("DELETE FROM nathan_mcp_limits WHERE expires_at < unixepoch()").run();
@@ -698,6 +723,8 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await expireFleetInvitations(env);
   // NATH-11: retry due back-channel logouts (connection Durable Objects also retry their own).
   await deliverLogouts(env,{limit:100}).catch(()=>{});
+  // NATH-62: override expiry, attestation freezes, generators and queued evaluations (backstop).
+  await runGroupWork(env,{force:true,statements:800}).catch(()=>{});
 }
 
 export default {
