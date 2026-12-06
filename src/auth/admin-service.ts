@@ -367,33 +367,35 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
       throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
     // Recheck the selected account and shared-issuer passkey policy in the same transaction as the grant.
     const sharedPolicy = Number(allowsAdminTotp(env));
-    // The same account conditions as the grant below, so factors are never wiped for a grant that cannot land.
-    const eligible = "EXISTS(SELECT 1 FROM user u WHERE u.id=? AND lower(u.email)=? AND u.emailVerified=1 AND COALESCE(u.banned,0)=0 "+
+    // Exactly the account conditions of the grant below (the selected, unchanged ban state included),
+    // so the factor wipe and the enrollment code land whenever the grant does. The grant also requires
+    // the stored code, so a re-enrollment grant can never land without them.
+    const account = "u.emailVerified=1 AND u.banned IS ? AND u.banExpires IS ? AND (SELECT count(*) FROM user WHERE lower(email)=lower(u.email))=1 "+
       "AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id) "+
-      "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL))";
+      "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL)";
+    const eligible = "EXISTS(SELECT 1 FROM user u WHERE u.id=? AND lower(u.email)=? AND "+account+")";
+    const who = [id,email,selected.banned,selected.banExpires] as const;
     const wipe = digest ? [
       // Before the grant, so the last-passkey trigger (0028/0029) doesn't yet see an administrator.
-      env.DB.prepare('DELETE FROM "passkey" WHERE "userId"=? AND '+eligible).bind(id,id,email),
-      env.DB.prepare('DELETE FROM "twoFactor" WHERE "userId"=? AND '+eligible).bind(id,id,email),
-      env.DB.prepare('UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=? AND '+eligible).bind(id,id,email),
+      env.DB.prepare('DELETE FROM "passkey" WHERE "userId"=? AND '+eligible).bind(id,...who),
+      env.DB.prepare('DELETE FROM "twoFactor" WHERE "userId"=? AND '+eligible).bind(id,...who),
+      env.DB.prepare('UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=? AND '+eligible).bind(id,...who),
       env.DB.prepare(
         "INSERT INTO nathan_enrollment_codes(user_id,code_digest,issued_by,created_at,expires_at) "+
         "SELECT ?,?,?,unixepoch(),unixepoch()+? WHERE "+eligible+" "+
         "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,issued_by=excluded.issued_by,created_at=excluded.created_at,"+
         "expires_at=excluded.expires_at,used_at=NULL,session_id=NULL,failed_attempts=0"
-      ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,id,email)
+      ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,...who)
     ] : [];
     const [grant] = (await env.DB.batch([
       ...wipe,
       env.DB.prepare(`INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled)
-        SELECT u.id,lower(u.email),?1,1 FROM user u WHERE u.id=?2 AND lower(u.email)=?3 AND u.emailVerified=1
-        AND u.banned IS ?4 AND u.banExpires IS ?5 AND (SELECT count(*) FROM user WHERE lower(email)=?3)=1
-        AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id)
-        AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL)
-        AND (?6=0 OR ?7=1 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
+        SELECT u.id,lower(u.email),?,1 FROM user u WHERE u.id=? AND lower(u.email)=? AND ${account}
+        AND (?=0 OR ?=1 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
           OR EXISTS(SELECT 1 FROM passkey WHERE userId=u.id))
+        AND (? IS NULL OR EXISTS(SELECT 1 FROM nathan_enrollment_codes c WHERE c.user_id=u.id AND c.code_digest=? AND c.used_at IS NULL))
         ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch()
-        RETURNING user_id`).bind(actor,id,email,selected.banned,selected.banExpires,sharedPolicy,Number(reenroll)),
+        RETURNING user_id`).bind(actor,...who,sharedPolicy,Number(reenroll),digest,digest),
       env.DB.prepare("UPDATE user SET role='admin' WHERE id=? AND changes()=1").bind(id),
       env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
         "SELECT ?,?,'admin_grant',?,'succeeded' WHERE changes()=1").bind(crypto.randomUUID(),actor,id),

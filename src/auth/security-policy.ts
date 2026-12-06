@@ -7,8 +7,10 @@ export type EffectiveAdminPolicy={
   source:{deployment:string;runtimeTightened:boolean};
 };
 export function managementAllowsTotp(env: AuthEnv) {
+  // Dedicated installations only: a shared issuer's admin host (NATHAN_ADMIN_ORIGIN) also carries the
+  // management marker, and its public host never writes management TOTP evidence.
   return Boolean(env[managementEmail]) && env.NATHAN_MANAGEMENT_AUTHENTICATORS === "passkey-or-totp" &&
-    env.NATHAN_SECURITY_PROFILE !== "high";
+    env.NATHAN_SECURITY_PROFILE !== "high" && env.NATHAN_ADMIN_ORIGIN === undefined && env.NATHAN_APP_ORIGIN !== undefined;
 }
 export async function effectiveAdminPolicy(env:AuthEnv):Promise<EffectiveAdminPolicy>{
   const row=await env.DB.prepare(

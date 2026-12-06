@@ -11,6 +11,8 @@ import { readBoundedText } from "./bounded-body.mjs";
 import { managementEmail, ownerInvitation, type AuthEnv } from "./env";
 import { createAuth } from "./instance";
 import { liveAdminSession } from "./email-sign-in-policy";
+import { epochSeconds } from "./management-storage";
+import { withoutReviewSession } from "./review-login";
 import { managementPasswordPath, passwordTarget } from "./management-password";
 import { originalOwnerPasswordClaim } from "./owner-verification";
 
@@ -48,7 +50,7 @@ async function claimOwner(env: AuthEnv, email: string, owner: Owner, sessionId: 
     env.DB.prepare(`UPDATE nathan_bootstrap_status AS b SET admin_user_id=?1,state='identity_verified',updated_at=unixepoch()
       WHERE b.id='primary' AND b.state='pending' AND b.admin_user_id IS NULL AND b.admin_email=?2
       AND EXISTS(SELECT 1 FROM "user" u JOIN "session" s ON s.userId=u.id
-        WHERE s.id=?3 AND unixepoch(s.expiresAt)>unixepoch() AND u.id=?1 AND u.email=?2 AND u.emailVerified=1
+        WHERE s.id=?3 AND ${epochSeconds("s.expiresAt")}>unixepoch() AND u.id=?1 AND u.email=?2 AND u.emailVerified=1
         AND u.banned IS ?4 AND u.banExpires IS ?5 AND ${originalOwnerPasswordClaim}
         AND (SELECT count(*) FROM "user" WHERE lower(email)=?2)=1
         AND NOT EXISTS(SELECT 1 FROM nathan_email_otp_sessions WHERE session_id=s.id)
@@ -85,7 +87,7 @@ export async function ownerSetup(request: Request, env: AuthEnv): Promise<Respon
   if (request.method !== "POST" && request.method !== "GET") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
   if (request.method === "POST" && !isAllowedUnsafeRequest("POST", request.headers.get("Origin"), url.origin, request.headers.get("Sec-Fetch-Site")))
     return new Response("Cross-origin request denied", { status: 403 });
-  const session = owner.verified && owner.installerClaim ? await createAuth(env).api.getSession({headers:request.headers}) : null;
+  const session = owner.verified && owner.installerClaim ? await withoutReviewSession(env, await createAuth(env).api.getSession({headers:request.headers})) : null;
   const signedIn = Boolean(session && session.user.id===owner.id && session.user.email===email && session.user.emailVerified &&
     await liveAdminSession(env.DB, session.user.id, session.session.id));
   if (request.method === "GET") {

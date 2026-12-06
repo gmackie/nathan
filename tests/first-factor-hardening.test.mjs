@@ -166,6 +166,22 @@ test("nit 3: once the code is spent, removing the upstream and re-granting doesn
   assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain-2"), "none");
 });
 
+// A ban that has lapsed but whose flag Better Auth has not cleared yet (banned=1, past banExpires) is
+// eligible for a grant. The factor wipe and the stored code must land with that grant, never without it.
+test("S1: granting a user whose ban has lapsed still wipes their factors and stores the code it shows", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_oauth_providers(id,client_id,config,secret_fields,updated_by) VALUES ('nathan','child','{}','{\"clientSecret\":\"x\"}','test')");
+  passkey(t, "pk-parent", "u-plain"); // A factor enrolled before the grant, e.g. from a parent session.
+  t.run('UPDATE "user" SET banned=1, banExpires=? WHERE id=\'u-plain\'', Date.now() - 3_600_000);
+  const granted = await grantAdmin(t.env, { email: "u-plain@example.test", confirm: "CONFIRM GRANT ADMIN u-plain@example.test" }, "u-admin");
+  assert.ok(granted.enrollmentCode, "the grant shows a code");
+  assert.equal(count(t, "passkey", "u-plain"), 0, "the earlier factor was wiped");
+  assert.equal(t.db.prepare("SELECT code_digest FROM nathan_enrollment_codes WHERE user_id='u-plain' AND used_at IS NULL").get()?.code_digest,
+    await enrollmentCodeDigest(granted.enrollmentCode), "the code shown is the code stored");
+  t.session("s-plain", "u-plain");
+  assert.equal(await firstFactorGate(t.env, "u-plain", "s-plain"), "code_required");
+});
+
 // ---- nit 4: re-granting an active administrator the upstream can reach -----------------------------
 test("nit 4: re-granting an active administrator when a code would be due is refused with a clear code; revoke then grant works", async () => {
   const t = setup();

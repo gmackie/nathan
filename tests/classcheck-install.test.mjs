@@ -70,7 +70,9 @@ test("upgrading keeps enrolled authenticators and lets unfinished duplicate enro
   const { bootstrapStatus, mayEnrollManagementFactor } = await import("../src/auth/bootstrap.ts");
   const { managementEmail } = await import("../src/auth/env.ts");
   db.exec("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','installer','operator@example.test','complete')");
-  const env = { DB: d1(db), [managementEmail]: "operator@example.test", NATHAN_MANAGEMENT_AUTHENTICATORS: "passkey-or-totp" };
+  // A dedicated installation, as deployed: management TOTP applies only with NATHAN_APP_ORIGIN set.
+  const env = { DB: d1(db), [managementEmail]: "operator@example.test", NATHAN_MANAGEMENT_AUTHENTICATORS: "passkey-or-totp",
+    NATHAN_APP_ORIGIN: "https://app.example.test" };
   for (const id of ["ambiguous", "inconsistent"]) {
     const status = await bootstrapStatus(env, id);
     assert.equal(status.requiresFactorRecovery, true);
@@ -79,6 +81,11 @@ test("upgrading keeps enrolled authenticators and lets unfinished duplicate enro
       assert.equal(await mayEnrollManagementFactor(env, id, "session", path), false, path);
   }
   assert.equal((await bootstrapStatus(env, "pending")).pendingLegacyTotp, true);
+  // Management TOTP never applies on a shared issuer's admin host, nor without a dedicated app origin.
+  const { managementAllowsTotp } = await import("../src/auth/security-policy.ts");
+  assert.equal(managementAllowsTotp(env), true);
+  assert.equal(managementAllowsTotp({ ...env, NATHAN_ADMIN_ORIGIN: "https://admin.example.test" }), false);
+  assert.equal(managementAllowsTotp({ ...env, NATHAN_APP_ORIGIN: undefined }), false);
   factor.run("new", "restart", 0);
   assert.throws(() => factor.run("duplicate", "restart", 0));
   assert.throws(() => db.exec("UPDATE twoFactor SET verified=0,secret='replacement' WHERE id='legacy0'"));

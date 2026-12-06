@@ -194,7 +194,7 @@ export async function upstreamCredentialRefused(env: AuthEnv, userId: string, se
   if (!await isUpstreamSession(env.DB, sessionId)) return false;
   if (!await privileged(env, userId)) return false;
   if (!sessionId) return true;
-  return !(await recentPasskey(env, userId, sessionId) || await recentAdminTotp(env, userId, sessionId));
+  return !(await recentPasskey(env, userId, sessionId) || await recentTotp(env, userId, sessionId));
 }
 
 /**
