@@ -15,15 +15,7 @@ ALTER TABLE nathan_groups ADD COLUMN generator_id TEXT;
 ALTER TABLE nathan_groups ADD COLUMN generator_key TEXT;
 ALTER TABLE nathan_groups ADD COLUMN orphaned INTEGER NOT NULL DEFAULT 0 CHECK(orphaned IN (0,1));
 ALTER TABLE nathan_groups ADD COLUMN populated INTEGER NOT NULL DEFAULT 0 CHECK(populated IN (0,1));
--- Set when the primary owner (or an administrator) unfreezes: the approved change applies, across
--- several invocations if large, without freezing again; cleared once membership matches.
-ALTER TABLE nathan_groups ADD COLUMN approved_change INTEGER NOT NULL DEFAULT 0 CHECK(approved_change IN (0,1));
 ALTER TABLE nathan_groups ADD COLUMN eval_seq INTEGER NOT NULL DEFAULT 0 CHECK(eval_seq >= 0);
--- The 25% freeze counts changes over a 24-hour window against membership at the window's start, so a
--- directory that moves people one SCIM request at a time cannot slip a large change past it.
-ALTER TABLE nathan_groups ADD COLUMN window_start INTEGER;
-ALTER TABLE nathan_groups ADD COLUMN window_base INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE nathan_groups ADD COLUMN window_changes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE nathan_groups ADD COLUMN evaluated_at INTEGER;
 ALTER TABLE nathan_groups ADD COLUMN attested_at INTEGER;
 ALTER TABLE nathan_groups ADD COLUMN attested_by TEXT;
@@ -60,13 +52,43 @@ CREATE TABLE IF NOT EXISTS nathan_group_overrides (
 );
 CREATE INDEX IF NOT EXISTS nathan_group_overrides_expiry ON nathan_group_overrides(expires_at) WHERE expires_at IS NOT NULL;
 
--- The change a freeze held back (user ids), recomputed on every evaluation while frozen.
+-- The change a freeze held back (user ids), recomputed on every evaluation while frozen, with a
+-- fingerprint the approval must name. An approval copies exactly the reviewed change into
+-- approved_*: the engine applies only changes inside it and freezes anything else again.
 CREATE TABLE IF NOT EXISTS nathan_group_pending (
   group_id TEXT PRIMARY KEY NOT NULL REFERENCES nathan_groups(id) ON DELETE CASCADE,
   adds_json TEXT NOT NULL DEFAULT '[]',
   removes_json TEXT NOT NULL DEFAULT '[]',
+  fingerprint TEXT,
   current_count INTEGER NOT NULL DEFAULT 0,
+  approved_adds_json TEXT,
+  approved_removes_json TEXT,
+  approved_by TEXT,
+  approved_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Applied membership changes per batch. The 25% freeze counts the non-exempt changes of the last 24
+-- hours (a sliding window), so a directory that moves people one SCIM request at a time cannot slip
+-- a large change past it. A first population and an approved change are exempt; removals of
+-- blocked accounts are not counted at all. Rows older than two days are pruned.
+CREATE TABLE IF NOT EXISTS nathan_group_change_log (
+  group_id TEXT NOT NULL REFERENCES nathan_groups(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL DEFAULT (unixepoch()),
+  added INTEGER NOT NULL DEFAULT 0,
+  removed INTEGER NOT NULL DEFAULT 0,
+  exempt INTEGER NOT NULL DEFAULT 0 CHECK(exempt IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS nathan_group_change_log_group ON nathan_group_change_log(group_id,at);
+
+-- Every rule a group had, so a past access rule can be reconstructed.
+CREATE TABLE IF NOT EXISTS nathan_group_rule_history (
+  group_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  rule_json TEXT NOT NULL,
+  changed_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY(group_id,version)
 );
 
 CREATE TABLE IF NOT EXISTS nathan_group_attestations (
@@ -107,7 +129,9 @@ CREATE TABLE IF NOT EXISTS nathan_group_eval_state (
   id TEXT PRIMARY KEY NOT NULL DEFAULT 'primary' CHECK(id='primary'),
   dirty INTEGER NOT NULL DEFAULT 1 CHECK(dirty IN (0,1)),
   generators_dirty INTEGER NOT NULL DEFAULT 1 CHECK(generators_dirty IN (0,1)),
-  maintenance_at INTEGER NOT NULL DEFAULT 0
+  maintenance_at INTEGER NOT NULL DEFAULT 0,
+  -- A lease so only one group-work pass runs at a time across isolates.
+  work_until INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO nathan_group_eval_state(id) VALUES ('primary');
 CREATE TRIGGER IF NOT EXISTS nathan_group_dirty_profile_insert AFTER INSERT ON nathan_user_profiles

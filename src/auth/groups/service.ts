@@ -22,7 +22,7 @@ import { changeStatement, auditStatement } from "../../shared/rbac-store.mjs";
 import { isGroupId } from "../../shared/policy.mjs";
 import { validateRule, describeRule, ruleUsers, RuleError, freezes } from "../../shared/group-rules.mjs";
 import { ATTESTATION, GROUP_LIMITS, commit, desiredMembers, evaluateNow, generatedRule, generatorKeys, groupRow, membershipDiff,
-  membersHash, runGroupWork, syncGenerator, type GeneratorRow, type GroupRow } from "./engine";
+  membersHash, runGroupWork, syncGenerator, type GeneratorRow, type GroupRow, type Pending } from "./engine";
 
 type Statement = { sql: string; params: unknown[] };
 const statement = (sql: string, ...params: unknown[]): Statement => ({ sql, params });
@@ -70,7 +70,8 @@ async function authorize(env: AuthEnv, actor: GroupActor, id: unknown, need: "re
   return { group, role };
 }
 async function userByEmail(env: AuthEnv, email: unknown) {
-  if (typeof email !== "string" || email.length > 254 || !EMAIL.test(email.trim())) throw refuse("Give a Nathan user's exact email");
+  // One message for a malformed and an unknown address (less of an account-existence oracle).
+  if (typeof email !== "string" || email.length > 254 || !EMAIL.test(email.trim())) throw refuse("No Nathan user has that email");
   const user = await first<{ id: string; email: string; banned: unknown }>(env,
     'SELECT "id" AS id, "email" AS email, "banned" AS banned FROM "user" WHERE lower("email")=lower(?)', email.trim());
   if (!user) throw refuse("No Nathan user has that email");
@@ -107,6 +108,31 @@ async function resolveRule(env: AuthEnv, rule: unknown): Promise<any> {
 async function ruleUsersExist(env: AuthEnv, rule: unknown) {
   for (const id of ruleUsers(rule))
     if (!await first(env, 'SELECT 1 AS ok FROM "user" WHERE "id"=?', id)) throw refuse("A reportsTo user does not exist");
+}
+/** Invalidates an evaluation in flight (its compare-and-set fails) after a settings change. */
+const bump = (groupId: string) => statement("UPDATE nathan_groups SET eval_seq=eval_seq+1 WHERE id=?", groupId);
+const history = (groupId: string, version: number, rule: unknown, actor: GroupActor) => statement(
+  "INSERT OR REPLACE INTO nathan_group_rule_history(group_id,version,rule_json,changed_by) VALUES (?,?,?,?)", groupId, version, JSON.stringify(rule), actor.userId);
+/** Previews by owners are limited (they reveal counts over directory data). */
+const PREVIEWS_PER_HOUR = 60;
+async function previewAllowed(env: AuthEnv, userId: string) {
+  const hour = Math.floor(Date.now() / 3600000);
+  const row = await env.DB.prepare("INSERT INTO nathan_mcp_limits(id,request_count,expires_at) VALUES (?,1,?) " +
+    "ON CONFLICT(id) DO UPDATE SET request_count=request_count+1 RETURNING request_count").bind("group-preview:" + userId + ":" + hour, (hour + 2) * 3600)
+    .first<{ request_count: number }>();
+  return Boolean(row && row.request_count <= PREVIEWS_PER_HOUR);
+}
+/** Refuses a rule an owner (not an administrator) writes that would put themselves in. */
+async function refuseSelfAdmission(env: AuthEnv, actor: GroupActor, group: { id: string; rule_json: string | null }, rule: unknown) {
+  if (actor.admin) return;
+  const desired = await desiredMembers(env, group, rule);
+  const member = await first(env, "SELECT 1 AS ok FROM nathan_group_members WHERE group_id=? AND user_id=?", group.id, actor.userId);
+  if (desired.has(actor.userId) && !member) throw refuse("This rule would add you to the group; ask another owner or an administrator", 403);
+}
+/** A rule must stay within the member limit when it is saved, not only when it is evaluated. */
+async function refuseOversized(env: AuthEnv, rule: unknown) {
+  try { await desiredMembers(env, { id: "", rule_json: null }, rule); }
+  catch { throw refuse("The rule matches more than " + GROUP_LIMITS.members + " people"); }
 }
 const audit = (actor: GroupActor, action: string, target: string, outcome = "succeeded") =>
   auditStatement(actor.userId, action, target.slice(0, 300), outcome);
@@ -185,7 +211,7 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
     first<{ n: number }>(env, "SELECT count(*) AS n FROM nathan_group_members WHERE group_id=?", group.id),
     rows<any>(env, "SELECT o.user_id AS id, o.effect, o.expires_at AS expiresAt, o.reason, o.created_at AS createdAt, o.created_by AS createdBy, u.\"email\" AS email " +
       "FROM nathan_group_overrides o JOIN \"user\" u ON u.\"id\"=o.user_id WHERE o.group_id=? ORDER BY o.created_at DESC LIMIT 500", group.id),
-    first<any>(env, "SELECT adds_json, removes_json, current_count, updated_at FROM nathan_group_pending WHERE group_id=?", group.id),
+    first<any>(env, "SELECT adds_json, removes_json, fingerprint, current_count, updated_at FROM nathan_group_pending WHERE group_id=?", group.id),
     rows<any>(env, "SELECT r.app_id AS app, r.role_key AS role FROM nathan_rbac_grants r WHERE r.principal_type='group' AND r.principal_id=? ORDER BY r.app_id, r.role_key", group.id),
     rows<any>(env, "SELECT attested_by AS attestedBy, member_count AS members, created_at AS at, note FROM nathan_group_attestations WHERE group_id=? ORDER BY created_at DESC LIMIT 8", group.id)
   ]);
@@ -195,7 +221,7 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
   if (pending) {
     const adds: string[] = JSON.parse(pending.adds_json), removes: string[] = JSON.parse(pending.removes_json);
     const who = await names(env, [...adds.slice(0, 50), ...removes.slice(0, 50)]);
-    held = { adds: adds.length, removes: removes.length, members: Number(pending.current_count), updatedAt: pending.updated_at,
+    held = { adds: adds.length, removes: removes.length, members: Number(pending.current_count), updatedAt: pending.updated_at, fingerprint: pending.fingerprint,
       sampleAdds: adds.slice(0, 50).map(i => who[i]?.email ?? i), sampleRemoves: removes.slice(0, 50).map(i => who[i]?.email ?? i) };
   }
   const attesters = await names(env, history.map(h => h.attestedBy));
@@ -233,9 +259,14 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
 export async function previewRule(env: AuthEnv, actor: GroupActor, input: { group?: unknown; rule: unknown }) {
   const rule = await resolveRule(env, input.rule);
   await ruleUsersExist(env, rule);
-  let target: { id: string; rule_json: string | null; populated: number; approved_change: number } = { id: "", rule_json: null, populated: 0, approved_change: 0 };
+  let target: { id: string; rule_json: string | null; populated: number } = { id: "", rule_json: null, populated: 0 };
   if (input.group !== undefined && input.group !== null && input.group !== "") target = (await authorize(env, actor, input.group, "owner")).group;
   else if (!actor.admin) throw refuse("Only administrators preview rules outside a group", 403);
+  if (!actor.admin) {
+    if (!await previewAllowed(env, actor.userId)) throw refuse("Too many previews; try again in an hour", 429);
+    await env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
+      .bind(crypto.randomUUID(), actor.userId, "group_preview", target.id, "succeeded").run();
+  }
   const diff = await membershipDiff(env, target, rule);
   const desired = await desiredMembers(env, target, rule);
   const who = await names(env, [...diff.adds.slice(0, 25).map(a => a[0]), ...diff.removes.slice(0, 25)]);
@@ -243,7 +274,10 @@ export async function previewRule(env: AuthEnv, actor: GroupActor, input: { grou
   return {
     rule, ruleText: describeRule(rule, Object.fromEntries(Object.entries(refNames).map(([k, v]) => [k, v.name || v.email]))),
     matches: desired.size, current: diff.current, adds: diff.adds.length, removes: diff.removes.length,
-    sampleAdds: diff.adds.slice(0, 25).map(a => who[a[0]]?.email ?? a[0]), sampleRemoves: diff.removes.slice(0, 25).map(i => who[i]?.email ?? i),
+    // Owners see who would leave (current members) but only how many would join: names of people
+    // outside the group would reveal directory data about them.
+    sampleAdds: actor.admin ? diff.adds.slice(0, 25).map(a => who[a[0]]?.email ?? a[0]) : [],
+    sampleRemoves: diff.removes.slice(0, 25).map(i => who[i]?.email ?? i),
     wouldFreeze: Boolean(target.id) && freezes({ current: diff.current, adds: diff.adds.length, removes: diff.removes.length, populated: Boolean(Number(target.populated)) })
   };
 }
@@ -261,7 +295,7 @@ async function createGroup(env: AuthEnv, actor: GroupActor, body: any) {
   const kind = body.kind === "rule" ? "rule" : body.kind === "static" || body.kind === undefined ? "static" : null;
   if (!kind) throw refuse("A new group is static or rule");
   const rule = kind === "rule" ? await resolveRule(env, body.rule) : null;
-  if (rule) await ruleUsersExist(env, rule);
+  if (rule) { await ruleUsersExist(env, rule); await refuseOversized(env, rule); }
   if (await first(env, "SELECT 1 AS ok FROM nathan_groups WHERE id=?", body.id)) throw refuse("A group with that id already exists");
   if (Number((await first<{ n: number }>(env, "SELECT count(*) AS n FROM nathan_groups WHERE kind<>'generated'"))?.n ?? 0) >= MAX_STATIC_AND_RULE_GROUPS) throw refuse("Too many groups");
   const owner = body.owner ? await userByEmail(env, body.owner) : null;
@@ -270,6 +304,7 @@ async function createGroup(env: AuthEnv, actor: GroupActor, body: any) {
     statement("INSERT INTO nathan_groups(id,name,description,created_by,kind,rule_json,rule_version) VALUES (?,?,?,?,?,?,?)",
       body.id, name, description, actor.userId, kind, rule ? JSON.stringify(rule) : null, rule ? 1 : 0),
     ...(owner ? [statement("INSERT INTO nathan_group_owners(group_id,user_id,role,added_by) VALUES (?,?,'primary',?)", body.id, owner.id, actor.userId)] : []),
+    ...(rule ? [history(body.id, 1, rule, actor)] : []),
     changeStatement({ kind: "group.upserted", principalType: "group", principalId: body.id, detail: { kind }, actor: actor.userId }),
     audit(actor, "group_create", body.id + ":" + kind)
   ]);
@@ -286,11 +321,17 @@ async function setRule(env: AuthEnv, actor: GroupActor, body: any) {
   await ruleUsersExist(env, rule);
   const json = JSON.stringify(rule);
   if (json === group.rule_json) return { group: group.id, changed: false };
+  await refuseOversized(env, rule);
+  await refuseSelfAdmission(env, actor, group, rule);
   const converting = group.kind === "static";
   const members = converting ? Number((await first<{ n: number }>(env, "SELECT count(*) AS n FROM nathan_group_members WHERE group_id=?", group.id))?.n ?? 0) : 0;
+  // An owner's rule filling a group never populated before is not a "first population": it freezes
+  // like any other large change (only an administrator's first rule is exempt).
+  const populated = converting ? (members > 0 || !actor.admin ? 1 : 0) : (!actor.admin ? 1 : Number(group.populated));
   await commit(env, [
-    statement("UPDATE nathan_groups SET kind='rule', rule_json=?, rule_version=rule_version+1, updated_at=unixepoch()" +
-      (converting ? ", populated=?" : "") + " WHERE id=?", ...(converting ? [json, members > 0 ? 1 : 0, group.id] : [json, group.id])),
+    statement("UPDATE nathan_groups SET kind='rule', rule_json=?, rule_version=rule_version+1, populated=?, eval_seq=eval_seq+1, updated_at=unixepoch() WHERE id=?",
+      json, populated, group.id),
+    history(group.id, Number(group.rule_version) + 1, rule, actor),
     // Converting: existing hand-made members become the evaluator's, so the rule decides them now
     // (a large difference freezes for the primary owner, like any other change).
     ...(converting ? [statement("UPDATE nathan_group_members SET reason='rule' WHERE group_id=? AND reason IN ('manual','legacy')", group.id)] : []),
@@ -328,7 +369,9 @@ async function setOverride(env: AuthEnv, actor: GroupActor, body: any) {
   const user = await userByEmail(env, body.email);
   const effect = body.effect === "include" || body.effect === "exclude" ? body.effect : null;
   if (!effect) throw refuse("An override includes or excludes someone");
-  if (effect === "include" && user.id === actor.userId && !actor.admin) throw refuse("Ask another owner or an administrator to include you", 403);
+  // An owner never sets an override on themselves, either way (an exclusion of oneself, set to
+  // expire, would replace another owner's permanent exclusion).
+  if (user.id === actor.userId && !actor.admin) throw refuse("Ask another owner or an administrator to change overrides for you", 403);
   if (effect === "include" && blocked(user.banned)) throw refuse("A blocked user cannot be included");
   let expiresAt: number | null = null;
   if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== "") {
@@ -342,6 +385,7 @@ async function setOverride(env: AuthEnv, actor: GroupActor, body: any) {
     statement("INSERT INTO nathan_group_overrides(group_id,user_id,effect,expires_at,reason,created_by) VALUES (?,?,?,?,?,?) " +
       "ON CONFLICT(group_id,user_id) DO UPDATE SET effect=excluded.effect, expires_at=excluded.expires_at, reason=excluded.reason, created_by=excluded.created_by, created_at=unixepoch()",
       group.id, user.id, effect, expiresAt, reason, actor.userId),
+    bump(group.id),
     audit(actor, "group_override_set", group.id + ":" + user.id + ":" + effect + (expiresAt ? ":temporary" : ":permanent"))
   ]);
   return { group: group.id, override: { user: user.email, effect, expiresAt }, evaluation: await after(env, group.id) };
@@ -352,10 +396,10 @@ async function removeOverride(env: AuthEnv, actor: GroupActor, body: any) {
   const user = await userByEmail(env, body.email);
   const existing = await first<{ effect: string }>(env, "SELECT effect FROM nathan_group_overrides WHERE group_id=? AND user_id=?", group.id, user.id);
   if (!existing) return { group: group.id, changed: false };
-  // Removing an exclusion of yourself would put you back in: same rule as including yourself.
-  if (existing.effect === "exclude" && user.id === actor.userId && !actor.admin) throw refuse("Ask another owner or an administrator to remove your exclusion", 403);
+  if (user.id === actor.userId && !actor.admin) throw refuse("Ask another owner or an administrator to change overrides for you", 403);
   await commit(env, [
     statement("DELETE FROM nathan_group_overrides WHERE group_id=? AND user_id=?", group.id, user.id),
+    bump(group.id),
     audit(actor, "group_override_remove", group.id + ":" + user.id)
   ]);
   return { group: group.id, changed: true, evaluation: await after(env, group.id) };
@@ -396,11 +440,15 @@ async function unfreeze(env: AuthEnv, actor: GroupActor, body: any) {
   if (group.state !== "frozen") return { group: group.id, changed: false };
   if (group.frozen_reason === "attestation") throw refuse("This group is frozen for a missed attestation; attest to unfreeze it");
   if (body.confirm !== "CONFIRM UNFREEZE " + group.id) throw refuse("Explicit confirmation required");
-  const pending = await first<{ adds_json: string; removes_json: string }>(env, "SELECT adds_json, removes_json FROM nathan_group_pending WHERE group_id=?", group.id);
-  const summary = pending ? "+" + JSON.parse(pending.adds_json).length + "-" + JSON.parse(pending.removes_json).length : "+0-0";
+  const pending = await first<Pending>(env, "SELECT * FROM nathan_group_pending WHERE group_id=?", group.id);
+  // The approval names the change that was reviewed: if the held change moved on since, review again.
+  if (!pending || !pending.fingerprint || body.fingerprint !== pending.fingerprint)
+    throw refuse("The held change has changed since you reviewed it; review it again before approving");
+  const summary = "+" + JSON.parse(pending.adds_json).length + "-" + JSON.parse(pending.removes_json).length;
   await commit(env, [
-    statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, approved_change=1, updated_at=unixepoch() WHERE id=? AND state='frozen'", group.id),
-    statement("DELETE FROM nathan_group_pending WHERE group_id=?", group.id),
+    statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, eval_seq=eval_seq+1, updated_at=unixepoch() WHERE id=? AND state='frozen'", group.id),
+    statement("UPDATE nathan_group_pending SET approved_adds_json=adds_json, approved_removes_json=removes_json, approved_by=?, approved_at=unixepoch(), " +
+      "adds_json='[]', removes_json='[]', fingerprint=NULL WHERE group_id=? AND fingerprint=?", actor.userId, group.id, pending.fingerprint),
     changeStatement({ kind: "group.unfrozen", principalType: "group", principalId: group.id, detail: { cause: "approved" }, actor: actor.userId }),
     audit(actor, "group_unfreeze", group.id + ":" + summary)
   ]);
@@ -419,7 +467,7 @@ async function attest(env: AuthEnv, actor: GroupActor, body: any) {
     audit(actor, "group_attest", group.id + ":" + ids.length)
   ];
   if (group.state === "frozen" && group.frozen_reason === "attestation") statements.push(
-    statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL WHERE id=? AND frozen_reason='attestation'", group.id),
+    statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, eval_seq=eval_seq+1 WHERE id=? AND frozen_reason='attestation'", group.id),
     changeStatement({ kind: "group.unfrozen", principalType: "group", principalId: group.id, detail: { cause: "attested" }, actor: actor.userId }));
   await commit(env, statements);
   if (group.kind !== "static") await after(env, group.id);
@@ -429,8 +477,12 @@ async function attest(env: AuthEnv, actor: GroupActor, body: any) {
 async function deleteGroup(env: AuthEnv, actor: GroupActor, body: any) {
   const { group } = await authorize(env, actor, body.group, "primary");
   if (group.source === "scim" && !actor.admin) throw refuse("SCIM-mapped groups are managed by the directory");
+  if (group.kind === "generated") throw refuse("A generated group comes back while its generator runs; change or delete the generator");
   if (body.confirm !== "CONFIRM DELETE GROUP " + group.id) throw refuse("Explicit confirmation required");
   await commit(env, [
+    // Every role grant the group carried is revoked visibly in the feed, not only by cascade.
+    statement("INSERT INTO nathan_rbac_changes(kind,app_id,principal_type,principal_id,detail,actor) SELECT 'grant.revoked',app_id,'group',principal_id," +
+      "json_object('role',role_key,'cause','group.deleted'),? FROM nathan_rbac_grants WHERE principal_type='group' AND principal_id=? ORDER BY app_id,role_key", actor.userId, group.id),
     statement("DELETE FROM nathan_rbac_grants WHERE principal_type='group' AND principal_id=?", group.id),
     statement("DELETE FROM nathan_groups WHERE id=?", group.id),
     changeStatement({ kind: "group.deleted", principalType: "group", principalId: group.id, actor: actor.userId }),
@@ -478,7 +530,9 @@ async function upsertGenerator(env: AuthEnv, actor: GroupActor, body: any) {
   const filter = body.filter === undefined || body.filter === null ? null : await resolveRule(env, body.filter);
   if (filter) await ruleUsersExist(env, filter);
   const owner = body.owner ? await userByEmail(env, body.owner) : null;
+  if (owner && blocked(owner.banned)) throw refuse("A blocked user cannot own groups");
   const shape = { kind, attribute, scope, filter_json: filter ? JSON.stringify(filter) : null };
+  const before = await first<{ owner_id: string | null }>(env, "SELECT owner_id FROM nathan_group_generators WHERE id=?", body.id);
   // Preview the values now so a generator that would exceed the limits is refused before it runs.
   const keys = await generatorKeys(env, shape as GeneratorRow);
   const existing = await first<{ n: number }>(env, "SELECT count(*) AS n FROM nathan_groups WHERE kind='generated'");
@@ -491,6 +545,11 @@ async function upsertGenerator(env: AuthEnv, actor: GroupActor, body: any) {
       "owner_id=excluded.owner_id, enabled=excluded.enabled, updated_at=unixepoch()",
       body.id, name, kind, attribute, scope, shape.filter_json, owner?.id ?? null, enabled, actor.userId),
     statement("UPDATE nathan_group_eval_state SET generators_dirty=1 WHERE id='primary'"),
+    // A new generator owner becomes primary owner of its existing groups; the previous one stays secondary.
+    ...(before && owner && before.owner_id !== owner.id ? [
+      statement("UPDATE nathan_group_owners SET role='secondary' WHERE role='primary' AND user_id<>? AND group_id IN (SELECT id FROM nathan_groups WHERE generator_id=?)", owner.id, body.id),
+      statement("INSERT INTO nathan_group_owners(group_id,user_id,role,added_by) SELECT id,?,'primary',? FROM nathan_groups WHERE generator_id=? " +
+        "ON CONFLICT(group_id,user_id) DO UPDATE SET role='primary'", owner.id, actor.userId, body.id)] : []),
     audit(actor, "group_generator_upsert", body.id + ":" + kind)
   ]);
   const generator = await first<GeneratorRow>(env, "SELECT * FROM nathan_group_generators WHERE id=?", body.id);

@@ -895,7 +895,8 @@ test("NATH-62..65 end to end: SCIM attributes fill a rule group; owners act with
   // Deprovisioning is never held back: a deactivated member leaves at once.
   await ok(await scim("acme", "PATCH", "/Users/" + reports[7].id, { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations: [{ op: "Replace", path: "active", value: false }] }));
   await waitFor(async () => await count() === frozenCount - 1, "blocked member removed");
-  await ok(await ownerApi("/apply", { op: "unfreeze", group: "lead-team", confirm: "CONFIRM UNFREEZE lead-team" }));
+  const reviewed = await ok(await ownerApi("/detail?id=lead-team"));
+  await ok(await ownerApi("/apply", { op: "unfreeze", group: "lead-team", confirm: "CONFIRM UNFREEZE lead-team", fingerprint: reviewed.data.held.fingerprint }));
   await waitFor(async () => await count() === 1, "approved change applied");
   assert.deepEqual((await all("SELECT user_id FROM nathan_group_members WHERE group_id='lead-team'")).map(r => r.user_id), ["u-grp-6"]);
   const kinds = (await all("SELECT kind FROM nathan_rbac_changes WHERE principal_id='lead-team' ORDER BY seq")).map(r => r.kind);

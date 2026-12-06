@@ -127,7 +127,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
       nathan_group_override:a=>a.effect==="none"?{op:"override.remove",group:a.group,email:a.email}
         :{op:"override.set",group:a.group,email:a.email,effect:a.effect,expiresAt:a.expiresAt,reason:a.reason},
       nathan_group_owner:a=>({op:"owner.set",group:a.group,email:a.email,role:a.role,confirm:a.confirm}),
-      nathan_group_unfreeze:a=>({op:"unfreeze",group:a.group,confirm:a.confirm}),
+      nathan_group_unfreeze:a=>({op:"unfreeze",group:a.group,fingerprint:a.fingerprint,confirm:a.confirm}),
       nathan_group_attest:a=>({op:"attest",group:a.group,note:a.note}),
       nathan_group_generator:a=>({op:"generator.upsert",id:a.id,name:a.name,kind:a.kind,attribute:a.attribute,scope:a.scope,filter:a.filter,owner:a.owner,enabled:a.enabled}),
       nathan_group_delete:a=>({op:"group.delete",group:a.group,confirm:a.confirm})

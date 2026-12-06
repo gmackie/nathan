@@ -71,9 +71,9 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_group_create\` | \`CONFIRM CREATE GROUP <id>\` |
   | \`nathan_group_set_rule\` | \`CONFIRM RULE <group>\` |
   | \`nathan_group_member\` (static groups) | \`CONFIRM MEMBER <add or remove> <group> <email>\` |
-  | \`nathan_group_override\` (include, exclude or none; optional \`expiresAt\`) | \`CONFIRM OVERRIDE <group> <email>\` |
+  | \`nathan_group_override\` (include, exclude or none; optional \`expiresAt\`) | \`CONFIRM OVERRIDE <INCLUDE, EXCLUDE or NONE> <group> <email>\` |
   | \`nathan_group_owner\` | \`CONFIRM OWNER <group> <email>\` (secondary), \`CONFIRM TRANSFER <group> TO <email>\` (primary), \`CONFIRM REMOVE OWNER <group> <email>\` (none) |
-  | \`nathan_group_unfreeze\` | \`CONFIRM UNFREEZE <group>\` |
+  | \`nathan_group_unfreeze\` (pass \`fingerprint\` from \`nathan_group_get\` → \`held.fingerprint\`) | \`CONFIRM UNFREEZE <group>\` |
   | \`nathan_group_attest\` | \`CONFIRM ATTEST <group>\` |
   | \`nathan_group_generator\` | \`CONFIRM GENERATOR <id>\` |
   | \`nathan_group_delete\` | \`CONFIRM DELETE GROUP <group>\` |

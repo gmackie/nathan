@@ -229,7 +229,7 @@ export const groupInput = z.discriminatedUnion("op", [
     expiresAt: z.union([text(40), z.number().int(), z.null()]).optional(), reason: text(200).optional() }),
   z.looseObject({ op: z.literal("override.remove"), group: groupId, email: emailAddress }),
   z.looseObject({ op: z.literal("owner.set"), group: groupId, email: emailAddress, role: z.enum(["primary", "secondary", "none"]), confirm: confirm.optional() }),
-  z.looseObject({ op: z.literal("unfreeze"), group: groupId, confirm }),
+  z.looseObject({ op: z.literal("unfreeze"), group: groupId, fingerprint: text(64), confirm }),
   z.looseObject({ op: z.literal("attest"), group: groupId, note: text(500).optional() }),
   z.looseObject({ op: z.literal("generator.upsert"), id: text(31), name: text(100), kind: z.enum(["attribute", "manager"]),
     attribute: text(32).optional(), scope: z.enum(["direct", "all"]).optional(), filter: groupRule.optional(), owner: emailAddress.optional(), enabled: z.boolean().optional() }),

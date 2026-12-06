@@ -240,7 +240,7 @@ function FrozenNotice({ d, act }: { d: any; act: Act }) {
         </div>
       ) : null}
       {d.can.unfreeze ? (
-        <Row><Button variant="primary" onClick={() => act({ op: "unfreeze", group: g.id }, "Approved and unfrozen",
+        <Row><Button variant="primary" onClick={() => act({ op: "unfreeze", group: g.id, fingerprint: held?.fingerprint }, "Approved and unfrozen",
           confirmations.groups.unfreeze(g.id, held?.adds ?? 0, held?.removes ?? 0))}>Approve and unfreeze</Button></Row>
       ) : <Prose>Only the primary owner or an administrator can approve it.</Prose>}
     </Section>

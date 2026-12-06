@@ -59,8 +59,10 @@ export async function handleOwnerGroupsApi(request: Request, env: AuthEnv, url: 
     }
     return fail(404, "not_found", "Not found");
   } catch (error) {
-    if (error instanceof GroupRefusal) return fail(error.status === 404 ? 404 : error.status === 403 ? 403 : 409,
-      error.status === 404 ? "not_found" : error.status === 403 ? "forbidden" : "operation_rejected", error.message);
+    if (error instanceof GroupRefusal) {
+      const status = [403, 404, 429].includes(error.status) ? error.status : 409;
+      return fail(status, status === 404 ? "not_found" : status === 403 ? "forbidden" : status === 429 ? "rate_limited" : "operation_rejected", error.message);
+    }
     if (error instanceof Error && /too large/i.test(error.message)) return fail(413, "payload_too_large", "Request too large");
     return fail(500, "unavailable", "Groups are unavailable right now");
   }

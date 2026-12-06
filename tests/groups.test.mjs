@@ -57,6 +57,8 @@ test("rules validate, describe and compile to parameterized SQL", () => {
     { all: [] }, { reportsTo: { user: "x", depth: "some" } }, { isManager: "yes" }, { level: {} }, { match: { attribute: "title", op: "eq", value: "a\u0000" } },
     { all: [{ isManager: true }], any: [] }])
     assert.throws(() => validateRule(bad), RuleError, JSON.stringify(bad));
+  assert.throws(() => validateRule({ all: [{ match: { attribute: "title", op: "in", value: Array.from({ length: 100 }, (_, i) => "t" + i) } }, { level: { gte: "a", lte: "b" } }] }),
+    /at most 90 values/, "D1's bound-parameter limit is enforced when the rule is saved");
   let deep = { isManager: true };
   for (let i = 0; i < 9; i++) deep = { not: deep };
   assert.throws(() => validateRule(deep), /nest/);
@@ -109,14 +111,17 @@ test("a change of more than 25% (and at least 5) freezes and is held; the primar
   let view = await groupDetail(t.env, as("owner2"), "cc4100");
   assert.deepEqual([view.held.adds, view.held.removes], [10, 0]);
   assert.equal(view.can.unfreeze, false, "a secondary owner cannot unfreeze");
-  await refused(op(t, as("owner2"), { op: "unfreeze", group: "cc4100", confirm: "CONFIRM UNFREEZE cc4100" }),
+  await refused(op(t, as("owner2"), { op: "unfreeze", group: "cc4100", confirm: "CONFIRM UNFREEZE cc4100", fingerprint: view.held.fingerprint }),
     "Only the group's primary owner or an administrator can do this");
   // A blocked member leaves even while frozen.
   t.run('UPDATE "user" SET "banned"=1 WHERE "id"=?', "e1");
   await evaluateGroup(t.env, "cc4100");
   assert.ok(!t.members("cc4100").some(m => m.user_id === "e1"), "deprovisioning is never held back");
   await refused(op(t, as("owner1"), { op: "unfreeze", group: "cc4100", confirm: "yes" }), "Explicit confirmation required");
-  const done = await op(t, as("owner1"), { op: "unfreeze", group: "cc4100", confirm: "CONFIRM UNFREEZE cc4100" });
+  await refused(op(t, as("owner1"), { op: "unfreeze", group: "cc4100", confirm: "CONFIRM UNFREEZE cc4100", fingerprint: "stale" }),
+    "The held change has changed since you reviewed it; review it again before approving");
+  view = await groupDetail(t.env, as("owner1"), "cc4100");
+  const done = await op(t, as("owner1"), { op: "unfreeze", group: "cc4100", confirm: "CONFIRM UNFREEZE cc4100", fingerprint: view.held.fingerprint });
   assert.equal(done.evaluation.added, 10);
   assert.equal(t.state("cc4100").state, "active");
   assert.equal(t.feed("group.frozen").length, 1);
@@ -147,7 +152,7 @@ test("overrides: temporary and permanent include and exclude; owners never add t
   await op(t, as("owner2"), { op: "override.set", group: "eng", email: "carol@example.test", effect: "include", expiresAt: soon });
   assert.deepEqual(t.members("eng").find(m => m.user_id === "carol"), { user_id: "carol", reason: "override" });
   await refused(op(t, as("owner2"), { op: "override.set", group: "eng", email: "owner2@example.test", effect: "include" }),
-    "Ask another owner or an administrator to include you");
+    "Ask another owner or an administrator to change overrides for you");
   await op(t, as("owner1"), { op: "override.set", group: "eng", email: "owner2@example.test", effect: "include" });
   assert.ok(t.members("eng").some(m => m.user_id === "owner2"), "another owner may include them");
   await refused(op(t, as("owner2"), { op: "override.set", group: "eng", email: "bob@example.test", effect: "include", expiresAt: "2001-01-01" }),
@@ -238,6 +243,9 @@ test("previews show the effect of a rule without changing anything", async () =>
   const preview = await previewRule(t.env, as("owner1"), { group: "p", rule: { match: { attribute: "department", op: "eq", value: "Engineering" } } });
   assert.equal(preview.adds, 10);
   assert.equal(preview.wouldFreeze, true);
+  assert.deepEqual(preview.sampleAdds, [], "owners do not see who outside the group would join");
+  assert.equal((await previewRule(t.env, ADMIN, { group: "p", rule: { match: { attribute: "department", op: "eq", value: "Engineering" } } })).sampleAdds.length, 10);
+  assert.equal(t.audits("group_preview").length, 1, "owner previews are audited");
   assert.equal(preview.ruleText, "department is Engineering");
   assert.equal(t.members("p").length, before);
   await refused(previewRule(t.env, as("owner1"), { rule: { isManager: true } }), "Only administrators preview rules outside a group");
@@ -258,5 +266,56 @@ test("rules name managers by email; MCP group tools have exact confirmations", a
   assert.equal(requiredConfirm("nathan_group_owner", { group: "g", email: "a@b.test", role: "none" }), "CONFIRM REMOVE OWNER g a@b.test");
   assert.equal(requiredConfirm("nathan_group_unfreeze", { group: "g" }), "CONFIRM UNFREEZE g");
   assert.equal(requiredConfirm("nathan_group_member", { group: "g", email: "a@b.test", action: "add" }), "CONFIRM MEMBER add g a@b.test");
+  assert.equal(requiredConfirm("nathan_group_override", { group: "g", email: "a@b.test", effect: "exclude" }), "CONFIRM OVERRIDE EXCLUDE g a@b.test");
   assert.equal(new Set([...READ_TOOLS, ...WRITE_TOOLS].map(t => t.name)).size, READ_TOOLS.length + WRITE_TOOLS.length);
+});
+
+test("review findings: owners never admit themselves through overrides or rule edits", async () => {
+  const t = setup(20);
+  await op(t, ADMIN, { op: "group.create", id: "eng", name: "Eng", kind: "rule", owner: "owner1@example.test",
+    rule: { match: { attribute: "department", op: "eq", value: "Engineering" } } });
+  await op(t, as("owner1"), { op: "owner.set", group: "eng", email: "owner2@example.test", role: "secondary" });
+  await op(t, as("owner1"), { op: "override.set", group: "eng", email: "owner2@example.test", effect: "exclude" });
+  const soon = new Date(Date.now() + 120_000).toISOString();
+  await refused(op(t, as("owner2"), { op: "override.set", group: "eng", email: "owner2@example.test", effect: "exclude", expiresAt: soon }),
+    "Ask another owner or an administrator to change overrides for you");
+  await refused(op(t, as("owner2"), { op: "override.remove", group: "eng", email: "owner2@example.test" }),
+    "Ask another owner or an administrator to change overrides for you");
+  await op(t, as("owner1"), { op: "override.remove", group: "eng", email: "owner2@example.test" });
+  t.profile("owner2", { cc: "4100", dept: "Sales" });
+  await refused(op(t, as("owner2"), { op: "rule.set", group: "eng", rule: { any: [{ match: { attribute: "department", op: "eq", value: "Engineering" } },
+    { match: { attribute: "department", op: "eq", value: "Sales" } }] } }), "This rule would add you to the group; ask another owner or an administrator");
+  // Another owner may make the same change.
+  await op(t, as("owner1"), { op: "rule.set", group: "eng", rule: { any: [{ match: { attribute: "department", op: "eq", value: "Engineering" } },
+    { match: { attribute: "department", op: "eq", value: "Sales" } }] } });
+  assert.ok(t.members("eng").some(m => m.user_id === "owner2"));
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_group_rule_history WHERE group_id='eng'").get().n, 2, "rule history is kept");
+});
+
+test("review findings: an approval covers only the reviewed change; anything else freezes again", async () => {
+  const t = setup(20);
+  await op(t, ADMIN, { op: "group.create", id: "cc", name: "CC", kind: "rule", owner: "owner1@example.test", rule: { match: { attribute: "costCenter", op: "eq", value: "4100" } } });
+  t.run("UPDATE nathan_user_profiles SET cost_center='4100' WHERE user_id IN ('e0','e2','e4','e6','e8')");
+  await evaluateGroup(t.env, "cc");
+  let view = await groupDetail(t.env, as("owner1"), "cc");
+  assert.equal(view.held.adds, 5);
+  const fingerprint = view.held.fingerprint;
+  // The change grows after review: approving the old fingerprint is refused.
+  t.run("UPDATE nathan_user_profiles SET cost_center='4100' WHERE user_id IN ('e10','e12')");
+  await evaluateGroup(t.env, "cc");
+  await refused(op(t, as("owner1"), { op: "unfreeze", group: "cc", confirm: "CONFIRM UNFREEZE cc", fingerprint }),
+    "The held change has changed since you reviewed it; review it again before approving");
+  view = await groupDetail(t.env, as("owner1"), "cc");
+  await op(t, as("owner1"), { op: "unfreeze", group: "cc", confirm: "CONFIRM UNFREEZE cc", fingerprint: view.held.fingerprint });
+  assert.equal(t.members("cc").length, 19);
+  // A further large change after the approval is held again.
+  t.run("UPDATE nathan_user_profiles SET cost_center='4100' WHERE user_id IN ('e14','e16','e18','boss')");
+  t.run("UPDATE nathan_user_profiles SET cost_center='9' WHERE user_id IN ('e1','e3')");
+  await evaluateGroup(t.env, "cc");
+  assert.equal(t.state("cc").state, "frozen");
+  // Blocked members leave even when the rule cannot be evaluated.
+  t.run("UPDATE nathan_groups SET rule_json='{\"bad\":true}' WHERE id='cc'");
+  t.run('UPDATE "user" SET "banned"=1 WHERE "id"=?', "e5");
+  await runGroupWork(t.env, { force: true });
+  assert.ok(!t.members("cc").some(m => m.user_id === "e5"));
 });

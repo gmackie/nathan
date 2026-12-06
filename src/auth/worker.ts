@@ -687,9 +687,11 @@ let groupWorkAt = 0;
  * group or directory writes, and at most once a minute otherwise, a bounded pass runs after the
  * response (src/auth/groups/engine.ts). The daily cron is the backstop.
  */
-function scheduleGroupWork(request: Request, env: AuthEnv, ctx: ExecutionContext) {
+function scheduleGroupWork(request: Request, response: Response, env: AuthEnv, ctx: ExecutionContext) {
   const path = new URL(request.url).pathname;
-  const write = request.method !== "GET" && request.method !== "HEAD" &&
+  // Only an accepted write starts work at once (a refused or unauthenticated request never does);
+  // runGroupWork's lease keeps it to one pass at a time either way.
+  const write = request.method !== "GET" && request.method !== "HEAD" && response.status < 400 &&
     (path.startsWith("/scim/v2/") || path.startsWith("/groups/api/") || path.startsWith("/studio/api/"));
   if (!write && Date.now() - groupWorkAt < 60_000) return;
   groupWorkAt = Date.now();
@@ -698,7 +700,7 @@ function scheduleGroupWork(request: Request, env: AuthEnv, ctx: ExecutionContext
 
 export async function handleNathanRequest(request: Request, env: AuthEnv, ctx: ExecutionContext) {
   const response = await managementIngress(request, env, ctx, handle);
-  try { scheduleGroupWork(request, env, ctx); } catch { /* never affects the response */ }
+  try { scheduleGroupWork(request, response, env, ctx); } catch { /* never affects the response */ }
   if (response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/html") return response;
   // Preserve the HTML after management ingress seals cookies and sets its cache policy.
   const page = new Response(response.body, response);

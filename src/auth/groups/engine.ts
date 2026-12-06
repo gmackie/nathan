@@ -6,11 +6,12 @@
  * profile matches the rule, plus include overrides, minus exclude overrides. Evaluation:
  * - computes the difference with the evaluator-owned rows (reason 'rule' or 'override');
  * - always removes blocked users at once (deprovisioning is never held back);
- * - otherwise, if the group is frozen, or the changes in the last 24 hours (this one included) are
- *   more than 25% of the members at the start of that window and at least 5 people (owner decision
- *   2026-12-06), holds the change in nathan_group_pending and freezes the group instead; directories
- *   change people one request at a time, so the window stops a large change arriving piecemeal; a
- *   group's first population, and a change its primary owner approved, never freeze;
+ * - otherwise, if the group is frozen, or the counted changes of the last 24 hours (a sliding window,
+ *   this change included) are more than 25% of the members before them and at least 5 people (owner
+ *   decision 2026-12-06), holds the change in nathan_group_pending and freezes the group instead;
+ *   directories change people one request at a time, so the window stops a large change arriving
+ *   piecemeal; a group's first population is exempt, and so is exactly the change a primary owner
+ *   approved (bound by fingerprint): anything outside it is held again;
  * - applies removals first, in batches that each start with a compare-and-set on eval_seq, so two
  *   evaluators never both apply (no duplicate feed rows); a group too large for one invocation is
  *   recomputed and continued, and marked populated only when complete.
@@ -27,15 +28,17 @@ type Statement = { sql: string; params: unknown[] };
 const statement = (sql: string, ...params: unknown[]): Statement => ({ sql, params });
 export const GROUP_LIMITS = { members: 20000, statementsPerBatch: 90, generatedGroups: 5000, generatorValues: 2000 };
 export const ATTESTATION = { dueDays: 90, freezeDays: 120 };
-/** Changes count toward the freeze over this window (seconds). */
+/** Changes count toward the freeze over this sliding window (seconds). */
 export const FREEZE_WINDOW = 86400;
+export type Pending = { adds_json: string; removes_json: string; fingerprint: string | null; current_count: number;
+  approved_adds_json: string | null; approved_removes_json: string | null; approved_by: string | null; approved_at: number | null };
 const SYSTEM = "system:groups";
 const NOT_BLOCKED = "ifnull(u.\"banned\",0) NOT IN (1,'1')";
 
 export type GroupRow = {
   id: string; name: string; description: string; kind: "static" | "rule" | "generated"; source: string; state: "active" | "frozen";
   frozen_reason: string | null; frozen_at: number | null; rule_json: string | null; rule_version: number; populated: number;
-  approved_change: number; eval_seq: number; window_start: number | null; window_base: number; window_changes: number; generator_id: string | null; generator_key: string | null; orphaned: number;
+  eval_seq: number; generator_id: string | null; generator_key: string | null; orphaned: number;
   attested_at: number | null; attested_by: string | null; evaluated_at: number | null; created_at: number;
 };
 export type EvaluationResult = { group: string; added: number; removed: number; frozen: boolean; held: number; more: boolean };
@@ -109,6 +112,34 @@ const addition = (groupId: string, userId: string, reason: string) => [
     groupId, userId, SYSTEM, reason),
   changeStatement({ kind: "member.added", principalType: "user", principalId: userId, detail: { group: groupId, source: "dynamic", reason }, actor: SYSTEM })
 ];
+const logStatement = (groupId: string, added: number, removed: number, exempt: boolean) =>
+  statement("INSERT INTO nathan_group_change_log(group_id,added,removed,exempt) VALUES (?,?,?,?)", groupId, added, removed, exempt ? 1 : 0);
+
+/** The held change's fingerprint: an approval names it, so it approves exactly what was reviewed. */
+export async function changeFingerprint(ruleVersion: number, adds: string[], removes: string[]) {
+  return (await sha(ruleVersion + "\n+" + [...adds].sort().join(",") + "\n-" + [...removes].sort().join(","))).slice(0, 16);
+}
+
+/**
+ * Removes blocked accounts from dynamic groups, on its own: a rule that cannot be evaluated (or a
+ * frozen group) never keeps a deprovisioned person in. Not counted toward the freeze.
+ */
+export async function removeBlockedMembers(env: AuthEnv, groupId?: string, limit = 40) {
+  const blocked = await rows<{ group_id: string; user_id: string }>(env,
+    "SELECT m.group_id, m.user_id FROM nathan_group_members m JOIN \"user\" u ON u.\"id\"=m.user_id " +
+    "WHERE m.reason IN ('rule','override') AND ifnull(u.\"banned\",0) IN (1,'1')" + (groupId ? " AND m.group_id=?" : "") + " LIMIT " + limit,
+    ...(groupId ? [groupId] : []));
+  const statements = blocked.flatMap(b => removal(b.group_id, b.user_id, "user.blocked"));
+  for (let i = 0; i < statements.length; i += GROUP_LIMITS.statementsPerBatch) await commit(env, statements.slice(i, i + GROUP_LIMITS.statementsPerBatch));
+  return blocked.length;
+}
+
+/** Counted (non-exempt) changes of the last 24 hours. */
+async function recentChanges(env: AuthEnv, groupId: string) {
+  const row = await first<{ added: number | null; removed: number | null }>(env,
+    "SELECT sum(added) AS added, sum(removed) AS removed FROM nathan_group_change_log WHERE group_id=? AND exempt=0 AND at>unixepoch()-?", groupId, FREEZE_WINDOW);
+  return { added: Number(row?.added ?? 0), removed: Number(row?.removed ?? 0) };
+}
 
 /**
  * Evaluates one dynamic group and applies (or holds) its change. Static groups are left alone.
@@ -118,81 +149,96 @@ export async function evaluateGroup(env: AuthEnv, groupId: string, budget?: Budg
   const result: EvaluationResult = { group: groupId, added: 0, removed: 0, frozen: false, held: 0, more: false };
   const group = await groupRow(env, groupId);
   if (!group || group.kind === "static") return result;
-  if (budget) budget.used += 3;
+  // Deprovisioned members leave first and independently of the rule (frozen or not, valid or not).
+  result.removed += await removeBlockedMembers(env, groupId, 200);
+  if (budget) budget.used += 6;
   const diff = await membershipDiff(env, group);
-  let seq = Number(group.eval_seq);
-  const changes = diff.adds.length + diff.removes.length;
-  const now = Math.floor(Date.now() / 1000);
-  const fresh = !group.window_start || now - Number(group.window_start) > FREEZE_WINDOW;
-  const window = fresh ? { start: now, base: diff.current, changes: 0 } : { start: Number(group.window_start), base: Number(group.window_base), changes: Number(group.window_changes) };
-  const approved = Boolean(Number(group.approved_change));
-  const reset = approved || !Number(group.populated);
-  const hold = group.state === "frozen" ||
-    (!approved && freezes({ current: window.base, adds: window.changes + diff.adds.length, removes: diff.removes.length, populated: Boolean(Number(group.populated)) }));
+  let seq = Number((await first<{ seq: number }>(env, "SELECT eval_seq AS seq FROM nathan_groups WHERE id=?", groupId))?.seq ?? group.eval_seq);
+  const pending = await first<Pending>(env, "SELECT * FROM nathan_group_pending WHERE group_id=?", groupId);
+  const approvedAdds = new Set<string>(pending?.approved_adds_json ? JSON.parse(pending.approved_adds_json) : []);
+  const approvedRemoves = new Set<string>(pending?.approved_removes_json ? JSON.parse(pending.approved_removes_json) : []);
+  // Exempt: exactly what the primary owner approved, or the whole change on first population.
+  const first_ = !Number(group.populated);
+  const exemptAdds = diff.adds.filter(([id]) => first_ || approvedAdds.has(id));
+  const exemptRemoves = diff.removes.filter(id => first_ || approvedRemoves.has(id));
+  const restAdds = diff.adds.filter(([id]) => !first_ && !approvedAdds.has(id));
+  const restRemoves = diff.removes.filter(id => !first_ && !approvedRemoves.has(id));
+  const recent = await recentChanges(env, groupId);
+  const base = Math.max(0, diff.current - recent.added + recent.removed);
+  const holdRest = group.state === "frozen" ||
+    freezes({ current: base, adds: recent.added + restAdds.length, removes: recent.removed + restRemoves.length, populated: !first_ });
+  const applyExempt = group.state !== "frozen";
+  const applyAdds = applyExempt ? [...exemptAdds, ...(holdRest ? [] : restAdds)] : [];
+  const applyRemoves = applyExempt ? [...exemptRemoves, ...(holdRest ? [] : restRemoves)] : [];
+  const heldAdds = holdRest ? restAdds.map(a => a[0]) : [], heldRemoves = holdRest ? restRemoves : [];
+  if (!applyExempt) { heldAdds.push(...exemptAdds.map(a => a[0])); heldRemoves.push(...exemptRemoves); }
+  const held = heldAdds.length + heldRemoves.length;
+  result.held = held;
+
   const batches: Statement[][] = [];
   let batch: Statement[] = [];
   const push = (...items: Statement[]) => {
     if (batch.length + items.length > GROUP_LIMITS.statementsPerBatch) { batches.push(batch); batch = []; }
     batch.push(...items);
   };
-  // Deprovisioned (blocked) members leave at once, frozen or not.
-  for (const id of diff.blockedRemoves) push(...removal(groupId, id, "user.blocked"));
-  if (hold) {
-    result.held = changes;
-    if (changes === 0 && group.state === "frozen" && group.frozen_reason === "change") {
-      // The data that caused the freeze was corrected: nothing is waiting, so the freeze lifts.
-      push(statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, updated_at=unixepoch() WHERE id=?", groupId),
-        statement("DELETE FROM nathan_group_pending WHERE group_id=?", groupId),
-        changeStatement({ kind: "group.unfrozen", principalType: "group", principalId: groupId, detail: { cause: "resolved" }, actor: SYSTEM }));
-    } else if (changes) {
-      push(statement("INSERT INTO nathan_group_pending(group_id,adds_json,removes_json,current_count,updated_at) VALUES (?,?,?,?,unixepoch()) " +
-        "ON CONFLICT(group_id) DO UPDATE SET adds_json=excluded.adds_json, removes_json=excluded.removes_json, current_count=excluded.current_count, updated_at=unixepoch()",
-        groupId, JSON.stringify(diff.adds.map(a => a[0])), JSON.stringify(diff.removes), diff.current));
-      if (group.state !== "frozen") {
-        result.frozen = true;
-        push(statement("UPDATE nathan_groups SET state='frozen', frozen_reason='change', frozen_at=unixepoch(), updated_at=unixepoch() WHERE id=?", groupId),
-          changeStatement({ kind: "group.frozen", principalType: "group", principalId: groupId,
-            detail: { cause: "change", adds: diff.adds.length, removes: diff.removes.length, members: diff.current }, actor: SYSTEM }),
-          auditStatement(SYSTEM, "group_freeze", groupId + ":change:+" + diff.adds.length + "-" + diff.removes.length, "succeeded"));
-      }
-    } else push(statement("DELETE FROM nathan_group_pending WHERE group_id=?", groupId));
-  } else {
-    // Removals first (they reduce access), then additions, then reason changes.
-    for (const id of diff.removes) push(...removal(groupId, id, "rule"));
-    for (const [id, reason] of diff.adds) push(...addition(groupId, id, reason));
-    for (const [id, reason] of diff.reasons)
-      push(statement("UPDATE nathan_group_members SET reason=? WHERE group_id=? AND user_id=? AND reason IN ('rule','override')", reason, groupId, id));
-  }
+  // Removals first (they reduce access), then additions, then reason changes.
+  for (const id of applyRemoves) push(...removal(groupId, id, "rule"));
+  for (const [id, reason] of applyAdds) push(...addition(groupId, id, reason));
+  if (applyExempt) for (const [id, reason] of diff.reasons)
+    push(statement("UPDATE nathan_group_members SET reason=? WHERE group_id=? AND user_id=? AND reason IN ('rule','override')", reason, groupId, id));
   batches.push(batch);
-  for (let i = 0; i < batches.length; i++) {
-    const last = i === batches.length - 1;
-    const body = batches[i];
-    if (last && !hold) body.push(
-      // A group counts as populated once it has members: an empty rule group (a typo, a missing
-      // ladder) that later fills is still its first population, which never freezes.
-      statement("UPDATE nathan_groups SET populated=CASE WHEN EXISTS (SELECT 1 FROM nathan_group_members WHERE group_id=?) THEN 1 ELSE populated END, " +
-        "approved_change=0, evaluated_at=unixepoch(), window_start=?, window_base=?, window_changes=? WHERE id=?", groupId,
-        // The first population and an approved change start a new window from the membership they produced.
-        reset ? now : window.start, reset ? diff.current + diff.adds.length - diff.removes.length - diff.blockedRemoves.length : window.base,
-        reset ? 0 : window.changes + changes, groupId),
-      statement("DELETE FROM nathan_group_pending WHERE group_id=?", groupId));
-    else if (last) body.push(statement("UPDATE nathan_groups SET evaluated_at=unixepoch() WHERE id=?", groupId));
+
+  // Final statements: the held change (with its fingerprint), freeze or unfreeze, approval cleanup.
+  const tail: Statement[] = [];
+  const approvalLeft = [...approvedAdds].some(id => diff.adds.some(a => a[0] === id && !applyAdds.some(x => x[0] === id))) ||
+    [...approvedRemoves].some(id => diff.removes.includes(id) && !applyRemoves.includes(id));
+  if (held) {
+    const fingerprint = await changeFingerprint(Number(group.rule_version), heldAdds, heldRemoves);
+    tail.push(statement("INSERT INTO nathan_group_pending(group_id,adds_json,removes_json,fingerprint,current_count,updated_at) VALUES (?,?,?,?,?,unixepoch()) " +
+      "ON CONFLICT(group_id) DO UPDATE SET adds_json=excluded.adds_json, removes_json=excluded.removes_json, fingerprint=excluded.fingerprint, " +
+      "current_count=excluded.current_count, updated_at=unixepoch()" + (approvalLeft ? "" : ", approved_adds_json=NULL, approved_removes_json=NULL, approved_by=NULL, approved_at=NULL"),
+      groupId, JSON.stringify([...heldAdds].sort()), JSON.stringify([...heldRemoves].sort()), fingerprint, diff.current));
+    if (group.state !== "frozen") {
+      result.frozen = true;
+      tail.push(statement("UPDATE nathan_groups SET state='frozen', frozen_reason='change', frozen_at=unixepoch(), updated_at=unixepoch() WHERE id=?", groupId),
+        changeStatement({ kind: "group.frozen", principalType: "group", principalId: groupId,
+          detail: { cause: "change", adds: heldAdds.length, removes: heldRemoves.length, members: diff.current }, actor: SYSTEM }),
+        auditStatement(SYSTEM, "group_freeze", groupId + ":change:+" + heldAdds.length + "-" + heldRemoves.length, "succeeded"));
+    }
+  } else {
+    if (group.state === "frozen" && group.frozen_reason === "change")
+      // The data that caused the freeze was corrected: nothing is waiting, so the freeze lifts.
+      tail.push(statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, updated_at=unixepoch() WHERE id=?", groupId),
+        changeStatement({ kind: "group.unfrozen", principalType: "group", principalId: groupId, detail: { cause: "resolved" }, actor: SYSTEM }));
+    if (!approvalLeft || group.state === "frozen") tail.push(statement("DELETE FROM nathan_group_pending WHERE group_id=?", groupId));
+  }
+  tail.push(statement("UPDATE nathan_groups SET populated=CASE WHEN EXISTS (SELECT 1 FROM nathan_group_members WHERE group_id=?) THEN 1 ELSE populated END, " +
+    "evaluated_at=unixepoch() WHERE id=?", groupId, groupId));
+  batches[batches.length - 1].push(...tail);
+
+  for (const body of batches) {
+    // Each batch logs what it applies (exempt or counted), so the window is exact even across invocations.
+    const adds = body.filter(s => s.sql.startsWith("INSERT INTO nathan_group_members")).length;
+    const removes = body.filter(s => s.sql.startsWith("DELETE FROM nathan_group_members")).length;
+    if (adds || removes) {
+      const ids = new Set(body.filter(s => s.sql.startsWith("INSERT INTO nathan_group_members") || s.sql.startsWith("DELETE FROM nathan_group_members")).map(s => String(s.params[1])));
+      const exempt = first_ || [...ids].every(id => approvedAdds.has(id) || approvedRemoves.has(id));
+      body.push(logStatement(groupId, adds, removes, exempt));
+    }
     if (budget && budget.remaining < body.length + 1) { result.more = true; break; }
     try {
       await env.DB.batch([guard(groupId, seq), ...body].map(s => env.DB.prepare(s.sql).bind(...s.params)));
       if (budget) budget.used += body.length + 1;
     } catch (error) {
-      // Another evaluator applied this group meanwhile (the guard rolled this batch back): the
-      // group is recomputed on the next pass.
+      // Another evaluator, or a settings change, moved the group on (the guard rolled this batch
+      // back): it is recomputed on the next pass.
       const now = await first<{ seq: number }>(env, "SELECT eval_seq AS seq FROM nathan_groups WHERE id=?", groupId);
       if (now && Number(now.seq) !== seq) { result.more = true; return result; }
       throw error;
     }
     seq++;
-    for (const s of body) {
-      if (s.sql.startsWith("INSERT INTO nathan_group_members")) result.added++;
-      else if (s.sql.startsWith("DELETE FROM nathan_group_members")) result.removed++;
-    }
+    result.added += adds;
+    result.removed += removes;
   }
   return result;
 }
@@ -266,6 +312,7 @@ export async function syncGenerator(env: AuthEnv, generator: GeneratorRow, budge
       statements.push(
         statement("INSERT INTO nathan_groups(id,name,description,created_by,kind,rule_json,rule_version,generator_id,generator_key) VALUES (?,?,?,?,'generated',?,1,?,?) " +
           "ON CONFLICT(id) DO NOTHING", id, name, ("Generated by " + generator.name).slice(0, 200), SYSTEM, rule, generator.id, key),
+        statement("INSERT OR IGNORE INTO nathan_group_rule_history(group_id,version,rule_json,changed_by) SELECT ?,1,?,? " + exists, id, rule, SYSTEM, id, generator.id),
         ...(generator.owner_id ? [statement("INSERT OR IGNORE INTO nathan_group_owners(group_id,user_id,role,added_by) SELECT ?,?,'primary',? " + exists,
           id, generator.owner_id, SYSTEM, id, generator.id)] : []),
         // Owner decision: in a "reports of" group the manager is a secondary owner.
@@ -274,8 +321,10 @@ export async function syncGenerator(env: AuthEnv, generator: GeneratorRow, budge
         statement("INSERT OR IGNORE INTO nathan_group_eval_queue(group_id) SELECT ? " + exists, id, id, generator.id),
         changeStatement({ kind: "group.upserted", principalType: "group", principalId: id, detail: { generator: generator.id }, actor: SYSTEM }));
     } else if (group.rule_json !== rule || Number(group.orphaned) || group.name !== name) {
-      statements.push(statement("UPDATE nathan_groups SET rule_version=rule_version+(rule_json IS NOT ?), rule_json=?, name=?, orphaned=0, updated_at=unixepoch() WHERE id=?",
-        rule, rule, name, group.id), statement("INSERT OR IGNORE INTO nathan_group_eval_queue(group_id) VALUES (?)", group.id));
+      statements.push(statement("UPDATE nathan_groups SET rule_version=rule_version+(rule_json IS NOT ?), rule_json=?, name=?, orphaned=0, eval_seq=eval_seq+1, updated_at=unixepoch() WHERE id=?",
+        rule, rule, name, group.id),
+        statement("INSERT OR IGNORE INTO nathan_group_rule_history(group_id,version,rule_json,changed_by) SELECT id,rule_version,rule_json,? FROM nathan_groups WHERE id=?", SYSTEM, group.id),
+        statement("INSERT OR IGNORE INTO nathan_group_eval_queue(group_id) VALUES (?)", group.id));
     }
   }
   // Values that disappeared: the group stays (it may carry grants), is marked orphaned and empties
@@ -307,9 +356,10 @@ export async function groupMaintenance(env: AuthEnv) {
     "SELECT g.id FROM nathan_groups g WHERE g.state='active' AND EXISTS (SELECT 1 FROM nathan_group_owners o WHERE o.group_id=g.id AND o.role='primary') " +
     "AND coalesce(g.attested_at, g.created_at) < unixepoch()-? LIMIT 100", ATTESTATION.freezeDays * 86400);
   for (const g of overdue) statements.push(
-    statement("UPDATE nathan_groups SET state='frozen', frozen_reason='attestation', frozen_at=unixepoch() WHERE id=? AND state='active'", g.id),
+    statement("UPDATE nathan_groups SET state='frozen', frozen_reason='attestation', frozen_at=unixepoch(), eval_seq=eval_seq+1 WHERE id=? AND state='active'", g.id),
     changeStatement({ kind: "group.frozen", principalType: "group", principalId: g.id, detail: { cause: "attestation" }, actor: SYSTEM }),
     auditStatement(SYSTEM, "group_freeze", g.id + ":attestation", "succeeded"));
+  statements.push(statement("DELETE FROM nathan_group_change_log WHERE at<unixepoch()-?", 2 * FREEZE_WINDOW));
   for (let i = 0; i < statements.length; i += GROUP_LIMITS.statementsPerBatch) await commit(env, statements.slice(i, i + GROUP_LIMITS.statementsPerBatch));
   return { expired: expired.length, frozen: overdue.length };
 }
@@ -320,9 +370,18 @@ export async function groupMaintenance(env: AuthEnv) {
  */
 export async function runGroupWork(env: AuthEnv, options: { statements?: number; force?: boolean } = {}) {
   const budget = new Budget(options.statements ?? 400);
+  const now = Math.floor(Date.now() / 1000);
+  // One pass at a time across isolates: a lease, released at the end (or after 60 seconds).
+  const lease = await env.DB.prepare("UPDATE nathan_group_eval_state SET work_until=? WHERE id='primary' AND work_until<?").bind(now + 60, now).run();
+  if (!lease.meta?.changes) return { evaluated: [] as EvaluationResult[], pending: -1 };
+  try { return await groupWorkPass(env, budget, now, options); }
+  finally { await env.DB.prepare("UPDATE nathan_group_eval_state SET work_until=0 WHERE id='primary'").run().catch(() => {}); }
+}
+async function groupWorkPass(env: AuthEnv, budget: Budget, now: number, options: { force?: boolean }) {
   const state = await first<{ dirty: number; generators_dirty: number; maintenance_at: number }>(env, "SELECT * FROM nathan_group_eval_state WHERE id='primary'");
   if (!state) return { evaluated: [] as EvaluationResult[], pending: 0 };
-  const now = Math.floor(Date.now() / 1000);
+  // Deprovisioned members of any dynamic group go first, whatever else is queued.
+  await removeBlockedMembers(env, undefined, 100);
   if (options.force || Number(state.maintenance_at) < now - 60) {
     const claimed = await env.DB.prepare("UPDATE nathan_group_eval_state SET maintenance_at=? WHERE id='primary' AND maintenance_at=?")
       .bind(now, state.maintenance_at).run();
@@ -352,7 +411,11 @@ export async function runGroupWork(env: AuthEnv, options: { statements?: number;
       const result = await evaluateGroup(env, item.group_id, budget);
       evaluated.push(result);
       if (!result.more) await env.DB.prepare("DELETE FROM nathan_group_eval_queue WHERE group_id=?").bind(item.group_id).run();
-      else break;
+      else {
+        // An unfinished (large) group goes to the back, so it never holds the others up.
+        await env.DB.prepare("UPDATE nathan_group_eval_queue SET queued_at=unixepoch()+1 WHERE group_id=?").bind(item.group_id).run();
+        if (budget.remaining < 60) break;
+      }
     } catch {
       // A group whose stored rule no longer validates stays queued (behind the others) for its owner to fix.
       await env.DB.prepare("UPDATE nathan_group_eval_queue SET queued_at=unixepoch() WHERE group_id=?").bind(item.group_id).run();

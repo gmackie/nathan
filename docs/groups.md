@@ -33,7 +33,7 @@ A rule is JSON. It is validated, shown in words everywhere, and compiled to one 
 
 Blocked (deprovisioned) accounts are never members of rule or generated groups.
 
-**Preview before saving.** Studio, the owners' page and MCP (`nathan_group_preview`) show who a rule matches, who it would add and remove, and whether saving would freeze the group.
+**Preview before saving.** Studio, the owners' page and MCP (`nathan_group_preview`) show who a rule matches, who it would add and remove, and whether saving would freeze the group. Owners see how many people would join but not who (names outside the group would reveal directory data), and their previews are audited (`group_preview`) and limited to 60 an hour. A rule uses at most 90 values in total and must match at most 20,000 people when it is saved. Every rule a group had is kept in `nathan_group_rule_history`.
 
 ## Overrides
 
@@ -54,7 +54,7 @@ Each group has at most one **primary** owner and any number of **secondary** own
 | Attest | yes | yes | no |
 | Create groups and generators, grant roles | yes | no | no |
 
-- An owner never adds themselves, as a member or with an include override, and never removes their own exclusion. Another owner or an administrator does that.
+- An owner never admits themselves: not as a member, not with any override on themselves (include, exclude or removing one), and not with a rule that would match them. Another owner or an administrator does that.
 - Transferring the primary role keeps the previous primary owner as a secondary owner (`CONFIRM TRANSFER <group> TO <email>`).
 - A blocked owner has no rights. A group without an active primary owner is listed under **Needs attention** in Studio for an administrator.
 - Non-owners get "Unknown group" for groups they do not own.
@@ -65,7 +65,9 @@ Each group has at most one **primary** owner and any number of **secondary** own
 
 A change of membership that is **more than 25% of the group and at least 5 people** does not apply. It is held and the group is **frozen** until its primary owner (or an administrator) reviews and approves it (`CONFIRM UNFREEZE <group>`).
 
-- Changes count over a **24-hour window** against the membership at the window's start. Directories move people one SCIM request at a time, so a large change cannot arrive piecemeal.
+- Changes count over a **sliding 24-hour window** (`nathan_group_change_log`) against the membership before them. Directories move people one SCIM request at a time, so a large change cannot arrive piecemeal.
+- **An approval covers exactly the reviewed change.** The held change carries a fingerprint, and approving names it: if the change moved on after review, the approval is refused. After approval, only changes inside the approved set apply unfrozen; anything else counts and can freeze the group again.
+- An owner's rule that fills a never-populated group is not a first population: only an administrator's first rule is exempt.
 - This covers every source: directory syncs, rule edits, overrides and generators.
 - A group's first population, and a change the primary owner approved, never freeze. Each starts a new window.
 - **Deprovisioning is never held:** a blocked member leaves a frozen group at once.
@@ -86,6 +88,8 @@ A generator makes one generated group per distinct value of an attribute (cost c
 
 - The generator's owner becomes each group's primary owner. In a per-manager group, the manager is a secondary owner.
 - Group ids are stable (`gen-<generator>-<value>-<hash>`); names follow the values.
+- Changing a generator's owner makes the new owner primary on all its groups; the previous one stays secondary.
+- A generated group cannot be deleted while its generator runs (it would come back); change or delete the generator.
 - A value that disappears does **not** delete its group, which may carry grants. The group is marked **orphaned**, empties through normal evaluation (a large change freezes like any other), and is listed for review.
 - Deleting a generator keeps its groups as ordinary rule groups with their last rule.
 - Limits: 2,000 values per generator, 5,000 generated groups in total, 500 static and rule groups.
@@ -98,11 +102,13 @@ Nathan has no frequent cron, so evaluation is event-driven (`src/auth/groups/eng
 - At most once a minute otherwise, on any request.
 - On the daily cron (and the embedded per-minute cron), as a backstop.
 
+Only accepted writes start a pass at once, and a lease in `nathan_group_eval_state` keeps passes to one at a time. Each pass first removes blocked accounts from every dynamic group, independently of their rules, so a rule that cannot be evaluated never keeps a deprovisioned person in. A large group that needs several passes moves to the back of the queue so it never holds the others up. Group settings changes bump the group's compare-and-set sequence, so an evaluation already in flight cannot apply a stale result.
+
 Triggers on `nathan_user_profiles` and on account blocking mark all dynamic groups for evaluation. Each pass spends a bounded number of D1 statements and continues where it stopped. Membership is applied with removals first, in batches that each start with a compare-and-set, so concurrent passes never apply a change twice.
 
 ## Audit and feed
 
-Every change and every refusal is audited (`group_*` actions; system actions as `system:groups`). The RBAC change feed gets `group.rule_changed`, `group.frozen`, `group.unfrozen`, `group.owner_changed` and `group.attested`, and memberships as `member.added` and `member.removed` with `detail.source = "dynamic"`. Attribute values are never in the feed or the audit log.
+Deleting a group writes a `grant.revoked` feed row for every role grant it carried. Every change and every refusal is audited (`group_*` actions; system actions as `system:groups`). The RBAC change feed gets `group.rule_changed`, `group.frozen`, `group.unfrozen`, `group.owner_changed` and `group.attested`, and memberships as `member.added` and `member.removed` with `detail.source = "dynamic"`. Attribute values are never in the feed or the audit log.
 
 ## Interfaces
 

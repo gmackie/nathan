@@ -18,7 +18,8 @@ export const RULE_ATTRIBUTES = Object.freeze({
   costCenter: "cost_center", department: "department", division: "division", organization: "organization",
   employeeNumber: "employee_number", title: "title", employeeType: "employee_type", level: "level"
 });
-export const RULE_LIMITS = Object.freeze({ depth: 8, predicates: 32, inValues: 100, valueLength: 128 });
+// params: D1 binds at most 100 values per statement; a rule may use 90 (the query adds its own).
+export const RULE_LIMITS = Object.freeze({ depth: 8, predicates: 32, inValues: 100, valueLength: 128, params: 90 });
 export const MAX_DEPTH = 32;
 const CONTROL = /[\x00-\x1f\x7f]/;
 
@@ -85,7 +86,9 @@ export function validateRule(rule) {
     }
     return fail("Unknown rule part");
   };
-  return walk(rule, 1);
+  const valid = walk(rule, 1);
+  if (compileRule(valid).params.length > RULE_LIMITS.params) fail("Rules use at most " + RULE_LIMITS.params + " values in total");
+  return valid;
 }
 
 /** User ids a rule refers to (reportsTo), for checks and display. @param {any} rule @returns {string[]} */
