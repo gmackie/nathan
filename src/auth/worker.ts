@@ -1,6 +1,7 @@
 import { serveUiAsset } from "../ui/assets.ts";
 import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
+import { groupsPage } from "../ui/pages/groups/GroupsPage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
@@ -195,6 +196,11 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname.startsWith("/groups/api/")) {
     const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
     return handleOwnerGroupsApi(request, env, url, session as OwnerSession);
+  }
+  if (url.pathname === "/groups" && request.method === "GET") {
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
+    if (!session?.user?.id) return Response.redirect(issuer.origin + "/sign-in", 302);
+    return groupsPage(session.user.email);
   }
   if (url.pathname === "/security" && request.method === "GET") {
     const session=await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));

@@ -210,7 +210,9 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
       generator },
     myRole: role,
     can: {
-      editRule: group.kind !== "static" && group.source !== "scim" || (actor.admin && group.source !== "scim"),
+      // Rule groups: any owner; a static group becomes a rule group only by an administrator;
+      // generated groups take their rule from the generator; SCIM-mapped groups from the directory.
+      editRule: group.source !== "scim" && (group.kind === "rule" || (group.kind === "static" && actor.admin)),
       editMembers: group.kind === "static" && group.source !== "scim",
       overrides: group.kind !== "static",
       unfreeze: role === "admin" || role === "primary",

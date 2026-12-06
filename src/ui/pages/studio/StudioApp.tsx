@@ -27,6 +27,7 @@ import { ShieldStar } from "@phosphor-icons/react/dist/ssr/ShieldStar";
 import { SignIn } from "@phosphor-icons/react/dist/ssr/SignIn";
 import { Ticket } from "@phosphor-icons/react/dist/ssr/Ticket";
 import { User } from "@phosphor-icons/react/dist/ssr/User";
+import { UsersThree } from "@phosphor-icons/react/dist/ssr/UsersThree";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../icon-defaults.ts";
 import { apiGet } from "./api.ts";
 import { ConfirmProvider } from "./kit.tsx";
@@ -38,6 +39,7 @@ import { Domains } from "./panels/Domains.tsx";
 import { Mcp } from "./panels/Mcp.tsx";
 import { Overview } from "./panels/Overview.tsx";
 import { Admission, Audit, Users } from "./panels/People.tsx";
+import { Groups } from "./panels/Groups.tsx";
 import { Providers } from "./panels/Providers.tsx";
 import { Roles } from "./panels/Roles.tsx";
 import { Scim } from "./panels/Scim.tsx";
@@ -75,6 +77,7 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
   ] },
   { group: "People", panels: [
     { id: "users", label: "Users", icon: ic(User), render: () => <Users /> },
+    { id: "groups", label: "Groups", icon: ic(UsersThree), render: () => <Groups /> },
     { id: "admission", label: "Admission and invitations", icon: ic(Envelope), render: p => <Admission onNoticeChange={p.refreshNotice} /> }
   ] },
   { group: "Connections", panels: [

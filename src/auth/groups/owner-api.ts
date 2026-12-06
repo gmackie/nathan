@@ -41,6 +41,8 @@ export async function handleOwnerGroupsApi(request: Request, env: AuthEnv, url: 
   try {
     const path = url.pathname.slice("/groups/api".length);
     if (!write && path === "/session") return json({ email: session.user.email, steppedUp: await recentPasskey(env, session.user.id, session.session.id) });
+    // The level ladder (names only) so owners can pick level bounds in the rule builder.
+    if (!write && path === "/levels") return json({ levels: (await env.DB.prepare("SELECT level FROM nathan_level_ladder ORDER BY rank").all<{ level: string }>()).results.map(r => r.level) });
     if (!write && path === "/list") return json(await listGroups(env, actor, { search: url.searchParams.get("search") ?? undefined }));
     if (!write && path === "/detail") return json(await groupDetail(env, actor, url.searchParams.get("id"),
       { offset: Number(url.searchParams.get("offset") ?? 0), search: url.searchParams.get("search") ?? undefined }));
