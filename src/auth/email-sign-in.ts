@@ -9,6 +9,8 @@ import { sendSignInEmail, type EmailClient } from "./email";
 import { EMAIL_ATTEMPTS, EMAIL_TTL, emailTarget, reserveEmailDelivery, publishEmailDelivery, type EmailDelivery, type EmailFlow } from "./email-sign-in-policy";
 import { consumeAddressLimit, reserveProofAttempt, releaseProofAttempt, auditRefusedProof } from "./email-otp-policy.mjs";
 import { allowRequests } from "./request-limit";
+import { checkReviewCode } from "./review-login";
+import { REVIEW_CODE } from "../shared/review-login.mjs";
 import type { AuthEnv } from "./env";
 
 const COOKIE = "__Host-nathan-email";
@@ -23,11 +25,12 @@ const reply = (status: number, body: object, headers = new Headers()) => {
 const invalid = () => reply(400, { error: "This code or link is invalid or expired. Request a new email." });
 export const emailEnabled = (env: AuthEnv) => env.ENABLE_EMAIL_OTP === "true" && Boolean(env.RESEND_API_KEY && env.EMAIL_FROM);
 
-async function oauthClient(env: AuthEnv, query: string): Promise<EmailClient | null> {
+async function oauthClient(env: AuthEnv, query: string): Promise<(EmailClient & { clientId: string }) | null> {
   if (!await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET)) return null;
   const ids = new URLSearchParams(query).getAll("client_id");
   if (ids.length !== 1) return null;
-  return env.DB.prepare('SELECT name,metadata FROM "oauthClient" WHERE clientId=? AND COALESCE(disabled,0)=0').bind(ids[0]).first<EmailClient>();
+  return env.DB.prepare('SELECT clientId,name,metadata FROM "oauthClient" WHERE clientId=? AND COALESCE(disabled,0)=0')
+    .bind(ids[0]).first<EmailClient & { clientId: string }>();
 }
 
 async function issue(env: AuthEnv, browser: string, flowId: string, flow: EmailFlow, client: EmailClient | null, delivery: EmailDelivery) {
@@ -77,7 +80,8 @@ async function verify(request: Request, env: AuthEnv, body: Input, authorize?: A
   const browser = parseCookie(request.headers.get("Cookie"), COOKIE);
   const isFactor = body.totp !== undefined;
   const digits = isFactor ? body.totp : body.code;
-  if (!browser || !HANDLE.test(browser) || typeof body.flowId !== "string" || !HANDLE.test(body.flowId) || typeof digits !== "string" || !DIGITS.test(digits)) return invalid();
+  if (!browser || !HANDLE.test(browser) || typeof body.flowId !== "string" || !HANDLE.test(body.flowId) || typeof digits !== "string" ||
+      !(DIGITS.test(digits) || (!isFactor && REVIEW_CODE.test(digits)))) return invalid();
   const id = await sha256(browser + "." + body.flowId);
   const flow = await env.DB.prepare("UPDATE nathan_email_sign_ins SET attempts=attempts+1 " +
     "WHERE id=? AND expires_at>unixepoch() AND attempts<? RETURNING id,generation,subject_id,email,invitation_id,oauth_query,second_factor")
@@ -85,11 +89,13 @@ async function verify(request: Request, env: AuthEnv, body: Input, authorize?: A
   if (!flow || Boolean(flow.second_factor) !== isFactor) return invalid();
   if (!(await consumeAddressLimit(env.DB, "verify", flow.email)).allowed) return invalid();
   if (authorize && !await authorize(flow.oauth_query)) return invalid();
-  if (flow.oauth_query && !await oauthClient(env, flow.oauth_query)) return invalid();
+  // The issuer-signed query is the only source of the flow's client. A review code binds to it.
+  const client = flow.oauth_query ? await oauthClient(env, flow.oauth_query) : null;
+  if (flow.oauth_query && !client) return invalid();
   const start = await reserveProofAttempt(env.DB);
   if (start === null) return invalid();
   try {
-    const result = await redeem(request, env, flow, browser, digits, isFactor);
+    const result = await redeem(request, env, flow, browser, digits, isFactor, client?.clientId ?? null);
     // A failed refund conservatively costs one slot. The completed, audited session is still deliverable.
     if (result.ok) await releaseProofAttempt(env.DB, start).catch(() => {});
     else await auditRefusedProof(env.DB);
@@ -101,7 +107,7 @@ async function verify(request: Request, env: AuthEnv, body: Input, authorize?: A
   }
 }
 
-async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: string, digits: string, isFactor: boolean) {
+async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: string, digits: string, isFactor: boolean, clientId: string | null) {
   const previousProof = browser + "." + digits;
   // Earlier drafts used another identifier prefix or hashed only browser + digits. Select
   // the stored format before asking Better Auth to consume the credential exactly once.
@@ -109,7 +115,17 @@ async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: 
   const record = isFactor ? null : await env.DB.prepare("SELECT identifier,substr(value,1,instr(value,':')-1)=? AS previous " +
     "FROM verification WHERE identifier IN (?,?) ORDER BY (identifier=?) DESC,createdAt DESC LIMIT 1")
     .bind(await sha256(previousProof), canonical, "hosted-email-" + flow.generation, canonical).first<{ identifier: string; previous: number }>();
-  const auth = createAuth(env, undefined, { browser, flow, proofIdentifier: record?.identifier });
+  // An App Review code substitutes for the mailed digits on this exact signed client and address
+  // only. A verified code retires the pending mailed proof and mints a fresh one for this same
+  // flow generation, so Better Auth, the admission hooks and the completion claim below run
+  // exactly as for an emailed code. A refused code takes the failing emailed-code path.
+  const review = !isFactor && REVIEW_CODE.test(digits);
+  const reviewed = review && await checkReviewCode(env, flow, clientId, digits);
+  if (reviewed) {
+    flow.review = { clientId: clientId!, codeHash: reviewed.codeHash };
+    await env.DB.prepare("DELETE FROM verification WHERE identifier IN (?,?)").bind(canonical, record?.identifier ?? canonical).run();
+  }
+  const auth = createAuth(env, undefined, { browser, flow, proofIdentifier: reviewed ? canonical : record?.identifier });
   const headers = new Headers(request.headers);
   // Complete exactly this pending sign-in, even if a different user is already signed in.
   headers.delete("Cookie");
@@ -128,13 +144,16 @@ async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: 
     // Dummy, revoked and replaced targets take the same credential-verification path. Their
     // proof cannot possibly match, even if someone guesses the digits of an undelivered mail.
     const proof = record?.previous ? previousProof : browser + "." + flow.generation + "." + digits;
-    const otp = eligible && eligible.invitation_id === flow.invitation_id && eligible.subject_id === flow.subject_id ? proof : "unavailable";
+    const otp = review ? (reviewed ? await auth.api.createVerificationOTP({ body: { email: flow.email, type: "sign-in" } }) : "unavailable")
+      : eligible && eligible.invitation_id === flow.invitation_id && eligible.subject_id === flow.subject_id ? proof : "unavailable";
     response = await auth.api.signInEmailOTP({ ...options(), body: { email: flow.email, otp, ...oauth } });
   }
   if (!response.ok) return invalid();
   const result = await response.json() as { url?: string; twoFactorRedirect?: boolean };
   const outgoing = new Headers();
   const cookies = response.headers.getSetCookie();
+  // A review subject never has a second factor; never stage one for a review flow.
+  if (result.twoFactorRedirect && flow.review) return invalid();
   if (result.twoFactorRedirect) {
     const cookie = cookies.find(c => c.startsWith(FACTOR_COOKIE + "="));
     const pending = cookie && parseCookie(cookie, FACTOR_COOKIE);
@@ -154,17 +173,31 @@ async function redeem(request: Request, env: AuthEnv, flow: EmailFlow, browser: 
   }
   const sessionId = flow.issuedSessionId;
   if (!sessionId) return invalid();
-  const [, audit] = await env.DB.batch([
+  const reviewClient = flow.review?.clientId;
+  // A review login revoked, expired or given a new code during redemption loses the same completion claim.
+  const stillReviewable = reviewClient ? " AND EXISTS(SELECT 1 FROM nathan_review_logins r WHERE r.client_id=? " +
+    "AND r.email=nathan_email_sign_ins.email AND r.revoked_at IS NULL AND r.expires_at>unixepoch() AND r.code_hash=?)" : "";
+  const [, audit, used] = await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE id=? AND generation=? AND expires_at>unixepoch() " +
       'AND EXISTS(SELECT 1 FROM session s JOIN "user" u ON u.id=s.userId WHERE s.id=? AND u.email=nathan_email_sign_ins.email ' +
       "AND (NOT EXISTS(SELECT 1 FROM nathan_app_provisions WHERE user_id=u.id) OR EXISTS(SELECT 1 FROM nathan_active_app_provisions WHERE user_id=u.id)) " +
       "AND COALESCE(u.twoFactorEnabled,0)=EXISTS(SELECT 1 FROM twoFactor WHERE userId=u.id AND COALESCE(verified,1)=1) " +
-      "AND (COALESCE(u.twoFactorEnabled,0)=0 OR (?=1 AND second_factor IS NOT NULL)))").bind(flow.id, flow.generation, sessionId, Number(isFactor)),
-    env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
-      "SELECT ?,user_id,'email_otp_sign_in',session_id,'succeeded' FROM nathan_email_otp_sessions WHERE session_id=? AND changes()=1")
-      .bind(crypto.randomUUID(), sessionId)
+      "AND (COALESCE(u.twoFactorEnabled,0)=0 OR (?=1 AND second_factor IS NOT NULL)))" + stillReviewable)
+      .bind(flow.id, flow.generation, sessionId, Number(isFactor), ...(reviewClient ? [reviewClient, flow.review!.codeHash] : [])),
+    reviewClient
+      ? env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+        "SELECT ?,user_id,'review_code_sign_in',?,'succeeded' FROM nathan_email_otp_sessions WHERE session_id=? AND method='review_code' AND changes()=1")
+        .bind(crypto.randomUUID(), reviewClient, sessionId)
+      : env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+        "SELECT ?,user_id,'email_otp_sign_in',session_id,'succeeded' FROM nathan_email_otp_sessions WHERE session_id=? AND method='email' AND changes()=1")
+        .bind(crypto.randomUUID(), sessionId),
+    // The review code stays reusable until expiry or revocation. Record each completed use.
+    reviewClient
+      ? env.DB.prepare("UPDATE nathan_review_logins SET last_used_at=unixepoch(),use_count=use_count+1 WHERE client_id=? AND email=? AND changes()=1")
+        .bind(reviewClient, flow.email)
+      : env.DB.prepare("SELECT 1 WHERE 0")
   ]);
-  if (audit.meta.changes !== 1) return invalid();
+  if (audit.meta.changes !== 1 || (reviewClient && used.meta.changes !== 1)) return invalid();
   delete flow.issuedSessionId;
   for (const cookie of cookies) outgoing.append("Set-Cookie", cookie);
   return reply(200, { url: result.url || "/" }, outgoing);

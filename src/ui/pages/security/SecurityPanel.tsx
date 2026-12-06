@@ -32,7 +32,7 @@ import type { ComponentType } from "react";
 import { authenticatorLink } from "../../../auth/totp-link.mjs";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../icon-defaults.ts";
 import {
-  api, addPasskey, bootstrapStatus, completeBootstrap, enableTotp, listPasskeys, passkeyStepUp, qrPath, totpQr, totpSecret,
+  api, addPasskey, bootstrapStatus, completeBootstrap, enableTotp, listPasskeys, passkeyStepUp, qrPath, redeemEnrollmentCode, totpQr, totpSecret,
   verifyTotp, type BootstrapStatus, type PasskeySummary, type QrMatrix
 } from "./security-client.ts";
 
@@ -104,6 +104,7 @@ function Status({ id, message }: { id: string; message: Message | null }) {
 
 function adminInstruction(status: BootstrapStatus) {
   if (status.requiresFactorRecovery) return "Contact your Cloudflare account operator to recover your authenticator before adding a sign-in method.";
+  if (status.enrollmentCode === "code_required") return "Enter the one-time enrollment code your operator gave you, then add your first passkey or authenticator app on this page.";
   if (status.requiresSignIn) return "Sign in with your administrator identity provider, password, or passkey to continue.";
   if (status.requiresPasskeyRecovery) return status.isInitialAdmin
     ? "Contact your Cloudflare account operator for initial owner recovery. This installation requires a registered passkey."
@@ -147,6 +148,28 @@ function AdminSetup({ admin, busy, message, signIn, finishSetup, stepUp, checkSt
         <Button id="admin-status" variant="secondary" disabled={busy} onClick={checkStatus}>Refresh status</Button>
       </div>
       <Status id="admin-setup-status" message={message} />
+    </Section>
+  );
+}
+
+/**
+ * NATH-51: the operator's one-time enrollment code. Shown only while this session needs one; the
+ * server consumes it and binds it to this session, which alone may then add the first factor.
+ */
+function EnrollmentCode({ busy, value, setValue, submit, message }: {
+  busy: boolean; value: string; setValue: (v: string) => void; submit: () => void; message: Message | null;
+}) {
+  return (
+    <Section id="enrollment-code" title="Enrollment code" icon={Key}>
+      <p style={S.muted}>Your operator gave you a one-time code when they made you an administrator. Enter it here, then add your first passkey or authenticator app in this same session within 30 minutes. It works once.</p>
+      <TextField id="enrollment-code-input" label="Enrollment code">
+        <Input id="enrollment-code-input" aria-label="Enrollment code" autoComplete="one-time-code" spellCheck={false}
+          maxLength={40} value={value} onChange={e => setValue(e.currentTarget.value)} />
+      </TextField>
+      <div style={S.actions}>
+        <Button id="enrollment-code-submit" variant="primary" disabled={busy || value.trim().length < 25} onClick={submit}>Use code</Button>
+      </div>
+      <Status id="enrollment-code-status" message={message} />
     </Section>
   );
 }
@@ -236,6 +259,10 @@ export function SecurityPanel({ managementHost = false }: SecurityPanelProps) {
   const [code, setCode] = useState("");
   const [totpMessage, setTotpMessage] = useState<Message | null>(null);
 
+  // NATH-51 enrollment code
+  const [enrollmentCode, setEnrollmentCode] = useState("");
+  const [codeMessage, setCodeMessage] = useState<Message | null>(null);
+
   // Passkeys
   const [passkeyMessage, setPasskeyMessage] = useState<Message | null>(null);
   const [passkeys, setPasskeys] = useState<PasskeySummary[] | null>(null);
@@ -258,8 +285,9 @@ export function SecurityPanel({ managementHost = false }: SecurityPanelProps) {
     try { await work(); } finally { setBusy(false); }
   };
   const disabled = !hydrated || busy;
+  const codeRequired = admin?.enrollmentCode === "code_required";
   const factorsDisabled = disabled || (managementHost && !admin) || admin?.requiresFactorRecovery ||
-    admin?.requiresPasskeyRecovery || admin?.requiresSignIn;
+    admin?.requiresPasskeyRecovery || admin?.requiresSignIn || codeRequired;
 
   const signIn = run(async () => {
     try { await api("/sign-out", "POST", {}); location.assign("/sign-in?setup=admin"); }
@@ -294,6 +322,15 @@ export function SecurityPanel({ managementHost = false }: SecurityPanelProps) {
       if (status.sessionReady) location.assign(managementHost ? "/studio/users" : "/studio");
       else showBootstrap(status);
     } catch (e) { setAdminMessage({ tone: "error", text: errorText(e) }); }
+  });
+
+  const useCode = run(async () => {
+    try {
+      await redeemEnrollmentCode(enrollmentCode);
+      setEnrollmentCode("");
+      setCodeMessage(null);
+      showBootstrap(await bootstrapStatus());
+    } catch (e) { setCodeMessage({ tone: "error", text: errorText(e) }); }
   });
 
   const startTotp = run(async () => {
@@ -347,6 +384,8 @@ export function SecurityPanel({ managementHost = false }: SecurityPanelProps) {
     <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 16 }}>
       <AdminSetup admin={admin} busy={disabled} message={adminMessage} signIn={signIn}
         finishSetup={finishSetup} stepUp={stepUp} checkStatus={checkStatus} />
+
+      {codeRequired && <EnrollmentCode busy={disabled} value={enrollmentCode} setValue={setEnrollmentCode} submit={useCode} message={codeMessage} />}
 
       <Section id="totp" title="Authenticator application (TOTP)" icon={DeviceMobile}>
         <p style={S.muted}>

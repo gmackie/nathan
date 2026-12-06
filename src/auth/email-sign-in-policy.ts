@@ -10,6 +10,8 @@ type EmailTarget = { subject_id: string | null; invitation_id: string | null };
 export type EmailFlow = EmailTarget & {
   id: string; generation: string; email: string; oauth_query: string | null; second_factor: string | null;
   issuedSessionId?: string;
+  /** Set in memory only after a review code verified for this flow's signed client. */
+  review?: { clientId: string; codeHash: string };
 };
 
 export type EmailDelivery = { sequence: number; expires_at: number };

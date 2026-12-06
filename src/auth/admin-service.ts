@@ -1,6 +1,7 @@
 import { resolveAppearance } from "../ui/appearance.ts";
+import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../shared/enrollment-code.mjs";
 import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
-import { allowsAdminTotp, type AuthEnv } from "./env.ts";
+import { allowsAdminTotp, managementEmail, type AuthEnv } from "./env.ts";
 import { userBanned } from "../shared/token-claims.mjs";
 
 export type AdminActor = { id:string; email:string; role:"admin"; emailVerified:true };
@@ -89,15 +90,24 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
   }
   if(input.kind==="gateway" && redirect.pathname!=="/__nathan/callback")throw Error("Gateway callback must use /__nathan/callback");
   if (input.appearance !== undefined) resolveAppearance(env.NATHAN_APPEARANCE ? JSON.parse(env.NATHAN_APPEARANCE) : undefined, input.appearance);
+  if (input.startDisabled !== undefined && typeof input.startDisabled !== "boolean") throw Error("Invalid start-disabled setting");
   const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
   const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin);
+  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037).
+  const registration = input.startDisabled === true ? crypto.randomUUID() : undefined;
+  const metadata = {
+    ...(input.appearance === undefined ? {} : { appearance: input.appearance }),
+    ...(registration ? { nathan_client_registration: registration } : {})
+  };
   await audit(env,actor,"client_create",target,"attempted");
+  if (registration) await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
+    .bind(registration, actor, redirect.href).run();
   try {
     const client=await auth.api.adminCreateOAuthClient({
       headers,body:{
         client_name:input.name.trim(),
-        ...(input.appearance === undefined ? {} : { metadata: { appearance: input.appearance } }),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
         redirect_uris:[redirect.href],
         token_endpoint_auth_method:native || input.publicClient ? "none" : "client_secret_basic",
         application_type:native ? "native" : "web",
@@ -107,6 +117,21 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
         ...extras,...resource
       }
     });
+    if (registration) {
+      // Return the one-time secret only for a client proven disabled and linked to this reservation.
+      const clientId = client?.client_id;
+      const linked = typeof clientId === "string" ? await env.DB.prepare(
+        "UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL " +
+        'AND EXISTS (SELECT 1 FROM "oauthClient" WHERE "clientId"=? AND "disabled"=1) RETURNING client_id'
+      ).bind(clientId, registration, clientId).first<{ client_id: string }>() : null;
+      if (linked?.client_id !== clientId) {
+        if (typeof clientId === "string")
+          await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(clientId).run();
+        throw Error("Client was not created disabled; it was disabled for review and its secret withheld");
+      }
+      await audit(env,actor,"client_create",target,"succeeded_disabled");
+      return { ...client, disabled: true };
+    }
     await audit(env,actor,"client_create",target,"succeeded");
     return client;
   } catch(e) {
@@ -165,6 +190,9 @@ export async function registerEnterpriseOidc(auth:any,env:AuthEnv,headers:Header
 /** Privileged internal mutation for OAuth-authenticated MCP administrators. */
 export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,disabled:boolean,actor:string){
   if(!/^[A-Za-z0-9._-]{1,200}$/.test(clientId))throw Error("Invalid client id");
+  // NATH-57: a live client whose redirects or secret were changed over MCP is enabled again only in Studio.
+  if(!disabled && await env.DB.prepare("SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=? AND studio_enable_required=1").bind(clientId).first())
+    throw Error("This client's redirect URIs or secret changed while it was live; enable it in Identity Studio");
   const result=await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=? WHERE "clientId"=?')
     .bind(disabled?1:0,clientId).run();
   if(!result.meta?.changes)throw Error("Unknown OAuth client");
@@ -264,6 +292,7 @@ export async function isAdminPrincipal(user:unknown,env:AuthEnv):Promise<boolean
   const u=user as Record<string,unknown>;
   if(u.emailVerified!==true||u.role!=="admin" ||
      typeof u.id!=="string"||typeof u.email!=="string")return false;
+  if (env[managementEmail] && u.email.trim().toLowerCase() !== env[managementEmail]) return false;
   if(await isBootstrapOwner(u,env)){
     const b=await env.DB.prepare(
       "SELECT state FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
@@ -288,6 +317,17 @@ export async function listAdminGrants(env:AuthEnv){
   ]);
   return {owner,grants:grants.results.map((r:any)=>({...r,enabled:r.enabled===1}))};
 }
+/**
+ * NATH-51 review nit 4: a grant refusal with a stable code and a message safe to show the granting
+ * administrator (no input values). Studio maps it to its own error code (src/auth/studio-api/admins.ts).
+ */
+export class AdminGrantRefusal extends Error {
+  readonly code:"admin_reenrollment_conflict";
+  constructor(code:"admin_reenrollment_conflict",message:string){super(message);this.code=code;}
+}
+const REENROLLMENT_CONFLICT="This user is already an administrator. The Nathan upstream can reach their account, so a grant must remove "+
+  "their passkeys and authenticator apps and issue a new enrollment code, which Nathan doesn't do to an active administrator. "+
+  "To make them re-enroll, revoke their grant first, then grant it again.";
 export async function grantAdmin(env:AuthEnv,input:any,actor:string){
   const email=String(input?.email||"").trim().toLowerCase();
   if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254)
@@ -306,30 +346,82 @@ export async function grantAdmin(env:AuthEnv,input:any,actor:string){
     "SELECT admin_user_id FROM nathan_bootstrap_status WHERE id='primary' LIMIT 1"
   ).first<{admin_user_id:string|null}>();
   if(id===original?.admin_user_id)throw Error("Initial bootstrap owner already has administrator authority");
+  // NATH-51 review S1: a factor enrolled from a parent session is the parent's, not the grantee's.
+  // Nathan doesn't record which session enrolled a factor, so when the parent can reach this account
+  // (it is linked to `nathan`, or this instance has the Nathan upstream configured and the parent could
+  // link it by email at any time), the grant deletes the grantee's passkeys and authenticator apps and
+  // issues a one-time enrollment code, shown once to the granting administrator. The grantee then
+  // enrolls their first factor from the session that redeems it on /security (firstFactorGate).
+  const reach=await env.DB.prepare(
+    "SELECT EXISTS(SELECT 1 FROM \"account\" WHERE \"userId\"=? AND \"providerId\"='nathan') "+
+    "OR EXISTS(SELECT 1 FROM nathan_oauth_providers WHERE id='nathan') AS reachable"
+  ).bind(id).first<{reachable:number}>();
+  const reenroll=Boolean(reach?.reachable)||Boolean((env as unknown as Record<string,unknown>).NATHAN_PROVIDER_NATHAN);
+  const code=reenroll?newEnrollmentCode():null;
+  const digest=code?await enrollmentCodeDigest(code):null;
   await audit(env,actor,"admin_grant",id,"attempted");
   try {
+    // Nit 4: re-granting an active administrator would wipe their factors (or abort on the 0028/0029
+    // last-passkey trigger). Refuse it plainly; revoke and grant again to re-enroll them.
+    if (reenroll && await env.DB.prepare("SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1 LIMIT 1").bind(id).first())
+      throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
     // Recheck the selected account and shared-issuer passkey policy in the same transaction as the grant.
     const sharedPolicy = Number(allowsAdminTotp(env));
-    const [grant] = await env.DB.batch([
+    // The same account conditions as the grant below, so factors are never wiped for a grant that cannot land.
+    const eligible = "EXISTS(SELECT 1 FROM user u WHERE u.id=? AND lower(u.email)=? AND u.emailVerified=1 AND COALESCE(u.banned,0)=0 "+
+      "AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id) "+
+      "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL))";
+    const wipe = digest ? [
+      // Before the grant, so the last-passkey trigger (0028/0029) doesn't yet see an administrator.
+      env.DB.prepare('DELETE FROM "passkey" WHERE "userId"=? AND '+eligible).bind(id,id,email),
+      env.DB.prepare('DELETE FROM "twoFactor" WHERE "userId"=? AND '+eligible).bind(id,id,email),
+      env.DB.prepare('UPDATE "user" SET "twoFactorEnabled"=0 WHERE id=? AND '+eligible).bind(id,id,email),
+      env.DB.prepare(
+        "INSERT INTO nathan_enrollment_codes(user_id,code_digest,issued_by,created_at,expires_at) "+
+        "SELECT ?,?,?,unixepoch(),unixepoch()+? WHERE "+eligible+" "+
+        "ON CONFLICT(user_id) DO UPDATE SET code_digest=excluded.code_digest,issued_by=excluded.issued_by,created_at=excluded.created_at,"+
+        "expires_at=excluded.expires_at,used_at=NULL,session_id=NULL,failed_attempts=0"
+      ).bind(id,digest,actor,ENROLLMENT_CODE_SECONDS,id,email)
+    ] : [];
+    const [grant] = (await env.DB.batch([
+      ...wipe,
       env.DB.prepare(`INSERT INTO nathan_admin_grants(user_id,email,granted_by,enabled)
         SELECT u.id,lower(u.email),?1,1 FROM user u WHERE u.id=?2 AND lower(u.email)=?3 AND u.emailVerified=1
         AND u.banned IS ?4 AND u.banExpires IS ?5 AND (SELECT count(*) FROM user WHERE lower(email)=?3)=1
         AND NOT EXISTS(SELECT 1 FROM nathan_bootstrap_status WHERE id='primary' AND admin_user_id=u.id)
         AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=u.id AND link_state='deprovisioned' AND override_cause IS NULL)
-        AND (?6=0 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
+        AND (?6=0 OR ?7=1 OR NOT EXISTS(SELECT 1 FROM nathan_security_overrides WHERE id='primary' AND require_recent_admin_passkey=1)
           OR EXISTS(SELECT 1 FROM passkey WHERE userId=u.id))
         ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,granted_by=excluded.granted_by,enabled=1,updated_at=unixepoch()
-        RETURNING user_id`).bind(actor,id,email,selected.banned,selected.banExpires,sharedPolicy),
+        RETURNING user_id`).bind(actor,id,email,selected.banned,selected.banExpires,sharedPolicy,Number(reenroll)),
       env.DB.prepare("UPDATE user SET role='admin' WHERE id=? AND changes()=1").bind(id),
       env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
         "SELECT ?,?,'admin_grant',?,'succeeded' WHERE changes()=1").bind(crypto.randomUUID(),actor,id),
       // A deletion started as an ordinary user must see last-key protection once promotion commits.
       env.DB.prepare("UPDATE nathan_security_overrides SET protect_last_passkey=1 WHERE id='primary' " +
-        "AND ?=1 AND changes()=1 AND require_recent_admin_passkey=1 AND protect_last_passkey=0").bind(sharedPolicy)
-    ]);
+        "AND ?=1 AND changes()=1 AND require_recent_admin_passkey=1 AND protect_last_passkey=0").bind(sharedPolicy),
+      // Review S1: the grantee starts over. Every session and token from before the grant ends.
+      ...['UPDATE "oauthAccessToken" SET revoked=? WHERE "userId"=? AND revoked IS NULL',
+        'UPDATE "oauthRefreshToken" SET revoked=? WHERE "userId"=? AND revoked IS NULL']
+        .map(sql=>env.DB.prepare(sql+" AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(new Date().toISOString(),id,id)),
+      env.DB.prepare('DELETE FROM "session" WHERE "userId"=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)').bind(id,id),
+      env.DB.prepare("DELETE FROM nathan_admin_assurance WHERE user_id=? AND EXISTS(SELECT 1 FROM nathan_admin_grants WHERE user_id=? AND enabled=1)").bind(id,id)
+    ]).catch((e:unknown)=>{
+      // A grant that became active between the check above and this batch.
+      if (/last administrator passkey/.test(String((e as Error)?.message))) throw new AdminGrantRefusal("admin_reenrollment_conflict",REENROLLMENT_CONFLICT);
+      throw e;
+    })).slice(wipe.length);
     if (!grant.results.length) throw Error("Check the verified user and their required passkey enrollment");
+    // The admin_grant success row is written in the grant's own transaction above.
+    await audit(env,actor,"admin_grant_sessions_revoked",id,"succeeded");
+    if (code) await audit(env,actor,"admin_enrollment_code",id,"issued");
     return {id,email,enabled:true,
-      note:"Administrator added. Their session must meet the installation's enrollment and verification requirements."};
+      ...(code ? {
+        enrollmentCode: code,
+        note:"Administrator added and signed out everywhere. The Nathan upstream can reach this account, so its passkeys and authenticator apps were "+
+          "removed. Give them this one-time enrollment code (valid "+ENROLLMENT_CODE_SECONDS/60+" minutes) in person: they sign in, enter it on "+
+          "/security and enroll a new passkey or authenticator app in that same session. It is shown only once."
+      } : { note:"Administrator added and signed out everywhere. Their next session must meet the installation's enrollment and verification requirements." })};
   }catch(e){await audit(env,actor,"admin_grant",id,"failed");throw e;}
 }
 export async function revokeAdminGrant(env:AuthEnv,input:any,actor:string){

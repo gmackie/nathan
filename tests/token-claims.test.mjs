@@ -33,6 +33,14 @@ test("authentication-method claims come only from verified passkey sign-in evide
   for (const key of ["amr", "acr", "auth_time"]) assert.ok(!(key in evidenceClaims(row, { userId: "u1", sessionId: "s1" })));
 });
 
+test("an App Review code session reports only review_code, never email, acr or auth_time", () => {
+  const email = { id: "s1", userId: "u1", email_session_id: "s1" };
+  assert.deepEqual(evidenceClaims({ ...email, email_method: "email" }, { userId: "u1", sessionId: "s1" }), { nathan_amr: ["email"] });
+  assert.deepEqual(evidenceClaims({ ...email, email_method: "review_code", session_id: "s1", user_id: "u1", method: "passkey", verified_at: 1_800_000_000 },
+    { userId: "u1", sessionId: "s1" }), { nathan_amr: ["review_code"] });
+  assert.deepEqual(evidenceClaims({ ...email, email_method: "review_code" }, { userId: "u2", sessionId: "s1" }), {});
+});
+
 test("the roles claim is a hint: present only for an allowed principal with roles", () => {
   assert.deepEqual(rolesClaim({ allowed: true, roles: ["viewer", "editor"] }), ["editor", "viewer"]);
   assert.equal(rolesClaim({ allowed: true, roles: [] }), undefined);

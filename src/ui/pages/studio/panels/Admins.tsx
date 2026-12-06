@@ -12,14 +12,16 @@ export function Admins({ classCheck }: { classCheck?: boolean }) {
   const grant = () => {
     const email = f.values.email.trim().toLowerCase();
     return action.run(confirm => apiPost("/admins/grant", { email, confirm }),
-      { confirm: confirmations.admins.grant(email, classCheck), message: "Administrator granted", after: () => { void admins.reload(); } });
+      { confirm: confirmations.admins.grant(email, classCheck), message: "Administrator granted", secret: (r: any) => Boolean(r?.enrollmentCode), after: () => { void admins.reload(); } });
   };
   const revoke = (id: string) => action.run(confirm => apiPost("/admins/revoke", { id, confirm }),
     { confirm: confirmations.admins.revoke(id), message: "Administrator revoked", after: () => { void admins.reload(); } });
   return (
     <Panel title="Administrators and recovery" description={<Prose>
       The first administrator is bound to the Cloudflare installer's verified email and can never be revoked from this screen. Additional admins
-      require an existing email-verified Nathan account, explicit approval, enrolled authenticators, and verification under this installation’s security policy. If a shared issuer has switched from passkey-or-TOTP to passkey-only, have the user enroll a passkey before granting access.</Prose>}>
+      require an existing email-verified Nathan account, explicit approval, enrolled authenticators, and verification under this installation’s security policy. If a shared issuer has switched from passkey-or-TOTP to passkey-only, have the user enroll a passkey before granting access.
+      A grant signs the user out everywhere. When the Nathan upstream can reach the account, it also removes their passkeys and authenticator apps
+      and shows a one-time enrollment code once: hand it over in person, and they enter it on their Security page before enrolling again.</Prose>}>
       <Section title="Admin grants">
         <Loaded state={admins}>{(d: any) => (
           <div className="nathan-stack">

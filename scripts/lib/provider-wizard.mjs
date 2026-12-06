@@ -1,3 +1,4 @@
+import { reconcileStudioAccess } from "./studio-access.mjs";
 import { readFile } from "node:fs/promises";
 import { loadConfig } from "./config.mjs";
 import { CloudflareClient, inspectDeployment } from "./cloudflare.mjs";
@@ -15,6 +16,7 @@ export function providerGuide(name, hostname) {
     provider: g.id,
     name: g.name,
     consoleUrl: g.consoleUrl,
+    consoleHint: g.consoleHint,
     callback: g.callbackUrl,
     responseMode: g.responseMode,
     scopes: g.scopes,
@@ -29,7 +31,7 @@ export function providerGuide(name, hostname) {
 
 function printGuide(info) {
   console.log("\n" + info.name + " sign-in setup");
-  console.log("Console:  " + info.consoleUrl);
+  console.log("Console:  " + (info.consoleUrl || info.consoleHint));
   console.log("Callback: " + info.callback + (info.responseMode === "form_post" ? "  (Apple posts the response: response_mode=form_post)" : ""));
   console.log("Scopes:   " + info.scopes.join(" "));
   console.log("\n" + info.instructions);
@@ -45,7 +47,8 @@ async function collectCredentials(id) {
       const path = await ask(field.label + " file path (" + field.file + ")");
       values[field.name] = await readFile(path, "utf8");
     } else if (field.secret) values[field.name] = await secretPrompt(field.label + " (masked)");
-    else values[field.name] = await ask(field.label + (field.hint ? " — " + field.hint : ""));
+    else if (field.checkbox) values[field.name] = (await yesNo(field.label + "? " + field.hint)) ? "true" : "";
+    else values[field.name] = await ask(field.label + (field.optional ? " (optional)" : "") + (field.hint ? " — " + field.hint : ""));
   }
   return validateProviderCredentials(id, values);
 }
@@ -77,6 +80,7 @@ export async function providerCommand(args, file, apply) {
   const name = args[1];
   const info = providerGuide(name, cfg.hostname);
   printGuide(info);
+  if (cfg.studioAccess) console.log("Register the operator callback with the upstream provider: " + providerGuide(name, "admin." + cfg.hostname).callback);
   if (action === "guide") return;
   if (!apply) throw Error("Credential install requires --apply; no secrets changed");
   if (!cfg.accountId) throw Error("Cloudflare accountId required before configuring providers");
@@ -84,7 +88,8 @@ export async function providerCommand(args, file, apply) {
   const current = await inspectDeployment(api, cfg);
   if (!current.existingAuthWorker || !current.existingDatabase) throw Error("Deploy the Nathan Auth Worker first");
   const databaseId = current.existingDatabase.uuid || current.existingDatabase.id;
-  const configPath = await createGeneratedConfig(cfg, databaseId);
+  const studio = cfg.studioAccess ? await reconcileStudioAccess(api, cfg) : null;
+  const configPath = await createGeneratedConfig(cfg, databaseId, null, studio?.bindings);
   const values = await collectCredentials(name);
   if (!(await yesNo("Store " + info.name + " credentials as the Cloudflare Worker secret " + info.secretBindings[0] + "?"))) throw Error("Cancelled");
   // No secrets are saved in the local manifest or process arguments; the bundle goes over stdin.

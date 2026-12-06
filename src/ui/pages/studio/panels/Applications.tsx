@@ -11,11 +11,12 @@ export function Applications() {
   const clients = useLoad(() => apiGet("/clients"));
   const create = useAction();
   const manage = useAction();
-  const f = useFields({ name: "", redirectUri: "", kind: "external" as keyof typeof KINDS, publicClient: false, clientId: "" });
+  const f = useFields({ name: "", redirectUri: "", kind: "external" as keyof typeof KINDS, publicClient: false, startDisabled: true, clientId: "" });
   const native = f.values.kind === "native";
   const register = () => create.run(() => apiPost("/clients", {
-    name: f.values.name, redirectUri: f.values.redirectUri, kind: f.values.kind, publicClient: native || f.values.publicClient
-  }), { message: "Client created", after: () => { void clients.reload(); } });
+    name: f.values.name, redirectUri: f.values.redirectUri, kind: f.values.kind, publicClient: native || f.values.publicClient,
+    startDisabled: f.values.startDisabled
+  }), { message: f.values.startDisabled ? "Client created (disabled)" : "Client created", after: () => { void clients.reload(); } });
   const setDisabled = (clientId: string, disabled: boolean) => manage.run(() => apiPost("/clients/status", { clientId, disabled }),
     { confirm: confirmations.clients.status(clientId, disabled), message: disabled ? "Client disabled" : "Client re-enabled", after: () => { void clients.reload(); } });
   return (
@@ -27,6 +28,7 @@ export function Applications() {
           <TextField label={native ? "Exact reverse-domain callback or app-claimed HTTPS link" : "Exact HTTPS redirect URI"}
             placeholder={native ? "io.example.app:/oauth" : "https://app.example.com/oauth/callback"} {...f.text("redirectUri")} />
           {!native && <CheckField label="Public OIDC client (PKCE, no secret)" {...f.check("publicClient")} />}
+          <CheckField label="Start disabled (enable after the application is configured)" {...f.check("startDisabled")} />
           <Row><Button type="submit" variant="primary">Register client</Button></Row>
         </Form>
         {create.view}

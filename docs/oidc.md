@@ -11,11 +11,20 @@ Nathan's Better Auth OAuth Provider issues tokens and owns discovery, client reg
 
 Client secrets are displayed once. Callback URIs must be exact, HTTPS except explicitly permitted native loopback forms. JWTs are resource-bound and validated for issuer, audience, signature, and required scope.
 
-**Access tokens (NATH-15):** a token request that names a configured RFC 8707 `resource` gets an RFC 9068 JWT (`typ: at+jwt`) with `principal_kind` (`user`, `machine` or `agent`). Otherwise the token is opaque. No access token lives longer than 900 s, so use refresh tokens (`offline_access`) for long sessions. A refresh for a registered audience works only while the user's sign-in session is live (signing out, session expiry and bans end it with `invalid_grant`), except for clients marked `agent`. Name the scopes you need: `nathan:api` is refused to clients not marked `agent`, and so is an authorization request without `scope` when the default would include it. Register APIs and Gatekeeper as token audiences in Identity Studio. See [gatekeeper.md](gatekeeper.md) for the claims, the evidence-only `nathan_amr`/`nathan_acr` claims and the Gatekeeper provider entry.
+**Access tokens (NATH-15):** a token request that names a configured RFC 8707 `resource` gets an RFC 9068 JWT (`typ: at+jwt`) with `principal_kind` (`user`, `machine` or `agent`). Otherwise the token is opaque. No access token lives longer than 900 s, so use refresh tokens (`offline_access`) for long sessions. A refresh for a registered audience works only while the user's sign-in session is live (signing out, session expiry and bans end it with `invalid_grant`), except for clients marked `agent`. Refresh tokens rotate on every use and expire 30 days after their last rotation (NATH-56). A rotated refresh token presented again within 60 seconds of its rotation gets that rotation's response again (the same access and refresh token) after Nathan rechecks the ban, live-session and app-access rules; later reuse revokes the client's refresh tokens for that user. Name the scopes you need: `nathan:api` is refused to clients not marked `agent`, and so is an authorization request without `scope` when the default would include it. Register APIs and Gatekeeper as token audiences in Identity Studio. See [gatekeeper.md](gatekeeper.md) for the claims, the evidence-only `nathan_amr`/`nathan_acr` claims and the Gatekeeper provider entry.
 
 **Assurance limitation:** Better Auth's OAuth Provider currently advertises ACR `0` by default. Nathan must not invent an AAL2 claim because a TOTP or passkey plugin was enabled. High-assurance gateway requests fail closed until real assurance claims are verified.
 
 **Logout:** Gateway code verifies signed OIDC back-channel Logout Tokens and deletes sessions by `sid` or subject. Client registration must enable `backchannel_logout_uri` for the gateway to receive them.
+
+## Register each application
+
+1. Discover the shared issuer at `https://login.example.com/api/auth/.well-known/openid-configuration`. Keep the issuer, discovery endpoints and client configuration together per stage.
+2. Register a separate client in Identity Studio for each app and environment. Use its exact callback and store any client secret in that environment's secret manager. A realm client starts disabled. Register API token audiences and MCP resources through their respective Studio catalogs. [Access controls](quickstart-rbac.md) · [Remote MCP](remote-mcp.md)
+3. Start authorization with S256 PKCE, state and nonce. Verify state before exchanging the code. Check the ID token signature, issuer, audience, expiry and nonce before creating the application's host-only session. Keep current permissions scoped to the app ID.
+4. In staging, verify that the existing issuer session can sign in to a second registered app, each app accepts its own callback and token, and logout removes the expected sessions. Exercise a refused callback, a disabled client and revoked access before wider rollout.
+
+To keep the identity installation inside the application Worker, [mount Nathan in the Worker](embedded-worker.md). For a dedicated Nathan installation with an Access-protected management host, keep the app on its pinned protocol binding. [Dedicated deployment](../deploy/classcheck-id/README.md)
 
 ## Domain-wide relying parties
 

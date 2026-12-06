@@ -53,7 +53,10 @@ before(async () => {
     workers: [
       probe("app", "auth-on", { applicationId: "insure" }),
       probe("unpinned", "auth-on"),
-      auth("auth-on", { AUTH_MODE: "single-app" })
+      auth("auth-on", { AUTH_MODE: "single-app" }),
+      probe("inactive-app", "auth-inactive", { applicationId: "insure" }),
+      { ...auth("auth-inactive", { AUTH_MODE: "single-app", NATHAN_INSTALL_ACTIVE: "false" }),
+        d1Databases: { DB: "auth-on-db" } }
     ]
   });
   off = await start({
@@ -104,10 +107,14 @@ test("an unpinned binding is refused even when the instance is single-app", asyn
 });
 
 test("a pinned app gets a subject and email, and nothing that could administer", async () => {
+  const inactiveBegin = await call(on, "inactive-app", "beginEmailSignIn", { email: "member@example.test" });
+  assert.deepEqual(inactiveBegin.result, { ok: false, error: "unavailable" });
   const begun = await call(on, "app", "beginEmailSignIn", { email: "member@example.test", ip: "203.0.113.12" });
   assert.equal(begun.ok, true, begun.error);
   assert.deepEqual(begun.result, { ok: true });
   const code = await codeFor("member@example.test");
+  const inactiveFinish = await call(on, "inactive-app", "finishEmailSignIn", { email: "member@example.test", code });
+  assert.deepEqual(inactiveFinish.result, { ok: false, error: "unavailable" });
   const finished = await call(on, "app", "finishEmailSignIn", { email: "member@example.test", code, ip: "203.0.113.12" });
   assert.equal(finished.ok, true, finished.error);
   assert.equal(finished.result.ok, true);

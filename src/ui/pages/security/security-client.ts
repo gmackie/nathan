@@ -20,6 +20,8 @@ export interface BootstrapStatus {
   requiresFactorRecovery?: boolean;
   pendingLegacyTotp?: boolean;
   requirements?: { passkey?: boolean; totp?: boolean; recentPasskey?: boolean; stepUp?: "none" | "passkey" | "passkey-or-totp" };
+  /** NATH-51: "code_required" until this session enters the operator's enrollment code. */
+  enrollmentCode?: "none" | "granted" | "code_required";
   warning?: string;
 }
 
@@ -88,6 +90,16 @@ export async function completeBootstrap(): Promise<BootstrapComplete> {
   const body = await response.json() as Json;
   if (!response.ok) throw Error(String(body.error || "Enrollment is incomplete"));
   return body as BootstrapComplete;
+}
+
+/** NATH-51: redeems the operator's one-time enrollment code for this session. */
+export async function redeemEnrollmentCode(code: string): Promise<void> {
+  const response = await fetch("/security/api/enrollment-code", {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json", Origin: location.origin }, body: JSON.stringify({ code })
+  });
+  const body = await response.json().catch(() => ({})) as Json;
+  if (!response.ok) throw Error(String(body.error || "Enrollment code refused"));
 }
 
 export async function enableTotp(password: string): Promise<TotpEnrollment> {

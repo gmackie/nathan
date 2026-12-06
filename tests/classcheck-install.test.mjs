@@ -27,7 +27,7 @@ function apply(db, batch) {
 }
 
 test("upgrading pins a unique original owner invitation and leaves replacement histories for operator review", () => {
-  const migration = readFileSync(new URL("../migrations/0030_management_totp.sql", import.meta.url), "utf8");
+  const migration = readFileSync(new URL("../migrations/0044_management_totp.sql", import.meta.url), "utf8");
   for (const reissued of [false, true]) {
     const db = database("0029");
     db.exec(`INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state)
@@ -44,7 +44,8 @@ test("upgrading pins a unique original owner invitation and leaves replacement h
 });
 
 test("upgrading keeps enrolled authenticators and lets unfinished duplicate enrollments start again", async () => {
-  const db = database("0029");
+  // Every migration before 0044, as on an installation upgrading to it.
+  const db = database("0043");
   const user = db.prepare("INSERT INTO user(id,name,email,emailVerified,twoFactorEnabled,createdAt,updatedAt) VALUES (?1,'',?1||'@example.test',1,?2,0,0)");
   const factor = db.prepare("INSERT INTO twoFactor(id,userId,secret,backupCodes,verified) VALUES (?1,?2,'fixture','fixture',?3)");
   for (const [id, enabled, factors] of [
@@ -56,7 +57,7 @@ test("upgrading keeps enrolled authenticators and lets unfinished duplicate enro
   }
   db.exec(`INSERT INTO nathan_admin_totp_assurance(factor_id,code_tag,user_id,session_id)
     VALUES ('enrolled0',X'01','enrolled','existing-session')`);
-  db.exec(readFileSync(new URL("../migrations/0030_management_totp.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../migrations/0044_management_totp.sql", import.meta.url), "utf8"));
   const states = id => db.prepare("SELECT verified FROM twoFactor WHERE userId=? ORDER BY id").all(id).map(f => f.verified);
   assert.deepEqual(states("legacy"), [1]);
   assert.deepEqual(states("mixed"), [1]);
