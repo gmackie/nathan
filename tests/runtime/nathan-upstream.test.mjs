@@ -453,6 +453,31 @@ test("S1: after promotion, the session that redeemed the code enrolls an authent
     await fresh.dispose();
   }
 });
+test("SF-1: when migration 0041 refuses a factor the request gate let through, Better Auth answers 403 ENROLLMENT_CODE_REQUIRED, not 500", async () => {
+  const HOST = "stale." + CHILD_HOST, ORIGIN = "https://" + HOST;
+  const fresh = await authWorker(HOST, { BETTER_AUTH_SECRET: CHILD_SECRET, NATHAN_ADMIN_EMAILS: "owner@example.test" });
+  try {
+    const db = await fresh.getD1Database("DB");
+    const now = new Date().toISOString();
+    await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (\'c-plain\',\'Plain\',\'plain@example.test\',1,?,?,\'user\')').bind(now, now).run();
+    // An unredeemed code row for an ordinary user: what a revoked grant left behind before this fix.
+    // The request gate answers "none" for an ordinary user, so only the 0041 trigger refuses.
+    await db.prepare("INSERT INTO nathan_enrollment_codes(user_id,code_digest,issued_by,expires_at) VALUES ('c-plain',?,'test',unixepoch()+600)")
+      .bind(await enrollmentCodeDigest(newEnrollmentCode())).run();
+    const user = await insertSession(db, CHILD_SECRET, "c-plain");
+    const enable = await fresh.dispatchFetch(ORIGIN + "/api/auth/two-factor/enable", { method: "POST",
+      headers: { Cookie: user.cookie, Origin: ORIGIN, "Content-Type": "application/json" }, body: JSON.stringify({ method: "totp" }) });
+    assert.equal(enable.status, 403, await enable.clone().text());
+    assert.equal((await enable.json()).code, "ENROLLMENT_CODE_REQUIRED");
+    const { options, verify } = await passkeyRegister(fresh, ORIGIN, softwarePasskey(), user.cookie, "Plain passkey");
+    assert.equal(options.status, 200, "the request gate let the registration through");
+    assert.equal(verify.status, 403, await verify.clone().text());
+    assert.equal((await verify.json()).code, "ENROLLMENT_CODE_REQUIRED");
+    assert.equal((await db.prepare("SELECT (SELECT count(*) FROM passkey WHERE userId='c-plain') + (SELECT count(*) FROM twoFactor WHERE userId='c-plain') AS n").first()).n, 0);
+  } finally {
+    await fresh.dispose();
+  }
+});
 const registerOptionsAt = (mf, origin, cookie) => mf.dispatchFetch(origin + "/api/auth/passkey/generate-register-options", { headers: { Cookie: cookie, Origin: origin } });
 
 test("N2: an administrator's parent session can't end the administrator's other sessions", async () => {
