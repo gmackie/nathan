@@ -4,9 +4,10 @@
  * to /groups/api/*. The server authorizes everything; this UI only hides what `can` says the viewer
  * cannot do. Stock Kumo through the Studio kit (DESIGN.md), React text only.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
+import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import * as confirmations from "../studio/confirmations.ts";
 import {
@@ -72,13 +73,15 @@ function outcomeText(result: any, fallback: string): string {
 type Filter = "all" | "frozen" | "attestation" | "owner" | "orphaned";
 
 /** The group list with its attention summary, and one group's detail when selected. */
-export function GroupWorkspace({ client, below, initialSelected = null }: {
-  client: GroupClient; below?: (open: (id: string) => void, reload: () => void) => ReactNode; initialSelected?: string | null
+export function GroupWorkspace({ client, below, initialSelected = null, onSelect }: {
+  client: GroupClient; below?: (open: (id: string) => void, reload: () => void) => ReactNode; initialSelected?: string | null;
+  onSelect?: (id: string | null) => void
 }) {
   const [selected, setSelected] = useState<string | null>(initialSelected);
+  useEffect(() => { setSelected(initialSelected); }, [initialSelected]);
   const list = useLoad(() => client.list(), []);
-  const open = (id: string) => { setSelected(id); window.scrollTo?.(0, 0); };
-  if (selected) return <GroupDetail key={selected} client={client} id={selected} onBack={() => { setSelected(null); void list.reload(); }} />;
+  const open = (id: string) => { setSelected(id); onSelect?.(id); window.scrollTo?.(0, 0); };
+  if (selected) return <GroupDetail key={selected} client={client} id={selected} onBack={() => { setSelected(null); onSelect?.(null); void list.reload(); }} />;
   return (
     <>
       <Loaded state={list}>{(d: any) => <GroupList client={client} data={d} open={open} />}</Loaded>
@@ -87,10 +90,12 @@ export function GroupWorkspace({ client, below, initialSelected = null }: {
   );
 }
 
-function GroupList({ client, data, open }: { client: GroupClient; data: any; open: (id: string) => void }) {
+export function GroupList({ client, data, open }: { client: GroupClient; data: any; open: (id: string) => void }) {
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<"any" | "static" | "rule" | "generated">("any");
+  const [view, setView] = useState<"cards" | "list">("cards");
+  const [page, setPage] = useState(0);
   const s = data.summary;
   const tiles: { id: Filter; label: string; count: number; hint: string }[] = [
     { id: "all", label: "All groups", count: s.total, hint: client.admin ? "Every group" : "Groups you own" },
@@ -106,11 +111,16 @@ function GroupList({ client, data, open }: { client: GroupClient; data: any; ope
       (filter === "owner" && g.attestation.status === "no_owner" && g.source !== "scim") || (filter === "orphaned" && g.orphaned)) &&
     (kind === "any" || g.kind === kind) &&
     (!q || g.id.includes(q) || String(g.name).toLowerCase().includes(q) || String(g.primaryOwner ?? "").toLowerCase().includes(q)));
+  const pageSize = 24;
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
+  const pageRows = rows.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  const empty = data.groups.length ? "No group matches these filters." : client.admin
+    ? "No groups yet. Create one below, or set up a generator." : "You don't own any groups yet. An administrator makes you an owner.";
   return (
     <Section title={client.admin ? "Groups" : "Your groups"}>
       <div className="nathan-groups-summary" role="group" aria-label="Filter groups">
         {tiles.map(t => (
-          <button key={t.id} type="button" className="nathan-groups-tile" aria-pressed={filter === t.id} onClick={() => setFilter(t.id)}>
+          <button key={t.id} type="button" className="nathan-groups-tile" aria-pressed={filter === t.id} onClick={() => { setFilter(t.id); setPage(0); }}>
             <span className="nathan-groups-tile-count">{t.count}</span>
             <span className="nathan-groups-tile-label">{t.label}</span>
             <span className="nathan-studio-muted nathan-groups-tile-hint">{t.hint}</span>
@@ -118,13 +128,26 @@ function GroupList({ client, data, open }: { client: GroupClient; data: any; ope
         ))}
       </div>
       <div className="nathan-groups-filters">
-        <TextField label="Search" placeholder="Name, id or owner" value={search} onChange={setSearch} type="search" />
-        <SelectField id="groups-kind" label="Kind" value={kind} onChange={setKind}
+        <TextField label="Search" placeholder="Name, id or owner" value={search} onChange={value => { setSearch(value); setPage(0); }} type="search" />
+        <SelectField id="groups-kind" label="Kind" value={kind} onChange={value => { setKind(value); setPage(0); }}
           options={{ any: "Any kind", rule: "Rule groups", generated: "Generated groups", static: "Static groups" }} />
       </div>
-      <DataTable label="Groups" empty={data.groups.length ? "No group matches these filters." : client.admin
-        ? "No groups yet. Create one below, or set up a generator." : "You don't own any groups yet. An administrator makes you an owner."}
-        rows={rows} columns={[
+      <div className="nathan-workspace-collection-bar"><span className="nathan-studio-muted">{rows.length} matching groups</span>
+        <Row><Button variant={view === "cards" ? "secondary" : "ghost"} size="sm" aria-pressed={view === "cards"} onClick={() => setView("cards")}>Cards</Button>
+          <Button variant={view === "list" ? "secondary" : "ghost"} size="sm" aria-pressed={view === "list"} onClick={() => setView("list")}>List</Button></Row>
+      </div>
+      {view === "cards" ? pageRows.length ? <div className="nathan-workspace-group-grid">
+        {pageRows.map(g => <LayerCard key={g.id} className="nathan-workspace-group-card"><LayerCard.Primary className="nathan-workspace-group-card-body">
+          <div className="nathan-workspace-collection-bar"><KindBadge kind={g.kind} source={g.source} /><StateBadges g={g} /></div>
+          <div><h3 className="nathan-studio-section-title"><button className="nathan-workspace-record-link" onClick={() => open(g.id)}>{g.name}</button></h3>
+            <p className="nathan-studio-muted nathan-studio-code">{g.id}</p></div>
+          <div className="nathan-workspace-group-counts"><span><strong>{g.members}</strong> members</span><span><strong>{g.grants}</strong> grants</span></div>
+          <div className="nathan-workspace-group-owner"><small>{client.admin ? "Primary owner" : "Your role"}</small>
+            <span>{client.admin ? (g.primaryOwner || "No owner assigned") : (ROLE[g.myRole] ?? "—")}</span></div>
+          <Button variant="secondary" size="sm" onClick={() => open(g.id)}>Open group</Button>
+        </LayerCard.Primary></LayerCard>)}
+      </div> : <Prose>{empty}</Prose> : <DataTable label="Groups" empty={empty}
+        rows={pageRows} columns={[
           { key: "name", label: "Group", render: g => (
             <span className="nathan-groups-name">
               <Button variant="ghost" size="sm" onClick={() => open(g.id)}>{g.name}</Button>
@@ -136,7 +159,12 @@ function GroupList({ client, data, open }: { client: GroupClient; data: any; ope
           { key: "grants", label: "Grants" },
           client.admin ? { key: "primaryOwner", label: "Primary owner" } : { key: "myRole", label: "Your role", render: g => ROLE[g.myRole] ?? "—" },
           { key: "open", label: "", render: g => <Button size="sm" variant="secondary" onClick={() => open(g.id)}>Open</Button> }
-        ]} />
+        ]} />}
+      {rows.length ? <div className="nathan-workspace-collection-bar" aria-label="Group pages">
+        <span className="nathan-studio-muted">{currentPage * pageSize + 1}–{Math.min((currentPage + 1) * pageSize, rows.length)} of {rows.length}</span>
+        <Row><Button size="sm" variant="secondary" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</Button>
+          <Button size="sm" variant="secondary" disabled={(currentPage + 1) * pageSize >= rows.length} onClick={() => setPage(currentPage + 1)}>Next</Button></Row>
+      </div> : null}
     </Section>
   );
 }
@@ -162,7 +190,7 @@ function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; 
   };
   return (
     <>
-      <Row><Button variant="secondary" size="sm" onClick={onBack}>← All groups</Button></Row>
+      <Row><Button variant="secondary" size="sm" onClick={onBack}>All groups</Button></Row>
       <Loaded state={detail}>{(d: any) => {
         const g = d.group;
         const tabs: { value: Tab; label: string }[] = [

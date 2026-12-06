@@ -35,7 +35,7 @@ type Attribute = { key: string; label: string };
 const MANAGER_OR_IC = { "": "From the directory", true: "Manager", false: "Individual contributor" } as const;
 
 /** NATH-61: one user's resolved attributes, every source's values, and Studio overrides. */
-function DirectoryAttributes({ userId, onClose }: { userId: string; onClose: () => void }) {
+export function DirectoryAttributes({ userId, onClose }: { userId: string; onClose: () => void }) {
   const view = useLoad(() => apiGet("/directory/user", { id: userId }), [userId]);
   const action = useAction();
   const f = useFields({ key: "costCenter", value: "", isManager: "" as keyof typeof MANAGER_OR_IC });
@@ -78,6 +78,10 @@ function DirectoryAttributes({ userId, onClose }: { userId: string; onClose: () 
 }
 
 /** NATH-61: the order of levels for range rules. */
+export function DirectorySettings() {
+  return <Panel title="Directory settings" description={<Prose>Configure the level ladder used by directory profiles and group rules.</Prose>}><LevelLadder /></Panel>;
+}
+
 function LevelLadder() {
   const settings = useLoad(() => apiGet("/directory/settings"));
   const action = useAction();

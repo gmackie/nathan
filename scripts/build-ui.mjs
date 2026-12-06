@@ -51,7 +51,9 @@ const css = [
   kumoCss,
   "/* Nathan: data-mode=system */", systemCss,
   await readFile(join(root, "src/ui/theme.css"), "utf8"),
-  await readFile(join(root, "src/ui/layout.css"), "utf8")
+  await readFile(join(root, "src/ui/layout.css"), "utf8"),
+  await readFile(join(root, "src/ui/workspace.css"), "utf8"),
+  await readFile(join(root, "src/ui/people.css"), "utf8")
 ].join("\n");
 const cssBytes = Buffer.from(css);
 const cssFile = "nathan-" + shortHash(cssBytes) + ".css";

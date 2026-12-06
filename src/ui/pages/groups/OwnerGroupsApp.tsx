@@ -3,7 +3,7 @@
  * /groups/api/*, plus the passkey confirmation writes need: a dialog the person clicks through
  * (WebAuthn needs a user gesture), after which the change is retried once.
  */
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -13,10 +13,18 @@ import { passkeyStepUp } from "../security/security-client.ts";
 import { ConfirmProvider, Row, StepUpRecovery, useLoad } from "../studio/kit.tsx";
 import { GroupWorkspace } from "./GroupWorkspace.tsx";
 import { ownerGroupClient, ownerSession } from "./owner-client.ts";
+import { groupIdFromHash } from "./routes.ts";
 
 export interface OwnerGroupsAppProps { email: string }
 
 export function OwnerGroupsApp(_props: OwnerGroupsAppProps) {
+  const [selected, setSelected] = useState<string | null>(null);
+  useEffect(() => {
+    const follow = () => setSelected(groupIdFromHash(location.hash));
+    follow();
+    addEventListener("hashchange", follow);
+    return () => removeEventListener("hashchange", follow);
+  }, []);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -47,7 +55,8 @@ export function OwnerGroupsApp(_props: OwnerGroupsAppProps) {
               description="You can look around now. Before your first change, Nathan asks you to confirm with your passkey; that lasts 15 minutes."
               action={<Button size="sm" variant="secondary" onClick={() => void stepUp()}>Confirm now</Button>} />
           ) : null}
-          <GroupWorkspace client={client} />
+          <GroupWorkspace client={client} initialSelected={selected}
+            onSelect={id => { location.hash = id ? "#/groups/" + encodeURIComponent(id) : "#/groups"; }} />
         </div>
         <Dialog.Root open={asking} onOpenChange={open => { if (!open) finish(false); }}>
           <Dialog size="lg" className="nathan-studio-dialog">

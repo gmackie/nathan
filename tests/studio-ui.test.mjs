@@ -56,7 +56,7 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
   assert.equal(response.headers.get("x-frame-options"), "DENY");
   assert.doesNotMatch(html, /\sstyle=/i, "no style= attribute anywhere");
   assert.doesNotMatch(html, /\son[a-z]+=/i, "no inline event handlers");
-  assert.match(html, /<title>Identity Studio · Nathan<\/title>/);
+  assert.match(html, /<title>People &amp; identity · Nathan<\/title>/);
 
   const all = tags(html);
   const scripts = all.filter(t => t.name === "script");
@@ -91,7 +91,9 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
     assert.equal(childHtml.includes(link), p.id !== "fleet", "child Studio: " + p.id);
   }
   assert.ok(all.some(t => t.name === "a" && t.attrs.href === "/studio/users"), "the dashboard links to user management");
-  assert.match(html, /Overview/);
+  assert.match(html, /People directory/);
+  assert.match(html, /Nathan/);
+  assert.match(html, /People &amp; identity/);
 });
 
 test("the administrator's email is escaped in the markup and in the island props", async () => {
@@ -117,8 +119,20 @@ test("hash routing follows only known panels", () => {
   const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
   assert.equal(new Set(ids).size, ids.length);
   // Today's Studio areas all have a panel.
-  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "users", "admission",
+  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "people", "org", "sources", "admission",
     "providers", "sso", "saml", "saml-idp", "scim"]) assert.ok(ids.includes(id), id);
+});
+
+test("People bookmarks preserve opaque record IDs and retain the legacy users route", () => {
+  const panels = new Set(ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id)));
+  assert.equal(ui.panelFromHash("#/users"), "people");
+  assert.deepEqual(ui.workspaceRoute("#/users/a%2Fb%40example.test", panels), { panel: "people", id: "a/b@example.test" });
+  assert.deepEqual(ui.workspaceRoute("#/org/u-alice", panels), { panel: "org", id: "u-alice" });
+  assert.deepEqual(ui.workspaceRoute("#/groups/core-team", panels), { panel: "groups", id: "core-team" });
+  for (const hash of ["#/people/%", "#/people/%00x", "#/people/..", "#/scim/secret", "#/people/a/b", "#/nope/id"])
+    assert.equal(ui.workspaceRoute(hash, panels), null, hash);
+  assert.equal(ui.STUDIO_NAV[0].group, "People");
+  assert.equal(ui.STUDIO_NAV[0].panels[0].id, "people");
 });
 
 // ---- The SPA's API use and secret handling -------------------------------------------------------

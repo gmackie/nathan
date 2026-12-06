@@ -4,6 +4,8 @@
 
 Nathan is an independent, developer-first open-source blueprint built on [Better Auth](https://www.better-auth.com/) and [Cloudflare Workers](https://developers.cloudflare.com/workers/). It is not affiliated with or endorsed by Cloudflare. It aims to make protecting an application a guided workflow: discover your Cloudflare account and hostnames, configure identity providers and MFA, register OIDC clients, create a private application gateway, then deploy and verify.
 
+**People is Nathan's management UI.** The authenticated `/studio` workspace opens with the People directory, profiles, reporting relationships, group cards, and directory sources. Identity, access, application, and provider administration remain in the same workspace. The group-owner portal at `/groups` uses the same group experience with its existing restricted permissions. These screens read Nathan's live database; they do not load the prototype's fictional company or browser-local identity edits. See [People workspace](docs/people-workspace.md) for routes, data authority, and verification boundaries.
+
 The static Cloudflare Pages marketing site is in [`site/`](site/README.md). Run `npm run build:site` to generate `dist/site/`, or `npm run verify:site` to check the page, public cost report and selectable cost scenarios. This site build is separate from the authentication Workers.
 
 > [!WARNING]
