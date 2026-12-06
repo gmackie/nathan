@@ -133,6 +133,12 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/directory/user?id=` | directory.user.read | `directoryUserQuery` | | `directoryProfile` |
 | GET | `/directory/settings` | directory.settings.read | — | | `directorySettings` |
 | POST | `/directory` | directory.apply | `directoryInput` (`op`: `set`, `ladder`, `priority`) | 32 KB | `applyDirectoryOperation` |
+| GET | `/groups?search=&kind=&attention=` | groups.read | `groupsQuery` | | `listGroups` |
+| GET | `/groups/detail?id=&offset=&search=` | groups.detail.read | `groupDetailQuery` | | `groupDetail` |
+| GET | `/groups/generators` | groups.generators.read | — | | `listGenerators` |
+| POST | `/groups/preview` | groups.preview | `groupPreviewInput` | 32 KB | `previewRule` (read-only) |
+| POST | `/groups/generators/preview` | groups.generators.preview | `generatorPreviewInput` | 32 KB | `previewGenerator` (read-only) |
+| POST | `/groups` | groups.apply | `groupInput` (`op`) | 32 KB | `applyGroupOperation` |
 | POST | `/directory/clients` | directory.clients.create | `directoryClientInput` | 64 KB | `createDirectoryClient` |
 | GET | `/tokens` | tokens.read | — | | `tokenOverview` |
 | POST | `/tokens` | tokens.apply | `tokenInput` (`op`) | 8 KB | `applyTokenOperation` |
