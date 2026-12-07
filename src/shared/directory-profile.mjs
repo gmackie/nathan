@@ -19,7 +19,7 @@
 import { ATTRIBUTE_KEYS } from "./directory-attributes.mjs";
 
 const COLUMNS = /** @type {const} */ ({ costCenter: "cost_center", department: "department", division: "division",
-  organization: "organization", employeeNumber: "employee_number", title: "title", employeeType: "employee_type", level: "level" });
+  organization: "organization", employeeNumber: "employee_number", title: "title", employeeType: "employee_type", level: "level", startDate: "start_date" });
 
 const RANK = "CASE v.source_kind WHEN 'studio' THEN 0 ELSE coalesce((SELECT s.priority FROM nathan_attribute_sources s " +
   "WHERE s.source_kind=v.source_kind AND s.source_id=v.source_id),100) END, v.source_kind, v.source_id";

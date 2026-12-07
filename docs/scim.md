@@ -127,7 +127,7 @@ Nathan stores HR attributes from SCIM so that dynamic groups (NATH-60) can be bu
 | enterprise `manager` (`{ "value": <SCIM id> }`, or a bare SCIM id as Entra sends in PATCH) | `manager` |
 | enterprise `costCenter`, `department`, `division`, `organization`, `employeeNumber` | same names |
 | core `title`; core `userType` | `title`; `employeeType` |
-| `urn:nathan:scim:1.0:User` `level`, `isManager` | `level`, `isManager` |
+| `urn:nathan:scim:1.0:User` `level`, `isManager`, `startDate` | `level`, `isManager`, `startDate` (YYYY-MM-DD; a timestamp keeps its date; NATH-67) |
 
 Enterprise is `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`. POST, PUT and PATCH accept these attributes, including a PATCH path on an extension URN or a sub-attribute (`…:User:costCenter`, `…:User:manager.value`) and Okta's pathless object form. A PUT replaces them all, and anything it leaves out is cleared. Values are at most 128 characters with no control characters, and an empty string clears the attribute. Other sub-attributes, such as `manager.displayName`, are accepted and ignored.
 

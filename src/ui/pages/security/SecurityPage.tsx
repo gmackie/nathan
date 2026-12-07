@@ -18,6 +18,7 @@ export function SecurityPage({ email, managementHost = false }: { email: string;
         <nav aria-label="Account" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16, justifyContent: "space-between" }}>
           <NathanMark />
           <span style={{ display: "flex", gap: 16, fontSize: 14 }}>
+            <Link href="/people">People</Link>
             <Link href="/groups">Groups you own</Link>
             <Link href="/studio">Identity Studio</Link>
             <Link href="/sign-in">Sign in</Link>

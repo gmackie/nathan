@@ -41,6 +41,8 @@ export interface RenderPageOptions {
   bodyClass?: string;
   /** CSP form-action sources: 'self' (default), 'none' or bare https origins. */
   formAction?: readonly string[];
+  /** NATH-67: allow same-origin images (member photos on /people). Every other page keeps img-src 'none'. */
+  images?: boolean;
   /** Page-specific extra headers (for example Set-Cookie). Security headers cannot be overridden. */
   headers?: HeadersInit;
   /**
@@ -68,7 +70,7 @@ function islandsInMarkup(html: string): Set<string> {
 const integrityAttrs = (asset: UiAsset) => " href=\"" + escapeHtml(asset.src) + "\" integrity=\"" + escapeHtml(asset.integrity) + "\"";
 
 export function renderPage(element: ReactElement, opts: RenderPageOptions): Response {
-  const { title, lang = "en", status = 200, theme = "system", islands = [], bodyClass, formAction, headers } = opts;
+  const { title, lang = "en", status = 200, theme = "system", islands = [], bodyClass, formAction, images, headers } = opts;
   const manifest = opts.manifest ? validateManifest(opts.manifest) : UI_MANIFEST;
   if (typeof title !== "string" || !title) throw Error("renderPage needs a title");
   if (!LANG.test(lang)) throw Error("Invalid lang");
@@ -125,6 +127,6 @@ export function renderPage(element: ReactElement, opts: RenderPageOptions): Resp
 
   return new Response(html, {
     status,
-    headers: securityHeaders({ nonce, scripts: islands.length > 0, formAction }, headers)
+    headers: securityHeaders({ nonce, scripts: islands.length > 0, formAction, images }, headers)
   });
 }
