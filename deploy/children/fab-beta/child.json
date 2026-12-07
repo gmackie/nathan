@@ -1,0 +1,15 @@
+{
+  "kit": "nathan-child/v1",
+  "app": "fab",
+  "stage": "beta",
+  "hostname": "id.beta.fab.forgegraf.com",
+  "issuer": "https://id.beta.fab.forgegraf.com/api/auth",
+  "appHost": "beta.fab.forgegraf.com",
+  "parentIssuer": "https://id.gmac.io/api/auth",
+  "accountId": "c07a7e704db1808e1fff91bed2b1cd49",
+  "instanceName": "FabForge beta",
+  "workerName": "nathan-fab-beta-auth",
+  "databaseName": "nathan-fab-beta-auth",
+  "databaseId": "32c44519-0336-460b-af46-f62958e1887b",
+  "zoneId": "8298ca7f182ebc11789a64e431024eef"
+}
