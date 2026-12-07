@@ -113,7 +113,12 @@ test("initialize negotiates the version; notifications get 202; later messages n
     assert.equal(response.status, 200);
     const { result } = await response.json();
     assert.equal(result.protocolVersion, answered, asked);
-    assert.deepEqual(result.capabilities, { tools: { listChanged: false } });
+    assert.deepEqual(result.capabilities, {
+      tools: { listChanged: false },
+      resources: { listChanged: false, subscribe: false },
+      prompts: { listChanged: false },
+      completions: {}
+    });
     assert.equal(result.serverInfo.name, "io.github.gmackie/nathan");
     assert.equal(response.headers.get("Mcp-Session-Id"), null, "stateless: no session");
   }
