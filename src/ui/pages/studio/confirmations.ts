@@ -286,6 +286,17 @@ export const directory = {
   })
 };
 
+// ---- People directory (NATH-67) -----------------------------------------------------------------
+
+export const peopleDirectory = {
+  settings: (enabled: boolean, population: string, visible: string[]): Confirmation => ({
+    title: "Save people directory settings", phrase: "CONFIRM PEOPLE SETTINGS", confirmLabel: "Save",
+    destructive: population === "everyone" || visible.includes("email") || visible.includes("phone"),
+    question: (enabled ? "Turn the people directory ON for " + (population === "everyone" ? "EVERY active account" : "people with HR directory data") : "Turn the people directory OFF") +
+      "?" + NL + "Members will see: " + (visible.join(", ") || "only name, title, department and reporting line") + "."
+  })
+};
+
 // ---- Groups (NATH-62..65) ---------------------------------------------------------------------
 // Shared by Identity Studio and the owners' page (/groups); src/auth/groups/service.ts checks each phrase.
 

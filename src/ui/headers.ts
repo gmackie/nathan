@@ -43,16 +43,18 @@ export interface CspOptions {
   scripts: boolean;
   /** form-action sources; defaults to 'self'. */
   formAction?: readonly string[];
+  /** Same-origin and blob: images (NATH-67 member photos). Otherwise img-src 'none'. */
+  images?: boolean;
 }
 
-export function contentSecurityPolicy({ nonce, scripts, formAction = ["'self'"] }: CspOptions): string {
+export function contentSecurityPolicy({ nonce, scripts, formAction = ["'self'"], images = false }: CspOptions): string {
   if (!/^[A-Za-z0-9+/]{22}==$/.test(nonce)) throw Error("Invalid CSP nonce");
   const actions = formAction.length ? formAction.map(formActionSource) : ["'none'"];
   if (actions.includes("'none'") && actions.length > 1) throw Error("form-action 'none' cannot be combined");
   return [
     "default-src 'none'",
     "connect-src 'self'",
-    "img-src 'none'",
+    images ? "img-src 'self' blob:" : "img-src 'none'",
     "style-src 'self' 'nonce-" + nonce + "'",
     scripts ? "script-src 'self' 'nonce-" + nonce + "'" : "script-src 'none'",
     "form-action " + actions.join(" "),

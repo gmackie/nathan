@@ -4,8 +4,8 @@
 .nathan-people-split { display: grid; gap: 24px; align-items: start; min-width: 0; }
 .nathan-people-browser, .nathan-people-detail { min-width: 0; }
 .nathan-people-browser, .nathan-people-results, .nathan-person-detail-stack,
-.nathan-people-filters, .nathan-org-branch, .nathan-org-search { display: grid; gap: 16px; }
-.nathan-people-filters, .nathan-org-search { padding: 16px; }
+.nathan-people-workspace-filters, .nathan-org-branch, .nathan-org-search { display: grid; gap: 16px; }
+.nathan-people-workspace-filters, .nathan-org-search { padding: 16px; }
 .nathan-people-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .nathan-people-filter-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .nathan-people-filter-row > * { min-width: 0; }
@@ -17,7 +17,7 @@
 .nathan-people-results-toolbar, .nathan-people-pagination, .nathan-person-card-footer,
 .nathan-person-detail-toolbar, .nathan-org-toolbar { justify-content: space-between; }
 .nathan-people-results-summary { gap: 8px 16px; }
-.nathan-people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 16px; }
+.nathan-people-workspace-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 16px; }
 .nathan-person-card { min-width: 0; }
 .nathan-person-card-selected { outline: 2px solid var(--color-kumo-brand); outline-offset: 1px; }
 .nathan-person-card-body { display: grid; gap: 16px; padding: 16px; }
@@ -96,7 +96,7 @@
     max-height: calc(100dvh - 184px); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 2px 4px 8px 2px;
   }
   .nathan-people-split-selected .nathan-people-filter-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .nathan-people-split-selected .nathan-people-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); }
+  .nathan-people-split-selected .nathan-people-workspace-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); }
 }
 
 @media (min-width: 768px) and (max-width: 1023px) {

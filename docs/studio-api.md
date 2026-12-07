@@ -142,6 +142,8 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | POST | `/groups/preview` | groups.preview | `groupPreviewInput` | 32 KB | `previewRule` (read-only) |
 | POST | `/groups/generators/preview` | groups.generators.preview | `generatorPreviewInput` | 32 KB | `previewGenerator` (read-only) |
 | POST | `/groups` | groups.apply | `groupInput` (`op`) | 32 KB | `applyGroupOperation` |
+| GET | `/people/settings` | people.settings.read | — | | `peopleAdminSettings` (NATH-67) |
+| POST | `/people/settings` | people.settings.apply | `peopleSettingsInput` (`confirm`: `CONFIRM PEOPLE SETTINGS`) | 4 KB | `setPeopleSettings` |
 | POST | `/directory/clients` | directory.clients.create | `directoryClientInput` | 64 KB | `createDirectoryClient` |
 | GET | `/tokens` | tokens.read | — | | `tokenOverview` |
 | POST | `/tokens` | tokens.apply | `tokenInput` (`op`) | 8 KB | `applyTokenOperation` |

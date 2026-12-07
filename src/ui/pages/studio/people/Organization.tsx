@@ -94,7 +94,7 @@ export function OrganizationView({ data }: { data: PeopleOrgResult }) {
         <span className="nathan-studio-muted"> {total.toLocaleString()}</span></h2>
         {roots ? <p className="nathan-studio-muted">People with no manager recorded. Open a card to explore their reporting branch.</p> : null}
       </header>
-      {people.length ? <div className="nathan-people-grid nathan-org-grid">{people.map(person => <PersonCard key={person.id} person={person} organization />)}</div>
+      {people.length ? <div className="nathan-people-workspace-grid nathan-org-grid">{people.map(person => <PersonCard key={person.id} person={person} organization />)}</div>
         : <PeopleEmpty title={total > 0 ? "No people on this page" : roots ? "No reporting roots found" : "No direct reports"}>
           {total > 0 ? "The directory has changed. Return to the first page to see the current results."
             : roots ? "Find a person above to open their reporting branch." : "The directory has no direct reports recorded for this person."}

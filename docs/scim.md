@@ -127,7 +127,7 @@ Nathan stores HR attributes from SCIM so that dynamic groups (NATH-60) can be bu
 | enterprise `manager` (`{ "value": <SCIM id> }`, or a bare SCIM id as Entra sends in PATCH) | `manager` |
 | enterprise `costCenter`, `department`, `division`, `organization`, `employeeNumber` | same names |
 | core `title`; core `userType` | `title`; `employeeType` |
-| `urn:nathan:scim:1.0:User` `level`, `isManager` | `level`, `isManager` |
+| `urn:nathan:scim:1.0:User` `level`, `isManager`, `startDate` | `level`, `isManager`, `startDate` (YYYY-MM-DD; a timestamp keeps its date; NATH-67) |
 
 Enterprise is `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`. POST, PUT and PATCH accept these attributes, including a PATCH path on an extension URN or a sub-attribute (`…:User:costCenter`, `…:User:manager.value`) and Okta's pathless object form. A PUT replaces them all, and anything it leaves out is cleared. Values are at most 128 characters with no control characters, and an empty string clears the attribute. Other sub-attributes, such as `manager.displayName`, are accepted and ignored.
 
@@ -138,12 +138,12 @@ Each value is held in the connection's Durable Object (`attributes_json`). For a
 - **The manager** is the Nathan user linked to the referenced SCIM id in the same connection, while that directory user is active and not deprovisioned. If that person is not linked yet, the manager stays unresolved and is filled in when they link. Deactivating, deprovisioning, unlinking or deleting the manager clears it again, so someone who has left is nobody's manager. Nobody is their own manager. Longer manager cycles are left to the group evaluator, which walks the reporting chain with a path check (NATH-62).
 - **Manager or individual contributor:** an explicit `isManager` wins. Without one, a person is a manager when at least one profile names them as manager. This is worked out when it is read, so it never goes stale.
 - **Precedence per attribute:** a Studio override comes first, then the source with the lowest `nathan_attribute_sources.priority` (default 100), then source kind and id.
-- **Levels** are ranked by an administrator's level ladder (Users → Level ladder, lowest first, case-insensitive), so rules can match ranges.
+- **Levels** are ranked by an administrator's level ladder (Instance → Directory settings → Level ladder, lowest first, case-insensitive), so rules can match ranges.
 - **Removal:** a DELETE in the directory, an administrator unlink, or deleting the Nathan account removes that source's values.
 - **Personal data:** values never go to tokens, the RBAC change feed or audit targets. Audit rows name the changed keys only.
 - **Rollout:** apply migration 0045 before deploying the Worker. Otherwise every linked-user change fails with "no such table", is retried, and identity providers get 503 until the migration is in. Directory objects created before NATH-61 never stored attributes, so existing users have none until the identity provider sends them again. In Okta, use push or re-push on the application; in Entra, use **Restart provisioning**. A resync from Studio re-applies only what Nathan already staged.
 
-Identity Studio → Users → **Attributes** shows the resolved values and every source's values, and lets an administrator set or clear Studio overrides (`directory_attributes_set`, step-up, audited). See `POST /studio/api/v1/directory` in [studio-api.md](studio-api.md).
+Identity Studio → People directory → a person's profile → **Manage directory attributes** shows the resolved values and every source's values, and lets an administrator set or clear Studio overrides (`directory_attributes_set`, step-up, audited). See `POST /studio/api/v1/directory` in [studio-api.md](studio-api.md).
 
 ## Replay safety and PATCH semantics
 

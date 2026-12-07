@@ -40,7 +40,7 @@ export function PeopleDirectory({ selectedId = null }: { selectedId?: string | n
       <div className={"nathan-people-split" + (selectedId ? " nathan-people-split-selected" : "")}>
         <section className="nathan-people-browser" aria-label="People directory">
           <LayerCard className="nathan-people-filter-card">
-            <LayerCard.Primary className="nathan-people-filters">
+            <LayerCard.Primary className="nathan-people-workspace-filters">
               <form className="nathan-people-search" onSubmit={e => { e.preventDefault(); filter("q", search.trim()); }}>
                 <Input label="Search people" type="search" value={search} maxLength={200}
                   placeholder="Name, email, title, or department" onChange={e => setSearch(e.target.value)} />
@@ -77,7 +77,7 @@ export function PeopleDirectory({ selectedId = null }: { selectedId?: string | n
               {!d.people.length ? <PeopleEmpty title={d.total > 0 ? "No people on this page" : filtered ? "No people match these filters" : "Your directory is empty"}>
                 {d.total > 0 ? "The directory has changed. Return to the first page to see the current results."
                   : filtered ? "Try another name or clear your filters to see everyone." : "People appear here when accounts are created or provisioned through a directory connection."}
-              </PeopleEmpty> : layout === "grid" ? <div className="nathan-people-grid">
+              </PeopleEmpty> : layout === "grid" ? <div className="nathan-people-workspace-grid">
                 {d.people.map(person => <PersonCard key={person.id} person={person} selected={selectedId === person.id} />)}
               </div> : <PeopleTable people={d.people} selectedId={selectedId} />}
               <DirectoryPagination offset={d.offset} limit={d.limit} total={d.total} hasMore={d.hasMore} busy={view.loading}

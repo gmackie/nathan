@@ -113,13 +113,14 @@ test("ClassCheck discloses customer access changes before confirming an administ
 test("hash routing follows only known panels", () => {
   assert.equal(ui.panelFromHash("#/scim"), "scim");
   assert.equal(ui.panelFromHash("#/saml-idp"), "saml-idp");
+  assert.equal(ui.panelFromHash("#/people-directory"), "people-directory");
   assert.equal(ui.panelFromHash("#/nope"), null);
   assert.equal(ui.panelFromHash("#adm-mode"), null, "in-page anchors keep the current panel");
   assert.equal(ui.panelFromHash("#/../../x"), null);
   const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
   assert.equal(new Set(ids).size, ids.length);
   // Today's Studio areas all have a panel.
-  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "people", "org", "sources", "admission",
+  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "people", "org", "sources", "people-directory", "admission",
     "providers", "sso", "saml", "saml-idp", "scim"]) assert.ok(ids.includes(id), id);
 });
 
@@ -133,6 +134,7 @@ test("People bookmarks preserve opaque record IDs and retain the legacy users ro
     assert.equal(ui.workspaceRoute(hash, panels), null, hash);
   assert.equal(ui.STUDIO_NAV[0].group, "People");
   assert.equal(ui.STUDIO_NAV[0].panels[0].id, "people");
+  assert.deepEqual(ui.STUDIO_NAV[0].panels.slice(0, 4).map(p => p.id), ["people", "org", "groups", "sources"]);
 });
 
 // ---- The SPA's API use and secret handling -------------------------------------------------------

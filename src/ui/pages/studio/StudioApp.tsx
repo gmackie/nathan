@@ -30,6 +30,7 @@ import { SignIn } from "@phosphor-icons/react/dist/ssr/SignIn";
 import { Ticket } from "@phosphor-icons/react/dist/ssr/Ticket";
 import { User } from "@phosphor-icons/react/dist/ssr/User";
 import { UsersThree } from "@phosphor-icons/react/dist/ssr/UsersThree";
+import { AddressBook } from "@phosphor-icons/react/dist/ssr/AddressBook";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../icon-defaults.ts";
 import { apiGet } from "./api.ts";
 import { ConfirmProvider } from "./kit.tsx";
@@ -47,6 +48,7 @@ import { PeopleDirectory } from "./people/PeopleDirectory.tsx";
 import { Organization } from "./people/Organization.tsx";
 import { WorkspaceSearch } from "./WorkspaceSearch.tsx";
 import { workspaceRoute, type WorkspaceRoute } from "./routing.ts";
+import { PeopleDirectory as MemberDirectorySettings } from "./panels/PeopleDirectory.tsx";
 import { Providers } from "./panels/Providers.tsx";
 import { Roles } from "./panels/Roles.tsx";
 import { Scim } from "./panels/Scim.tsx";
@@ -73,7 +75,8 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
     { id: "org", label: "Organization", icon: ic(TreeStructure), render: p => <Organization focusId={p.recordId} /> },
     { id: "groups", label: "Groups", icon: ic(UsersThree), render: p => <Groups selectedId={p.recordId} /> },
     { id: "sources", label: "Directory sources", icon: ic(Plug), render: () => <DirectorySources /> },
-    { id: "admission", label: "Admission and invitations", icon: ic(Envelope), render: p => <Admission onNoticeChange={p.refreshNotice} /> }
+    { id: "admission", label: "Admission and invitations", icon: ic(Envelope), render: p => <Admission onNoticeChange={p.refreshNotice} /> },
+    { id: "people-directory", label: "Member directory settings", icon: ic(AddressBook), render: () => <MemberDirectorySettings /> }
   ] },
   { group: "Instance", panels: [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} origin={p.issuerOrigin} /> },

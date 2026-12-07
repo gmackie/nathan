@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NATH-67 People directory plan</title>
+<style>
+.pp{font-family:var(--font-sans,system-ui);color:var(--foreground,#202124);font-size:14px;line-height:1.55;padding:4px 0}
+.pp h1{font-size:20px;margin:0 0 4px}.pp h2{font-size:16px;margin:22px 0 8px}
+.pp .meta{color:var(--muted-foreground,#666);font-size:12px}
+.pp .badge{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--info,#2563eb);color:var(--info-foreground,#fff);font-size:11px;margin-left:6px;vertical-align:middle}
+.pp .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.pp .card{background:var(--card,#fff);border:1px solid var(--border,#ddd);border-radius:var(--radius,8px);padding:10px 12px}
+.pp .card b{display:block;margin-bottom:4px}
+.pp .call{border-left:3px solid var(--accent,#2563eb);background:var(--accent-surface,#eef);color:var(--accent-surface-foreground,inherit);padding:8px 12px;border-radius:6px;margin:8px 0}
+.pp ol.tl{list-style:none;padding:0;margin:0;border-left:2px solid var(--border,#ddd)}
+.pp ol.tl li{position:relative;padding:0 0 12px 16px}
+.pp ol.tl li::before{content:"";position:absolute;left:-7px;top:5px;width:12px;height:12px;border-radius:50%;background:var(--card,#fff);border:2px solid var(--accent,#2563eb)}
+.pp table{border-collapse:collapse;width:100%;font-size:12.5px}.pp td,.pp th{border-bottom:1px solid var(--border,#ddd);padding:5px 6px;text-align:left;vertical-align:top}
+.pp .wrap{overflow-x:auto}
+.pp ul.g{padding-left:18px;margin:4px 0}
+@media (prefers-reduced-motion:no-preference){.pp ol.tl li{animation:pin .4s ease-out both}.pp ol.tl li:nth-child(2){animation-delay:.06s}.pp ol.tl li:nth-child(3){animation-delay:.12s}.pp ol.tl li:nth-child(4){animation-delay:.18s}.pp ol.tl li:nth-child(5){animation-delay:.24s}@keyframes pin{from{opacity:0;transform:translateX(-6px)}to{opacity:1;transform:none}}}
+</style></head><body><div class="pp">
+<h1>People directory (Pingboard-style) <span class="badge">Building</span></h1>
+<div class="meta">2026-12-06 · gmackie/nathan · feat/NATH-67-people-directory · Epic NATH-67</div>
+
+<h2>What members get</h2>
+<div class="cards">
+<div class="card"><b>/people</b>Directory: search by name, title or skill; filter by department and location; who's out today, birthdays, anniversaries and new hires on the side.</div>
+<div class="card"><b>/people/&lt;id&gt;</b>Profile: photo, title, department, manager chain, direct reports, contact fields the admin allows, bio, skills, status and upcoming time off.</div>
+<div class="card"><b>/people/chart</b>Org chart from manager links: start at the top or any person, expand teams on demand, jump to a profile.</div>
+<div class="card"><b>Edit my profile</b>Photo (resized in the browser to 256px), pronouns, phone, location, time zone, bio, skills, opt-in birthday, status and time off.</div>
+</div>
+
+<h2>Decisions</h2>
+<div class="call"><b>Who's in the directory.</b> You chose "signed-in members". On a shared or consumer instance, every sign-up would otherwise see every other account. So "member" means a person with HR directory data (from SCIM, HRIS or Studio). Members see members; admins can widen it to every active account in Studio. Blocked and deprovisioned accounts never appear.</div>
+<div class="call"><b>HR fields stay HR's.</b> Title, department, manager, level and the new <b>start date</b> come from the attribute sources (SCIM Nathan extension <code>startDate</code>, or Studio). Members edit only their own personal fields, kept in a separate table that sources never write.</div>
+<div class="call"><b>Privacy defaults.</b> Email, phone and cost center are hidden until an admin shows them. Birthdays are opt-in by the person (month and day only). Time off shows the kind (out, vacation, remote, travel), never a reason.</div>
+<div class="call"><b>Photos.</b> Stored in D1 (at most 96 KB; JPEG, PNG or WebP checked by magic bytes; no SVG). They are served only to members, with nosniff and a sandbox CSP. People pages allow <code>img-src 'self'</code>; every other page keeps <code>img-src 'none'</code>.</div>
+
+<h2>Phases</h2>
+<ol class="tl">
+<li><b>Data (migration 0047).</b> Add the <code>startDate</code> attribute (validated as a date) and <code>start_date</code> on profiles. New tables: people profiles, photos, time off and settings.</li>
+<li><b>People API (<code>/people/api/*</code>).</b> Members only; same-origin JSON for writes; field visibility applied on the server; search, person, chart, today, photo, and self edits.</li>
+<li><b>Pages.</b> A <code>people</code> island in stock Kumo with Phosphor icons for the directory, profile, org chart and edit dialog. Linked from /security and /groups.</li>
+<li><b>Studio.</b> A People settings panel: on or off, who is in the directory, visible fields, birthdays and anniversaries, the new-hire window. Start date in the attribute editor.</li>
+<li><b>Ship.</b> Tests, runtime tests, docs (<code>docs/people.md</code>), PR, CI, staging smoke test, production deploy and verification.</li>
+</ol>
+
+<h2>Verification</h2>
+<ul class="g">
+<li>Unit: field filtering, membership gate, photo validation, time-off and birthday windows, the start-date attribute from SCIM.</li>
+<li>Runtime: a non-member and a blocked user get 403; hidden fields never reach the JSON; photos are refused for non-members; the CSP stays <code>img-src 'none'</code> off the people pages.</li>
+<li>Staging: seed two members with a manager link, then check the directory, chart, status and photo through the deployed Worker; clean up.</li>
+</ul>
+<details><summary>Out of scope for this release</summary><ul class="g"><li>Calendar sync, Slack integration, kudos and the Pingboard-style "who's who" game.</li><li>HRIS adapters (they reuse the NATH-61 interface later).</li></ul></details>
+</div></body></html>
