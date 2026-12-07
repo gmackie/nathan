@@ -32,6 +32,8 @@ function setup({ realm = "" } = {}) {
   const run = (sql, ...params) => db.prepare(sql).run(...params);
   run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,0,0,\'admin\')', ADMIN, "Admin", "admin@example.test");
   run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (?,?,?,unixepoch()+3600,unixepoch(),unixepoch())', "s-admin", "session-token-admin", ADMIN);
+  // Better Auth seeds the admin MCP resource from src/auth/instance.ts.
+  run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (?,?,?,?)', "r-mcp", ORIGIN + "/mcp", "mcp", "0");
   const secrets = [], calls = [];
   let failCreate = false;
   const auth = {
@@ -45,6 +47,8 @@ function setup({ realm = "" } = {}) {
         secrets.push(secret);
         run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod","userId","createdAt") VALUES (?,?,?,?,?,0,?,?,?)',
           client_id, client_id, secret ? await hashClientSecret(secret) : null, body.client_name, JSON.stringify(body.redirect_uris), body.token_endpoint_auth_method, ADMIN, "0");
+        for (const resource of body.resources ?? [])
+          run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,?)', crypto.randomUUID(), client_id, resource, "0");
         return { client_id, client_secret: secret, client_name: body.client_name };
       }
     }
@@ -402,6 +406,24 @@ test("redirect changes and rotation on a live client disable it, revoke its gran
     ["succeeded", "succeeded_disabled_studio_enable_required", "succeeded_disabled_studio_enable_required"]);
 });
 
+test("NATH-68 review B1: a live client disabled over MCP is enabled again only in Studio, so disable, redirect, enable can't take it over", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo } = await makeKey({ keyDir });
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  // Onboarding: never enabled, so MCP may disable and enable it freely.
+  await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
+  await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  // Live now. Disable over MCP, then a redirect change on the disabled client, then enable: refused.
+  await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
+  const moved = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://attacker.example/cb"] });
+  assert.ok(moved);
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN), /Identity Studio/);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  // The built-in admin MCP client is never enabled over MCP either.
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, "nathan-mcp", false, ADMIN), /Identity Studio/);
+});
+
 test("a registration whose claim was taken over does not link or deliver its client", async () => {
   const t = setup();
   const { sealTo } = await sealKey();
@@ -437,4 +459,87 @@ test("deliver refuses a key directory that is a link or open to others", async (
   await chmod(open, 0o777);
   await makeKey({ keyDir: open });
   assert.equal((await stat(open)).mode & 0o777, 0o700, "group and world access are removed");
+});
+
+// ---- NATH-68: admin MCP clients (T3 Code) -------------------------------------------------------
+
+const T3 = "http://127.0.0.1:3773/oauth/mcp-client/callback";
+const RELAY = "https://desk.t3coderelay.example/oauth/mcp-client/callback";
+const adminMcpArgs = (over = {}) => ({ app: "t3", stage: "desktop", name: "T3 Code", purpose: "admin-mcp", redirectUris: [T3, RELAY],
+  confirm: "CONFIRM REGISTER ADMIN MCP t3/desktop", ...over });
+
+test("an admin MCP registration has its own confirm string", () => {
+  assert.equal(requiredConfirm("nathan_client_register", adminMcpArgs()), "CONFIRM REGISTER ADMIN MCP t3/desktop");
+  assert.equal(requiredConfirm("nathan_client_register", { app: "t3", stage: "desktop" }), "CONFIRM REGISTER t3/desktop");
+  const schema = WRITE_TOOLS.find(t => t.name === "nathan_client_register").inputSchema;
+  assert.deepEqual(schema.properties.purpose.enum, ["sign-in", "admin-mcp"]);
+});
+
+test("an admin MCP client is public, native, linked to /mcp only, scoped for the admin MCP, and Studio must enable it", async () => {
+  const t = setup();
+  const result = await registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs());
+  assert.equal(result.created, true);
+  assert.equal(result.purpose, "admin-mcp");
+  assert.equal(result.disabled, true);
+  assert.equal(result.handoff, undefined);
+  assert.equal(result.resource, ORIGIN + "/mcp");
+  const body = t.calls[0].body;
+  assert.equal(body.token_endpoint_auth_method, "none");
+  assert.equal(body.application_type, "native");
+  assert.equal(body.require_pkce, true);
+  assert.equal(body.skip_consent, false);
+  assert.deepEqual(body.grant_types, ["authorization_code", "refresh_token"]);
+  assert.deepEqual(body.resources, [ORIGIN + "/mcp"]);
+  assert.deepEqual(body.scope.split(" ").sort(), ["nathan:admin", "nathan:read", "offline_access", "openid"]);
+  assert.deepEqual(body.redirect_uris, [T3, RELAY]);
+  assert.deepEqual(t.rows("SELECT purpose, studio_enable_required FROM nathan_mcp_client_registrations"), [{ purpose: "admin-mcp", studio_enable_required: 1 }]);
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, result.clientId, false, ADMIN), /Identity Studio/);
+  assert.ok(t.rows("SELECT target FROM nathan_security_audit WHERE outcome='succeeded_disabled'")[0].target.includes("purpose=admin-mcp"));
+  // Its redirects remain manageable over MCP despite the /mcp link, with the same rules.
+  const updated = await updateRedirects(t.env, PRINCIPAL, { clientId: result.clientId, redirectUris: [T3] });
+  assert.deepEqual(updated.redirectUris, [T3]);
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId: result.clientId, redirectUris: ["http://127.0.0.1:3773/"] }), /callback path/);
+  // Retrying returns the client; the same key with the other purpose is refused.
+  assert.equal((await registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs())).created, false);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ purpose: undefined, clientType: "public", confirm: "x" })), /purpose admin-mcp/);
+  await deleteClient(t.env, PRINCIPAL, { clientId: result.clientId });
+  assert.equal(t.rows('SELECT COUNT(*) AS n FROM "oauthClientResource"')[0].n, 0);
+});
+
+test("admin MCP registrations refuse confidential clients, bare-origin, query, localhost and wildcard redirects", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ clientType: "confidential", sealTo })), /public/);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ sealTo })), /omit sealTo/);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ tokenEndpointAuthMethod: "client_secret_basic" })), /PKCE/);
+  for (const uri of ["http://127.0.0.1:3773/", "http://127.0.0.1:3773/cb?x=1", "http://localhost:3773/cb", "https://*.t3coderelay.example/cb", "https://id.example.test/cb"])
+    await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ redirectUris: [uri] })), Error, uri);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs({ purpose: "root" })), /purpose/);
+  assert.equal(t.calls.length, 0, "nothing was created");
+});
+
+test("a sign-in public loopback client is native; a sign-in client linked to /mcp is still Studio's", async () => {
+  const t = setup();
+  const result = await registerClient(t.env, t.auth, PRINCIPAL,
+    { app: "levelforge", stage: "mobile", name: "LevelForge app", clientType: "public", redirectUris: ["http://127.0.0.1:7777/cb"], confirm: "x" });
+  assert.equal(t.calls[0].body.application_type, "native");
+  assert.equal(t.calls[0].body.resources, undefined);
+  assert.equal(t.calls[0].body.scope, "openid profile email offline_access");
+  t.run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,?)', "l1", result.clientId, ORIGIN + "/mcp", "0");
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId: result.clientId, redirectUris: ["http://127.0.0.1:7777/cb2"] }), /Identity Studio/);
+});
+
+test("migration 0050 lets the seeded admin MCP resource keep offline_access, touching nothing else", async () => {
+  const { readFileSync } = await import("node:fs");
+  const t = setup();
+  const OLD = '["nathan:read","nathan:admin"]';
+  t.run('UPDATE "oauthResource" SET "allowedScopes"=? WHERE "identifier"=?', OLD, ORIGIN + "/mcp");
+  t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r2", "https://api.example.test/mcp", "x", '["nathan:api"]', "0");
+  t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r3", "https://api.example.test/other", "x", OLD, "0");
+  t.db.exec(readFileSync("migrations/0050_admin_mcp_offline_access.sql", "utf8"));
+  assert.deepEqual(t.rows('SELECT "identifier","allowedScopes" FROM "oauthResource" ORDER BY "identifier"'), [
+    { identifier: "https://api.example.test/mcp", allowedScopes: '["nathan:api"]' },
+    { identifier: "https://api.example.test/other", allowedScopes: OLD },
+    { identifier: ORIGIN + "/mcp", allowedScopes: '["nathan:read","nathan:admin","offline_access"]' }
+  ]);
 });

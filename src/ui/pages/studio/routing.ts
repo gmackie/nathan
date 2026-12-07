@@ -1,7 +1,7 @@
 /** Hash routes for the People workspace. Record IDs remain opaque and are encoded once. */
 export interface WorkspaceRoute { panel: string; id: string | null }
 
-const RECORD_PANELS = new Set(["people", "org", "groups"]);
+const RECORD_PANELS = new Set(["people", "org", "groups", "mcp-server"]);
 
 export function workspaceRoute(hash: string, panels: ReadonlySet<string>): WorkspaceRoute | null {
   const match = /^#\/([a-z-]{1,40})(?:\/([^/?#]+))?\/?$/.exec(hash);

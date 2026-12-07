@@ -73,6 +73,19 @@ export async function linkedResources(env: AuthEnv, clientId: string, requested:
 }
 
 /**
+ * Whether `code` is the live review code for this client and address. No audit and no account
+ * lookup: it reads only the review login row, and always hashes, so its timing does not depend on
+ * whether the address has an account. (Whether the row exists can differ by a few microseconds; that
+ * reveals at most that an address is a review address for the client, never eligibility.) Used before
+ * a flow is published, where only a caller that already holds a matching code may wait for publication.
+ */
+export async function reviewCodeMatches(env: AuthEnv, clientId: string, email: string, code: string) {
+  const row = await env.DB.prepare("SELECT code_hash FROM nathan_review_logins WHERE client_id=? AND email=? " +
+    "AND revoked_at IS NULL AND expires_at>unixepoch()").bind(clientId, email).first<{ code_hash: string }>();
+  return constantTimeEqual(await reviewCodeHash(clientId, email, code), row?.code_hash ?? ABSENT) && Boolean(row);
+}
+
+/**
  * Check a review code submitted on a hosted email flow. The flow's client comes only from its
  * issuer-signed OIDC query, already verified by the caller. Returns the subject on success.
  * Every refusal writes one audit row (no code, digest or address) and returns null; the caller

@@ -40,9 +40,10 @@ import { directoryPageSize, usersPage, type OpenInvite } from "../ui/pages/users
 import { signInPage, consentPage } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
 import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmClientsBatch } from "./domain-realm";
-import { browserOrigin, managementEmail, type AuthEnv, type ParentProof } from "./env";
+import { browserOrigin, managementEmail, mayUseAdminSurface, type AuthEnv, type ParentProof } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
+import { mcpServerCardResponse } from "./mcp-extras";
 import { pickupHandoff } from "./mcp-clients";
 import { ensureNathanMcpClient, firstPartyMcpClientEnabled, NATHAN_MCP_CLIENT_ID, AGENT_CALLBACK_PATH } from "./first-party-mcp-client";
 import { agentCallbackPage } from "./agent-callback";
@@ -102,6 +103,10 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (uiAsset) return uiAsset;
   // The hosted installer uploads inactive code before it creates a public route.
   if (env.NATHAN_INSTALL_ACTIVE === "false") return reject(503, "Installation not active");
+  if (url.pathname === "/mcp/server-card") {
+    if (!mayUseAdminSurface(env)) return reject(404, "MCP discovery unavailable");
+    return mcpServerCardResponse(request, env.NATHAN_ISSUER);
+  }
   if (url.pathname === "/.well-known/oauth-protected-resource" ||
       url.pathname === "/.well-known/oauth-protected-resource/mcp") {
     return protectedResourceMetadata(env);
@@ -130,25 +135,29 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === AGENT_CALLBACK_PATH) return agentCallbackPage(request);
   if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/.well-known/")) {
     if(isRawManagementEndpoint(url.pathname))return reject(404,"Management route unavailable; use the protected Identity Studio");
-    // NATH-59: the first-party admin MCP client (./first-party-mcp-client.ts).
+    // NATH-59 / NATH-68: admin MCP clients, i.e. the first-party nathan-mcp client
+    // (./first-party-mcp-client.ts) and every client linked to the <origin>/mcp resource (an MCP
+    // client such as T3 Code registered with nathan_client_register purpose admin-mcp, or Studio's
+    // "MCP administrator" kind).
     if (url.pathname === "/api/auth/oauth2/authorize") {
-      const named = url.searchParams.getAll("client_id").includes(NATHAN_MCP_CLIENT_ID) ||
-        (request.method === "POST" && (await request.clone().text().catch(() => "")).includes(NATHAN_MCP_CLIENT_ID));
-      if (named) {
+      const adminMcp = await adminMcpAuthorization(request, url, env);
+      if (adminMcp === "invalid") return reject(400, "Invalid client_id");
+      if (adminMcp) {
         // GET only: the prompt rule below reads the query, and Better Auth would read a POST's form body instead.
-        if (request.method !== "GET") return reject(400, "nathan-mcp authorizes by GET only");
-        if (!firstPartyMcpClientEnabled(env)) return reject(400, "The nathan-mcp client is turned off on this issuer");
+        if (request.method !== "GET") return reject(400, "Admin MCP clients authorize by GET only");
+        const firstParty = adminMcp.includes(NATHAN_MCP_CLIENT_ID);
+        if (firstParty && !firstPartyMcpClientEnabled(env)) return reject(400, "The nathan-mcp client is turned off on this issuer");
         // An admin-scoped client always shows the consent screen. Better Auth would otherwise reuse a
         // remembered consent, and prompt=none could then mint an administrator code without the owner
         // seeing it. Stored consents for it are also dropped, so no resume path can find one.
         const prompts = (url.searchParams.get("prompt") ?? "").split(" ").filter(Boolean);
-        if (prompts.includes("none")) return reject(400, "nathan-mcp requires interactive consent");
-        await env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(NATHAN_MCP_CLIENT_ID).run();
+        if (prompts.includes("none")) return reject(400, "Admin MCP clients require interactive consent");
+        await env.DB.batch(adminMcp.map(id => env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(id)));
         if (!prompts.includes("consent")) {
           url.searchParams.set("prompt", [...prompts, "consent"].join(" "));
           return Response.redirect(url.href, 302);
         }
-        await ensureNathanMcpClient(env, auth);
+        if (firstParty) await ensureNathanMcpClient(env, auth);
       }
     }
     const samlGate=await samlProtocolGate(request,env,url);
@@ -739,6 +748,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
+    env.DB.prepare("DELETE FROM nathan_email_flow_requests WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
   ]);
   await pruneRbacChanges(env);
@@ -895,4 +905,35 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
     if (!scope.ok || this.env.NATHAN_INSTALL_ACTIVE === "false" || !input || typeof input.token !== "string" || typeof input.resource !== "string") return { active: false };
     return mcpGrantStatus(this.env, createAuth(this.env, await loadSocialCredentials(this.env)), input.token, input.resource, scope.app);
   }
+}
+
+/**
+ * NATH-68: the admin MCP client IDs an /oauth2/authorize request names, or null. A client counts
+ * when it is nathan-mcp or is linked to the <origin>/mcp resource (Better Auth issues /mcp tokens only
+ * to linked clients). A POST is read as a form and as JSON, and a body that merely mentions
+ * nathan-mcp counts, so the GET-only rule cannot be sidestepped by encoding.
+ */
+async function adminMcpAuthorization(request: Request, url: URL, env: AuthEnv): Promise<string[] | "invalid" | null> {
+  const ids = new Set(url.searchParams.getAll("client_id"));
+  let mentionsFirstParty = false;
+  if (request.method !== "GET") {
+    const text = (await request.clone().text().catch(() => "")).slice(0, 65536);
+    mentionsFirstParty = text.includes(NATHAN_MCP_CLIENT_ID);
+    for (const id of new URLSearchParams(text).getAll("client_id")) ids.add(id);
+    try {
+      const json = JSON.parse(text);
+      if (typeof json?.client_id === "string") ids.add(json.client_id);
+    } catch { /* not JSON */ }
+  }
+  if (mentionsFirstParty) ids.add(NATHAN_MCP_CLIENT_ID);
+  const named = [...ids].filter(Boolean);
+  if (!named.length) return null;
+  // Better Auth reads one client_id; more than a few, or an oversized one, is not a real request.
+  if (named.length > 5 || named.some(id => id.length > 200)) return "invalid";
+  const resource = new URL(env.NATHAN_ISSUER).origin + "/mcp";
+  const linked = await env.DB.prepare('SELECT DISTINCT "clientId" AS id FROM "oauthClientResource" WHERE "resourceId"=? AND "clientId" IN (' +
+    named.map(() => "?").join(",") + ")").bind(resource, ...named).all<{ id: string }>();
+  const found = new Set((linked.results ?? []).map(r => r.id));
+  if (named.includes(NATHAN_MCP_CLIENT_ID)) found.add(NATHAN_MCP_CLIENT_ID);
+  return found.size ? [...found] : null;
 }

@@ -40,6 +40,7 @@ import { ChildConsent } from "./panels/ChildConsent.tsx";
 import { Fleet } from "./panels/Fleet.tsx";
 import { Domains } from "./panels/Domains.tsx";
 import { Mcp } from "./panels/Mcp.tsx";
+import { McpServer } from "./panels/McpServer.tsx";
 import { Overview } from "./panels/Overview.tsx";
 import { Admission, Audit, DirectorySettings } from "./panels/People.tsx";
 import { Groups } from "./panels/Groups.tsx";
@@ -91,7 +92,8 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
     { id: "roles", label: "Roles and access", icon: ic(ShieldCheck), render: () => <Roles /> },
     { id: "domains", label: "Protected apps and domains", icon: ic(Globe), render: () => <Domains /> },
     { id: "tokens", label: "Access tokens", icon: ic(Ticket), render: () => <Tokens /> },
-    { id: "mcp", label: "MCP servers", icon: ic(Plug), render: () => <Mcp /> }
+    { id: "mcp-server", label: "MCP workspace", icon: ic(Plug), render: p => <McpServer tabId={p.recordId} /> },
+    { id: "mcp", label: "Remote MCP servers", icon: ic(Plug), render: () => <Mcp /> }
   ] },
   { group: "Connections", panels: [
     { id: "providers", label: "Social providers", icon: ic(SignIn), render: () => <Providers /> },

@@ -59,6 +59,21 @@ const cssBytes = Buffer.from(css);
 const cssFile = "nathan-" + shortHash(cssBytes) + ".css";
 await writeFile(join(outDir, cssFile), cssBytes);
 
+// A self-contained MCP App uses the same stock Kumo CSS and components, with no remote assets.
+// It is an MCP resource, not a public route or an authenticated browser session.
+const app = await build({ absWorkingDir: root, entryPoints: [join(root, "src/ui/mcp-app.tsx")],
+  bundle: true, write: false, format: "iife", platform: "browser", target: ["es2022"], jsx: "automatic",
+  minify: true, legalComments: "eof", metafile: true, define: { "process.env.NODE_ENV": "\"production\"" },
+  logLevel: "warning", logOverride: { "module-level-directive": "silent" } });
+if (Object.keys(app.metafile.inputs).some(p => FORBIDDEN.test(p))) throw Error("MCP App bundles a forbidden UI dependency");
+const appCss = ".nathan-mcp-app{padding:16px;display:grid;gap:16px;min-width:0}.nathan-mcp-app-heading{display:flex;gap:16px;justify-content:space-between;flex-wrap:wrap}.nathan-mcp-app-card{padding:16px;display:grid;gap:8px}.nathan-mcp-app-people{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px}.nathan-mcp-app pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:400px;overflow:auto}.nathan-mcp-app h1{font-size:1.25rem;font-weight:600}.nathan-mcp-app h2{font-size:1rem;font-weight:600}";
+const appDocument = '<!doctype html><html lang="en" data-theme="nathan" data-mode="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="nathan-review-origin" content=""><title>Nathan People review</title><style>' +
+  (css + appCss).replace(/<\/style/gi, "<\\/style") + '</style></head><body><div id="app"></div><script>' +
+  app.outputFiles[0].text.replace(/<\/script/gi, "<\\/script") + '</script></body></html>';
+if (Buffer.byteLength(appDocument) > 1_000_000) throw Error("MCP App exceeds the bounded resource size");
+await mkdir(dirname(manifestPath), { recursive: true });
+await writeFile(join(dirname(manifestPath), "mcp-app.json"), JSON.stringify(appDocument) + "\n");
+
 // ---- Islands ---------------------------------------------------------------------------------
 const { ISLAND_IDS } = await import(pathToFileURL(join(root, "src/ui/island-ids.ts")).href);
 const entries = (await readdir(islandsDir)).filter(f => /\.(ts|tsx)$/.test(f) && !f.endsWith(".d.ts")).sort();

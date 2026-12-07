@@ -12,6 +12,8 @@ const PARENT = "io.classcheck.parent:/oauth", DRIVER = "io.classcheck.driver:/oa
 const secret = randomKey() + randomKey();
 const messages = [], inbox = new EventEmitter();
 let mf, db, admin, parent, driver, web, sequence = 0;
+/** While set, the mail provider answers only once this promise resolves (publication stays pending). */
+let hold = null;
 const sql = (s, ...p) => db.prepare(s).bind(...p).run();
 const one = (s, ...p) => db.prepare(s).bind(...p).first();
 const all = async (s, ...p) => (await db.prepare(s).bind(...p).all()).results;
@@ -60,7 +62,7 @@ function authorization(client, redirect, scope = "openid email", resource = RESO
 }
 /** Start a hosted OIDC sign-in for the client and request the email code; returns the flow.
  * An ineligible address gets the same neutral reply and a published challenge but no mail. */
-async function begin(client, redirect, email, { expectMail = true, scope, resource } = {}) {
+async function begin(client, redirect, email, { expectMail = true, scope, resource, wait = true } = {}) {
   const flow = authorization(client, redirect, scope, resource);
   // Each simulated browser gets its own address, so Better Auth's per-IP limit (100 a minute) never
   // throttles this file's many flows.
@@ -77,6 +79,7 @@ async function begin(client, redirect, email, { expectMail = true, scope, resour
   assert.equal(requested.status, 202);
   const browser = cookie(requested, "__Host-nathan-email");
   const { flowId } = await requested.json();
+  if (!wait) return { ...flow, client, redirect, browser, flowId, emailed: null };
   await published(email, published0 + 1);
   const emailed = expectMail ? await mailCount(email, sent + 1) : null;
   if (!expectMail) assert.equal(mailed(email).length, sent);
@@ -118,6 +121,7 @@ before(async () => {
     outboundService: async req => {
       assert.equal(req.url, "https://api.resend.com/emails");
       const mail = await req.json();
+      await hold;
       messages.push(mail);
       inbox.emit(mail.to[0]);
       return Response.json({ id: crypto.randomUUID() });
@@ -175,6 +179,48 @@ test("a review code completes the native client's hosted sign-in and resumes OID
   for (const row of await all("SELECT actor,target,outcome FROM nathan_security_audit WHERE action LIKE 'review%'")) {
     assert.ok(!JSON.stringify(row).includes(code));
     assert.ok(!JSON.stringify(row).includes(email));
+  }
+});
+
+test("a review code submitted before its flow is published still signs in (the code is known before the mail)", async () => {
+  const email = "fast-review@review.test", code = newCode();
+  const subject = await reviewer(email);
+  await reviewLogin(parent.client_id, email, code);
+  const refused = async () => (await audits("review_code_sign_in", "refused_ineligible")).length;
+  const before = await refused();
+  // A first request whose reservation has no subject yet, then a second browser whose new flow
+  // id does not exist until publication replaces the first row: both refused before the fix.
+  for (const round of [1, 2]) {
+    let release;
+    hold = new Promise(resolve => { release = resolve; });
+    const flow = await begin(parent, PARENT, email, { wait: false });
+    assert.equal(await delivered(email), round - 1, "publication is still pending");
+    const pending = submit(flow, code);
+    setTimeout(release, 400);
+    const { id } = await tokensFor(flow, await pending);
+    hold = null;
+    assert.equal(id.sub, subject);
+  }
+  assert.equal(await refused(), before);
+});
+
+test("before publication, only a matching review code waits: other codes are refused at once, whatever the account", async () => {
+  const eligible = "eager-eligible@review.test", unknown = "eager-unknown@review.test", code = newCode();
+  await reviewer(eligible);
+  await reviewLogin(parent.client_id, eligible, code);
+  for (const [email, guess] of [[eligible, newCode()], [unknown, newCode()], [unknown, code]]) {
+    let release;
+    hold = new Promise(resolve => { release = resolve; });
+    const published0 = await delivered(email);
+    const flow = await begin(parent, PARENT, email, { wait: false, expectMail: email === eligible });
+    const started = Date.now();
+    const response = await submit(flow, guess);
+    const elapsed = Date.now() - started;
+    release();
+    hold = null;
+    await refusedLike(response);
+    assert.ok(elapsed < 1500, email + " waited " + elapsed + " ms for a code that does not match");
+    await published(email, published0 + 1);
   }
 });
 
