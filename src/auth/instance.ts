@@ -21,7 +21,7 @@ import { managementPasskeyEndpoint } from "./management-passkey";
 import { managementTotpEndpoint } from "./management-totp";
 import { nathanUpstreamPlugin } from "./nathan-upstream.mjs";
 import { supersedeUnprovenAccount } from "./admission-policy.mjs";
-import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
+import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, guardRefreshGrantAge, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE];
@@ -122,6 +122,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
         await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
+        // NATH-71: a grant ends 90 days after consent, checked before any replay can be answered.
+        await guardRefreshGrantAge(env, ctx);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
         await guardRefreshReplay(env, ctx);
         // A session completed with an App Review code is bound to its one native client's OIDC flow.
@@ -304,6 +306,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         // a rotated refresh token presented again within 60 s gets the rotation's cached response (the
         // same access and refresh token) instead of invalid_grant and family revocation. The replay
         // skips the claim extension, so guardRefreshReplay applies Nathan's token policy before it.
+        // NATH-71: rotations slide, but guardRefreshGrantAge ends the grant 90 days after consent.
         refreshTokenExpiresIn: 30 * 24 * 60 * 60,
         refreshTokenReuseInterval: 60,
         // NATH-15: principal_kind, the roles hint and passkey evidence claims (docs/gatekeeper.md).

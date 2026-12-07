@@ -458,6 +458,48 @@ test("NATH-56: a refresh replayed within 60 seconds returns the rotation's token
   assert.equal(signedOut.body.error, "invalid_grant");
 });
 
+test("NATH-71: a grant ends 90 days after consent, however often it refreshes and even inside the reuse grace", async () => {
+  const DAY = 24 * 3600_000;
+  const hash = token => createHash("sha256").update(token).digest("base64url");
+  const chainOf = async token => (await db.prepare('SELECT "authorizationCodeId" AS code FROM "oauthRefreshToken" WHERE "token"=?').bind(hash(token)).first()).code;
+  const backdate = (code, days) => sql('UPDATE "oauthRefreshToken" SET "createdAt"=? WHERE "authorizationCodeId"=? AND "createdAt"=(SELECT min("createdAt") FROM "oauthRefreshToken" WHERE "authorizationCodeId"=?)',
+    new Date(Date.now() - days * DAY).toISOString(), code, code);
+  const rows = code => count('SELECT count(*) AS n FROM "oauthRefreshToken" WHERE "authorizationCodeId"=?', code);
+  // Agent clients' refresh outlives the browser session, so only the cap can end their grant.
+  const options = { client: agentWeb };
+  const signedIn = await session("u-alice");
+  const first = await authorizationCode(signedIn, { ...options, scope: "openid offline_access" });
+  const code = await chainOf(first.refresh_token);
+  assert.ok(code, "the grant's refresh tokens carry their authorization code");
+
+  // Consent 89 days ago, with the sign-in session much older: the grant still refreshes.
+  const rotated = await refresh(first.refresh_token, options);
+  assert.equal(rotated.status, 200, JSON.stringify(rotated.body));
+  await backdate(code, 89);
+  const inside = await refresh(rotated.body.refresh_token, options);
+  assert.equal(inside.status, 200, "inside 90 days: " + JSON.stringify(inside.body));
+
+  // A replay of the rotation inside Better Auth's 60-second grace is refused once the grant is past 90 days.
+  await backdate(code, 91);
+  const replayed = await refresh(rotated.body.refresh_token, options);
+  assert.equal(replayed.status, 400, JSON.stringify(replayed.body));
+  assert.equal(replayed.body.error, "invalid_grant");
+  assert.equal(replayed.body.access_token, undefined, "no cached tokens past the cap");
+  // The whole chain is gone, so neither the newest token nor any older one refreshes.
+  assert.equal(await rows(code), 0);
+  assert.equal(await count('SELECT count(*) AS n FROM "oauthAccessToken" WHERE "authorizationCodeId"=?', code), 0);
+  for (const token of [inside.body.refresh_token, first.refresh_token]) {
+    const late = await refresh(token, options);
+    assert.equal(late.status, 400, JSON.stringify(late.body));
+    assert.equal(late.body.error, "invalid_grant");
+  }
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='oauth_grant_max_age' AND target=?", agentWeb.client_id), 1);
+
+  // A new consent starts a new grant.
+  const again = await authorizationCode(await session("u-alice"), { ...options, scope: "openid offline_access" });
+  assert.equal((await refresh(again.refresh_token, options)).status, 200);
+});
+
 test("nathan:api is never delegated by a user through a client not marked agent", async () => {
   // Asked for explicitly, or implied by an omitted scope (Better Auth's default is every scope).
   for (const scope of ["openid nathan:api", null]) {
