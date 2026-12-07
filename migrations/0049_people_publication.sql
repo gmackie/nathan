@@ -30,12 +30,15 @@ CREATE TABLE nathan_people_command_guards (
   id TEXT PRIMARY KEY NOT NULL,
   valid INTEGER NOT NULL CHECK(valid=1)
 );
+-- The feed names a subject only once it has been published: an unpublished insert stays out of it.
 CREATE TRIGGER nathan_people_insert AFTER INSERT ON nathan_people_publications
+  WHEN NEW.published=1
 BEGIN
   INSERT INTO nathan_people_changes(kind,subject,revision,operation)
     VALUES(NEW.kind,NEW.subject,NEW.revision,CASE NEW.published WHEN 1 THEN 'upsert' ELSE 'delete' END);
 END;
 CREATE TRIGGER nathan_people_update AFTER UPDATE ON nathan_people_publications
+  WHEN NEW.published=1 OR OLD.published=1
 BEGIN
   INSERT INTO nathan_people_changes(kind,subject,revision,operation)
     VALUES(NEW.kind,NEW.subject,NEW.revision,CASE NEW.published WHEN 1 THEN 'upsert' ELSE 'delete' END);

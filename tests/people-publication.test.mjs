@@ -87,3 +87,14 @@ test('People scope and audience stay separate from privileged directory; revocat
   const multipleAudiences=await new SignJWT({sub:'client-1',client_id:'client-1',scope:'nathan:people.read'}).setProtectedHeader({alg:'ES256',kid:'people-test',typ:'at+jwt'}).setIssuer('https://id.test/api/auth').setAudience(['https://id.test/people','https://id.test/directory']).setExpirationTime('2m').sign(pair.privateKey);
   assert.equal(await check(multipleAudiences),null,'a matching audience among additional resources is not the exact People audience');
 });
+test('the change feed names a subject only after it has been published',()=>{
+  const db=database();
+  const insert=db.prepare("INSERT INTO nathan_people_publications(kind,subject,revision,published,profile_json,updated_by) VALUES('person',?,1,?,'{}','admin-1')");
+  insert.run('person-1',0);
+  db.prepare("UPDATE nathan_people_publications SET revision=2 WHERE subject='person-1'").run();
+  assert.equal(db.prepare('SELECT count(*) AS n FROM nathan_people_changes').get().n,0,'never-published rows stay out of the feed');
+  db.prepare("UPDATE nathan_people_publications SET published=1,revision=3 WHERE subject='person-1'").run();
+  db.prepare("UPDATE nathan_people_publications SET published=0,revision=4 WHERE subject='person-1'").run();
+  assert.deepEqual(db.prepare('SELECT operation FROM nathan_people_changes ORDER BY rowid').all().map(r=>r.operation),['upsert','delete']);
+  db.close();
+});

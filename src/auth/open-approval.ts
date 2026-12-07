@@ -168,17 +168,27 @@ function cachedRequest(stored: StoredRequest | null): ApprovalRequest | null {
   catch { return null; }
 }
 
-async function labels(env: AuthEnv, request: ApprovalRequest): Promise<Record<string, { name: string; email?: string }>> {
-  const ids = [...new Set([request.requesterId, request.snapshot.primaryOwnerId, ...request.snapshot.adds, ...request.snapshot.removes,
-    ...request.history.flatMap(event => event.actorId ? [event.actorId] : [])])];
+/** Labels the people a reviewer sees first. Emails go to the primary owner and administrators only. */
+const LABELLED_MEMBERS = 200;
+async function labels(env: AuthEnv, actor: ApprovalBrowserActor, request: ApprovalRequest): Promise<Record<string, { name: string; email?: string }>> {
+  const withEmail = actor.admin || actor.userId === request.snapshot.primaryOwnerId;
+  const ids = [...new Set([request.requesterId, request.snapshot.primaryOwnerId, ...request.snapshot.adds.slice(0, LABELLED_MEMBERS),
+    ...request.snapshot.removes.slice(0, LABELLED_MEMBERS), ...request.history.flatMap(event => event.actorId ? [event.actorId] : [])])];
   const people: Record<string, { name: string; email?: string }> = Object.create(null);
-  for (let offset = 0; offset < ids.length; offset += 90) {
-    const chunk = ids.slice(offset, offset + 90);
-    const result = await env.DB.prepare(`SELECT id,substr(name,1,200) AS name,CASE WHEN length(email)<=254 THEN email ELSE NULL END AS email FROM "user" WHERE id IN (${chunk.map(() => "?").join(",")})`)
-      .bind(...chunk).all<{ id: string; name: string; email: string | null }>();
-    for (const row of result.results) people[row.id] = { name: row.name, ...(row.email ? { email: row.email } : {}) };
-  }
+  const chunks: string[][] = [];
+  for (let offset = 0; offset < ids.length; offset += 90) chunks.push(ids.slice(offset, offset + 90));
+  const results = chunks.length ? await env.DB.batch(chunks.map(chunk =>
+    env.DB.prepare(`SELECT id,substr(name,1,200) AS name,CASE WHEN length(email)<=254 THEN email ELSE NULL END AS email FROM "user" WHERE id IN (${chunk.map(() => "?").join(",")})`)
+      .bind(...chunk))) : [];
+  for (const result of results) for (const row of result.results as { id: string; name: string; email: string | null }[])
+    people[row.id] = { name: row.name, ...(withEmail && row.email ? { email: row.email } : {}) };
   return people;
+}
+
+/** The browser never receives the execution permit or the decider's session reference. */
+function browserRequest(request: ApprovalRequest): ApprovalRequest {
+  const { permit: _permit, decision, ...rest } = request;
+  return { ...rest, ...(decision ? { decision: { ...decision, assurance: { ...decision.assurance, sessionRef: "redacted" } } } : {}) };
 }
 
 async function view(env: AuthEnv, actor: ApprovalBrowserActor, groupId: string, stored: StoredRequest | null, request: ApprovalRequest | null,
@@ -206,7 +216,7 @@ async function view(env: AuthEnv, actor: ApprovalBrowserActor, groupId: string, 
     : "The primary owner is part of the held change. Assign an independent primary owner before requesting approval.";
   if (stored?.closed_at && !message) message = "Nathan closed this source request. Its history is available; a new change needs a fresh review.";
   return { enabled: configuration.enabled, required: configuration.required, available, ...(message || configuration.message ? { message: message ?? configuration.message } : {}),
-    request, can, ...(request ? { people: await labels(env, request) } : {}),
+    request: request ? browserRequest(request) : null, can, ...(request ? { people: await labels(env, actor, request) } : {}),
     ...(receipt ? { receipt: { id: receipt.permit_id, acceptedAt: receipt.created_at, membershipVerified: false as const } } : {}) };
 }
 
