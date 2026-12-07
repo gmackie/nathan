@@ -56,7 +56,7 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
   assert.equal(response.headers.get("x-frame-options"), "DENY");
   assert.doesNotMatch(html, /\sstyle=/i, "no style= attribute anywhere");
   assert.doesNotMatch(html, /\son[a-z]+=/i, "no inline event handlers");
-  assert.match(html, /<title>Identity Studio · Nathan<\/title>/);
+  assert.match(html, /<title>People &amp; identity · Nathan<\/title>/);
 
   const all = tags(html);
   const scripts = all.filter(t => t.name === "script");
@@ -91,7 +91,23 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
     assert.equal(childHtml.includes(link), p.id !== "fleet", "child Studio: " + p.id);
   }
   assert.ok(all.some(t => t.name === "a" && t.attrs.href === "/studio/users"), "the dashboard links to user management");
-  assert.match(html, /Overview/);
+  assert.match(html, /People directory/);
+  assert.match(html, /Nathan/);
+  assert.match(html, /People &amp; identity/);
+});
+
+test("member surfaces use the public issuer when Studio is on a separate management host", async () => {
+  const managementOrigin = "https://admin.example.com";
+  const issuerOrigin = "https://id.example.com";
+  const html = await ui.studioPage("admin@example.com", issuerOrigin).text();
+  const hrefs = tags(html).filter(t => t.name === "a").map(t => t.attrs.href);
+  for (const path of ["/people", "/groups"]) {
+    const href = hrefs.find(value => value === issuerOrigin + path);
+    assert.ok(href, "public member surface: " + path);
+    assert.equal(new URL(href, managementOrigin).origin, issuerOrigin);
+    assert.ok(!hrefs.includes(path), "does not navigate to the management-only host");
+  }
+  assert.ok(hrefs.includes("/studio/users"), "account administration remains on the management host");
 });
 
 test("the administrator's email is escaped in the markup and in the island props", async () => {
@@ -111,14 +127,28 @@ test("ClassCheck discloses customer access changes before confirming an administ
 test("hash routing follows only known panels", () => {
   assert.equal(ui.panelFromHash("#/scim"), "scim");
   assert.equal(ui.panelFromHash("#/saml-idp"), "saml-idp");
+  assert.equal(ui.panelFromHash("#/people-directory"), "people-directory");
   assert.equal(ui.panelFromHash("#/nope"), null);
   assert.equal(ui.panelFromHash("#adm-mode"), null, "in-page anchors keep the current panel");
   assert.equal(ui.panelFromHash("#/../../x"), null);
   const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
   assert.equal(new Set(ids).size, ids.length);
   // Today's Studio areas all have a panel.
-  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "users", "admission",
+  for (const id of ["overview", "admins", "audit", "applications", "roles", "domains", "tokens", "mcp", "people", "org", "sources", "people-directory", "admission",
     "providers", "sso", "saml", "saml-idp", "scim"]) assert.ok(ids.includes(id), id);
+});
+
+test("People bookmarks preserve opaque record IDs and retain the legacy users route", () => {
+  const panels = new Set(ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id)));
+  assert.equal(ui.panelFromHash("#/users"), "people");
+  assert.deepEqual(ui.workspaceRoute("#/users/a%2Fb%40example.test", panels), { panel: "people", id: "a/b@example.test" });
+  assert.deepEqual(ui.workspaceRoute("#/org/u-alice", panels), { panel: "org", id: "u-alice" });
+  assert.deepEqual(ui.workspaceRoute("#/groups/core-team", panels), { panel: "groups", id: "core-team" });
+  for (const hash of ["#/people/%", "#/people/%00x", "#/people/..", "#/scim/secret", "#/people/a/b", "#/nope/id"])
+    assert.equal(ui.workspaceRoute(hash, panels), null, hash);
+  assert.equal(ui.STUDIO_NAV[0].group, "People");
+  assert.equal(ui.STUDIO_NAV[0].panels[0].id, "people");
+  assert.deepEqual(ui.STUDIO_NAV[0].panels.slice(0, 4).map(p => p.id), ["people", "org", "groups", "sources"]);
 });
 
 // ---- The SPA's API use and secret handling -------------------------------------------------------

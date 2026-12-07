@@ -43,14 +43,25 @@ test("every /people view renders under renderPage with one island and same-origi
   }
 });
 
-test("Studio has a People directory panel whose confirmation sends the service's phrase", () => {
+test("Studio keeps the administrator directory and employee settings with the service's confirmation", () => {
   const people = ui.STUDIO_NAV.find(g => g.group === "People");
-  assert.ok(people.panels.some(p => p.id === "people-directory" && p.label === "People directory"));
+  assert.ok(people.panels.some(p => p.id === "people" && p.label === "People directory"));
+  const instance = ui.STUDIO_NAV.find(g => g.group === "Instance");
+  assert.ok(instance.panels.some(p => p.id === "people-directory" && p.label === "Employee directory settings"));
+  const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
+  assert.equal(new Set(ids).size, ids.length, "merged navigation has no ambiguous panel IDs");
   const c = ui.confirmations.peopleDirectory.settings(true, "everyone", ["email"]);
   assert.equal(c.phrase, "CONFIRM PEOPLE SETTINGS");
   assert.equal(c.destructive, true, "widening to everyone or showing email is flagged");
   assert.match(c.question, /EVERY active account/);
   assert.equal(ui.confirmations.peopleDirectory.settings(true, "directory", ["bio"]).destructive, false);
+});
+
+test("member directory and administrator People layouts do not share surface-specific selectors", () => {
+  const classes = file => new Set([...readFileSync(file, "utf8").matchAll(/\.(nathan-(?:people|person|org)-[a-z0-9-]+)/g)].map(m => m[1]));
+  const member = classes("src/ui/layout.css");
+  const workspace = classes("src/ui/people.css");
+  assert.deepEqual([...workspace].filter(name => member.has(name)), [], "shared global selectors would cross-style both directory surfaces");
 });
 
 test("client helpers: dates, initials, tenure, photo URLs", () => {

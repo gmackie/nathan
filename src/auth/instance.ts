@@ -24,7 +24,7 @@ import { supersedeUnprovenAccount } from "./admission-policy.mjs";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
-const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", API_SCOPE];
+const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE];
 import {ssoPluginOptions} from "./saml-policy.mjs";
 import { nathanDatabaseHooks } from "./database-hooks";
 import { enrollmentCodeRefusal, enrollmentGuardedD1 } from "./enrollment-code-guard";
@@ -310,12 +310,18 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         extensions: [nathanAccessTokenExtension(env)],
         resources: [{
           identifier: issuer.origin + "/mcp",
-          allowedScopes: ["nathan:read", "nathan:admin"],
+          // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
+          // /mcp keeps it and rotates (migration 0050 updates deployments seeded before this).
+          allowedScopes: ["nathan:read", "nathan:admin", "offline_access"],
           accessTokenTtl: 300
         }, {
           // NATH-13: Gatekeeper's directory reads (client-credentials machine clients only).
           identifier: issuer.origin + "/directory",
           allowedScopes: ["nathan:directory.read"],
+          accessTokenTtl: 300
+        }, {
+          identifier: issuer.origin + "/people",
+          allowedScopes: ["nathan:people.read"],
           accessTokenTtl: 300
         }],
         scopeExpirations: {"nathan:read":"15m","nathan:admin":"5m"},

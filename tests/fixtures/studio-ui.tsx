@@ -7,5 +7,6 @@ export { StudioApp, STUDIO_NAV, panelFromHash } from "../../src/ui/pages/studio/
 export { carriesSecret, when } from "../../src/ui/pages/studio/kit.tsx";
 export * as confirmations from "../../src/ui/pages/studio/confirmations.ts";
 export { STUDIO_API } from "../../src/ui/pages/studio/api.ts";
+export { workspaceRoute } from "../../src/ui/pages/studio/routing.ts";
 export { UI_MANIFEST } from "../../src/ui/manifest.ts";
 export { rewriteTags } from "../../src/ui/csp-styles.ts";

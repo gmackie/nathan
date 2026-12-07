@@ -4,6 +4,12 @@
 
 Nathan is an independent, developer-first open-source blueprint built on [Better Auth](https://www.better-auth.com/) and [Cloudflare Workers](https://developers.cloudflare.com/workers/). It is not affiliated with or endorsed by Cloudflare. It aims to make protecting an application a guided workflow: discover your Cloudflare account and hostnames, configure identity providers and MFA, register OIDC clients, create a private application gateway, then deploy and verify.
 
+**People is Nathan's management UI.** The authenticated `/studio` workspace opens with the People directory, profiles, reporting relationships, group cards, and directory sources. Identity, access, application, and provider administration remain in the same workspace. The group-owner portal at `/groups` uses the same group experience with its existing restricted permissions. These screens read Nathan's live database; they do not load the prototype's fictional company or browser-local identity edits. See [People workspace](docs/people-workspace.md) for routes, data authority, and verification boundaries.
+
+**Open Approval can govern held group changes.** For explicitly configured groups, People shows the durable approval request and history, requires a distinct primary-owner decision, and applies it through Nathan's guarded native transaction. The integration is disabled by default and uses a private service binding. See [People and Open Approval](docs/open-approval.md) for setup, authority, and recovery semantics.
+
+Employees use [`/people`](docs/people.md) for the member directory, profiles, organization, availability and celebrations. Administrators configure that directory from **Instance → Employee directory settings** in Studio. Downstream applications can read a separately reviewed, explicitly published profile through the [Published People API](docs/enterprise-people-api.md); this API does not expose private HR fields or grant application access. The [People integration notes](docs/people-integration.md) explain how these surfaces preserve the existing feature work and their distinct permissions.
+
 The static Cloudflare Pages marketing site is in [`site/`](site/README.md). Run `npm run build:site` to generate `dist/site/`, or `npm run verify:site` to check the page, public cost report and selectable cost scenarios. This site build is separate from the authentication Workers.
 
 > [!WARNING]

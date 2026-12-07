@@ -13,6 +13,12 @@ export interface AuthEnv {
     proveInvitation(input: unknown): Promise<ParentProof | null>;
   };
   DB: D1Database;
+  /** Disabled by default. An explicit group allowlist is required on both sides of the private bridge. */
+  NATHAN_OPEN_APPROVAL_ENABLED?: string;
+  NATHAN_OPEN_APPROVAL_TENANT?: string;
+  NATHAN_OPEN_APPROVAL_GROUPS?: string;
+  NATHAN_OPEN_APPROVAL_SECRET?: string;
+  OPEN_APPROVAL?: { fetch(request: Request): Promise<Response> };
   SCIM_DIRECTORY?: DurableObjectNamespace;
   /** NATH-11: SCIM requests per minute per connection (default 600). */
   NATHAN_SCIM_RATE_LIMIT?: string;
@@ -20,6 +26,9 @@ export interface AuthEnv {
   /** Dedicated application's ID, pinned separately in its service bindings. */
   NATHAN_APP_ID?: string;
   NATHAN_MCP_WRITE_ENABLED?: string;
+  /** Opt-in Beta MCP extensions; absent or any value other than "true" leaves them disabled. */
+  NATHAN_MCP_TASKS_ENABLED?: string;
+  NATHAN_MCP_EVENTS_ENABLED?: string;
   /** NATH-59: "false" turns off the built-in nathan-mcp client on this issuer (default on). */
   NATHAN_MCP_FIRST_PARTY_CLIENT?: string;
   BETTER_AUTH_SECRET: string;

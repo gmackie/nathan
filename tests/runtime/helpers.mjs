@@ -186,8 +186,21 @@ export async function nathanUserToken(fetcher, { issuer, cookie, clientId, redir
     response_type: "code", client_id: clientId, redirect_uri: redirectUri, scope, state: randomKey(),
     code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource
   });
-  const authorize = await fetcher.fetch(issuer + "/oauth2/authorize?" + query, { redirect: "manual", headers: { Cookie: cookie } });
-  const location = authorize.headers.get("Location") ?? (authorize.status === 200 ? (await authorize.json()).url : null);
+  let authorize = await fetcher.fetch(issuer + "/oauth2/authorize?" + query, { redirect: "manual", headers: { Cookie: cookie } });
+  let location = authorize.headers.get("Location") ?? (authorize.status === 200 ? (await authorize.json()).url : null);
+  // NATH-68: clients linked to the admin MCP resource always get prompt=consent and the consent screen.
+  const origin = new URL(issuer).origin;
+  if (location && new URL(location, origin).pathname === "/api/auth/oauth2/authorize") {
+    authorize = await fetcher.fetch(new URL(location, origin).href, { redirect: "manual", headers: { Cookie: cookie } });
+    location = authorize.headers.get("Location") ?? (authorize.status === 200 ? (await authorize.json()).url : null);
+  }
+  if (location && new URL(location, origin).pathname === "/consent") {
+    const { signedOAuthQuery } = await import("../../src/auth/oauth-query.mjs");
+    const accepted = await fetcher.fetch(issuer + "/oauth2/consent", { method: "POST", redirect: "manual",
+      headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(new URL(location, origin).search) }) });
+    location = accepted.status === 200 ? (await accepted.json()).url : null;
+  }
   const code = location && new URL(location).searchParams.get("code");
   if (!code) throw Error("Nathan did not issue an authorization code: " + authorize.status);
   const headers = { "Content-Type": "application/x-www-form-urlencoded" };

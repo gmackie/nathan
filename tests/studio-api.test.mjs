@@ -31,6 +31,21 @@ const SESSIONS = {
   user: { user: PLAIN, session: { id: "s-user" } }
 };
 
+test('People publication and its dedicated client use the protected Studio service boundary',async()=>{
+  const t=setup();
+  const input={kind:'person',subject:'u-user',expectedRevision:0,published:true,profile:{displayName:'Published Person',title:'Engineer'},idempotencyKey:'people-publication-1'};
+  const first=await call(t,'/people/publication',{method:'POST',session:'admin',body:input});
+  assert.equal(first.status,200,JSON.stringify(first.json));assert.equal(first.json.data.revision,'1');
+  const replay=await call(t,'/people/publication',{method:'POST',session:'admin',body:input});assert.deepEqual(replay.json,first.json);
+  const record=await call(t,'/people/publication?kind=person&subject=u-user',{session:'admin'});assert.deepEqual(record.json.data.profile,input.profile);
+  const forbidden=await call(t,'/people/publication',{method:'POST',session:'admin',body:{...input,expectedRevision:1,idempotencyKey:'unsafe',profile:{displayName:'Person',salary:'never-publish'}}});assert.equal(forbidden.status,409);
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM nathan_people_changes').get().n,1);
+  const created=await call(t,'/people/clients',{method:'POST',session:'admin',body:{name:'Atlas People',confirm:'CONFIRM PEOPLE CLIENT Atlas People'}});assert.equal(created.status,200,JSON.stringify(created.json));
+  assert.deepEqual(t.created.at(-1).client_credentials_scopes,['nathan:people.read']);assert.deepEqual(t.created.at(-1).resources,[ISSUER+'/people']);assert.deepEqual(t.created.at(-1).grant_types,['client_credentials']);
+  assert.ok(t.auditRows().some(row=>row.action==='people.publication'&&row.outcome==='published'));
+  t.db.close();
+});
+
 function setup({ bootstrapState = "complete" } = {}) {
   const db = migratedDatabase();
   const run = (sql, ...params) => db.prepare(sql).run(...params);

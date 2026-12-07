@@ -18,8 +18,8 @@ export function studioPage(userEmail: string, issuerOrigin: string, { fleet = fa
     <>
       <Island id="studio" component={StudioApp} props={{ email: userEmail, issuerOrigin, ...(fleet ? { fleet } : {}), ...(fleetChild ? { fleetChild } : {}),
         ...(classCheck ? { classCheck } : {}) }} />
-      <noscript><p className="nathan-text nathan-studio-noscript">Turn on JavaScript to use Identity Studio.</p></noscript>
+      <noscript><p className="nathan-text nathan-studio-noscript">Turn on JavaScript to use Nathan People. <a href="/studio/users">Account administration</a> is also available.</p></noscript>
     </>,
-    { title: "Identity Studio", islands: ["studio"], bodyClass: "nathan-studio-body" }
+    { title: "People & identity", islands: ["studio"], bodyClass: "nathan-studio-body" }
   );
 }
