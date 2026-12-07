@@ -47,6 +47,26 @@ test("Studio has a Groups panel under People", () => {
   assert.ok(people.panels.some(p => p.id === "groups" && p.label === "Groups"));
 });
 
+test("People group cards bound rendered results and preserve the owner's role", () => {
+  const groups = Array.from({ length: 25 }, (_, i) => ({ id: "group-" + i, name: "Group " + String(i).padStart(2, "0"),
+    kind: "static", source: "nathan", state: "active", members: i, grants: 0, primaryOwner: "owner@example.test",
+    myRole: "secondary", attestation: { status: "ok" } }));
+  const data = { groups, summary: { total: 25, frozen: 0, attestationDue: 0, withoutOwner: 0, orphaned: 0 } };
+  const html = ui.renderGroupCards(data, false);
+  assert.match(html, /nathan-workspace-group-grid/);
+  assert.match(html, /Group 00/);
+  assert.doesNotMatch(html, /Group 24/);
+  assert.match(html.replaceAll("<!-- -->", ""), /1–24 of 25/);
+  assert.match(html, /Secondary owner/);
+  assert.doesNotMatch(html, /owner@example\.test/, "owner mode shows the authorized viewer role, not an admin-only owner column");
+});
+
+test("owner group bookmarks stay scoped and reject malformed IDs", () => {
+  assert.equal(ui.groupIdFromHash("#/groups/core-team"), "core-team");
+  for (const hash of ["#/people/u1", "#/groups", "#/groups/..", "#/groups/%", "#/groups/%00", "#/groups/x/y"])
+    assert.equal(ui.groupIdFromHash(hash), null, hash);
+});
+
 test("every group confirmation sends the exact phrase the service requires and states its consequence", () => {
   const c = ui.confirmations.groups;
   const phrases = [

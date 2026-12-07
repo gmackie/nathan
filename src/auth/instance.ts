@@ -310,7 +310,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         extensions: [nathanAccessTokenExtension(env)],
         resources: [{
           identifier: issuer.origin + "/mcp",
-          allowedScopes: ["nathan:read", "nathan:admin"],
+          // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
+          // /mcp keeps it and rotates (migration 0050 updates deployments seeded before this).
+          allowedScopes: ["nathan:read", "nathan:admin", "offline_access"],
           accessTokenTtl: 300
         }, {
           // NATH-13: Gatekeeper's directory reads (client-credentials machine clients only).

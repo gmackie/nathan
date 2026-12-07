@@ -45,7 +45,7 @@ function SettingsForm({ s, reload }: { s: Settings; reload: () => void }) {
       </Section>
       <Section title="Celebrations and new hires" description={<Prose>
         Birthdays are opt-in: each person chooses to share a month and day. Anniversaries and new hires use the start date from your HR directory
-        (SCIM <code>urn:nathan:scim:1.0:User:startDate</code>, or Users → Attributes), and need Start date to be visible.</Prose>}>
+        (SCIM <code>urn:nathan:scim:1.0:User:startDate</code>, or a People profile → Manage directory attributes), and need Start date to be visible.</Prose>}>
         <CheckField label="Show birthdays people chose to share" checked={draft.birthdays} onChange={v => setDraft(d => ({ ...d, birthdays: v }))} />
         <CheckField label="Show work anniversaries" checked={draft.anniversaries} onChange={v => setDraft(d => ({ ...d, anniversaries: v }))} />
         <TextField label="Show new hires for (days, 0 turns it off)" type="number" min={0} max={365} value={String(draft.newHireDays)}
@@ -64,7 +64,7 @@ function SettingsForm({ s, reload }: { s: Settings; reload: () => void }) {
 export function PeopleDirectory() {
   const settings = useLoad(() => apiGet<Settings>("/people/settings"));
   return (
-    <Panel title="People directory" description={<Prose>
+    <Panel title="Member directory settings" description={<Prose>
       A Pingboard-style directory for your organization: profiles, an org chart from manager links, status, who's out and celebrations.
       HR fields come from your directory connections; members edit only their photo, pronouns, contact details, bio, skills, status and time off.</Prose>}>
       <Loaded state={settings}>{s => <SettingsForm s={s} reload={() => void settings.reload()} />}</Loaded>

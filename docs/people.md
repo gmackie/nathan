@@ -21,7 +21,7 @@ The pages link to `/security` and `/groups`, and those pages link back.
 ## Where the data comes from
 
 - **HR fields** are owned by the attribute sources and never by members: name, title, department, manager, level, division, organization, employee type, cost center, employee number and start date.
-  - **Start date** is a new attribute: `urn:nathan:scim:1.0:User:startDate` (`YYYY-MM-DD`), or set in Studio → Users → Attributes. Work anniversaries and new hires come from it.
+  - **Start date** is a new attribute: `urn:nathan:scim:1.0:User:startDate` (`YYYY-MM-DD`), or set in Studio → People directory → a person's profile → Manage directory attributes. Work anniversaries and new hires come from it.
 - **Member fields** are kept in their own tables, which sources never write:
   - `nathan_people_profiles`: pronouns, phone, location, time zone, bio, skills, birthday and status.
   - `nathan_people_photos`
@@ -53,7 +53,7 @@ The pages link to `/security` and `/groups`, and those pages link back.
 
 ## Studio
 
-Identity Studio → People → **People directory** (`GET`/`POST /studio/api/v1/people/settings`, confirmation `CONFIRM PEOPLE SETTINGS`) sets:
+Identity Studio → People → **Member directory settings** (`/studio#/people-directory`, `GET`/`POST /studio/api/v1/people/settings`, confirmation `CONFIRM PEOPLE SETTINGS`) sets:
 - whether the directory is on;
 - who is in it;
 - the visible fields;

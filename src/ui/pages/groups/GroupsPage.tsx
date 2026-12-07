@@ -21,6 +21,7 @@ export function GroupsPage({ email }: { email: string }) {
             <Link href="/sign-in">Switch account</Link>
           </span>
         </nav>
+        <p className="nathan-muted">People workspace</p>
         <h1 className="nathan-title">Groups you own</h1>
         <p className="nathan-text">Signed in as <strong>{email}</strong>. Manage members, exceptions and owners of your groups, approve held changes and attest
           each quarter. Administrators decide what access each group gives.</p>

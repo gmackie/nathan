@@ -26,6 +26,8 @@
     "NATHAN_BOOTSTRAP_REQUIRED": "true",
     "NATHAN_INSTALL_ACTIVE": "true",
     "NATHAN_MCP_WRITE_ENABLED": "false",
+    "NATHAN_MCP_TASKS_ENABLED": "false",
+    "NATHAN_MCP_EVENTS_ENABLED": "false",
     "NATHAN_REALM_APEX": "",
     "ENABLE_PASSWORD": "false",
     "ENABLE_EMAIL_OTP": "false",

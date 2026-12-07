@@ -190,9 +190,24 @@ export async function registerEnterpriseOidc(auth:any,env:AuthEnv,headers:Header
 /** Privileged internal mutation for OAuth-authenticated MCP administrators. */
 export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,disabled:boolean,actor:string){
   if(!/^[A-Za-z0-9._-]{1,200}$/.test(clientId))throw Error("Invalid client id");
-  // NATH-57: a live client whose redirects or secret were changed over MCP is enabled again only in Studio.
-  if(!disabled && await env.DB.prepare("SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=? AND studio_enable_required=1").bind(clientId).first())
-    throw Error("This client's redirect URIs or secret changed while it was live; enable it in Identity Studio");
+  // Only Identity Studio (a person) enables a client that:
+  // - NATH-57: had its redirects or secret changed over MCP, or was disabled over MCP, while live, so
+  //   disable, change redirects, enable can't take over a running app's sign-in;
+  // - NATH-68 review B1: can get administrator MCP tokens (purpose admin-mcp, linked to /mcp, or the
+  //   built-in nathan-mcp), whatever its history.
+  if(!disabled){
+    const studioOnly=await env.DB.prepare(
+      "SELECT (?1='nathan-mcp' "+
+      "OR EXISTS(SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=?1 AND (studio_enable_required=1 OR purpose='admin-mcp')) "+
+      "OR EXISTS(SELECT 1 FROM \"oauthClientResource\" WHERE \"clientId\"=?1 AND \"resourceId\"=?2)) AS studio"
+    ).bind(clientId,new URL(env.NATHAN_ISSUER).origin+"/mcp").first<{studio:number}>();
+    if(studioOnly?.studio)throw Error("Enable this client in Identity Studio: it gives administrator MCP access, "+
+      "or it was changed or disabled over MCP while it was live");
+  }
+  // A live client disabled over MCP is enabled again only in Studio (see above). Marked before the
+  // disable, so a failure between the two leaves it enabled and marked, never disabled and unmarked.
+  if(disabled)await env.DB.prepare('UPDATE nathan_mcp_client_registrations SET studio_enable_required=1 WHERE client_id=?1 '+
+    'AND EXISTS(SELECT 1 FROM "oauthClient" WHERE "clientId"=?1 AND COALESCE("disabled",0)=0)').bind(clientId).run();
   const result=await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=? WHERE "clientId"=?')
     .bind(disabled?1:0,clientId).run();
   if(!result.meta?.changes)throw Error("Unknown OAuth client");

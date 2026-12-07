@@ -3,6 +3,8 @@ import { applyGroupOperation, groupDetail, listGroups, listGenerators, previewGe
 import type { StudioRoute } from "./router";
 import { rejected, studioError, StudioApiError } from "./http";
 import { groupsQuery, groupDetailQuery, groupInput, groupPreviewInput, generatorPreviewInput, noInput } from "./schemas";
+import { groupApprovalState, applyGroupApproval, ApprovalRefusal } from "../open-approval";
+import { groupApprovalInput, groupApprovalQuery } from "../open-approval-schema";
 
 /** Group refusals carry safe messages; an unknown group is a 404. */
 export function groupRefusal(error: unknown): StudioApiError {
@@ -12,6 +14,12 @@ export function groupRefusal(error: unknown): StudioApiError {
 const admin = (actor: string) => ({ userId: actor, admin: true });
 
 export const routes: StudioRoute[] = [
+  { method: "GET", path: "/groups/open-approval", action: "groups.openApproval.read", input: groupApprovalQuery,
+    refusal: error => error instanceof ApprovalRefusal ? studioError(error.status, error.code, error.message) : rejected("Open Approval is unavailable"),
+    run: ({ env, actor, principal }, query) => groupApprovalState(env, { ...admin(actor), sessionId: principal.sessionId }, query) },
+  { method: "POST", path: "/groups/open-approval", action: "groups.openApproval.apply", input: groupApprovalInput, maxBytes: 4096,
+    refusal: error => error instanceof ApprovalRefusal ? studioError(error.status, error.code, error.message) : rejected("Open Approval operation rejected"),
+    run: ({ env, actor, principal }, body) => applyGroupApproval(env, { ...admin(actor), sessionId: principal.sessionId }, body) },
   { method: "GET", path: "/groups", action: "groups.read", input: groupsQuery, refusal: groupRefusal,
     run: ({ env, actor }, q) => listGroups(env, admin(actor), { search: q.search, kind: q.kind, attention: Boolean(q.attention) }) },
   { method: "GET", path: "/groups/detail", action: "groups.detail.read", input: groupDetailQuery, refusal: groupRefusal,

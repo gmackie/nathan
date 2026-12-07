@@ -17,22 +17,24 @@ export const studioGroupClient: GroupClient = {
   detail: (id, page) => apiGet("/groups/detail", { id, offset: page?.offset ? String(page.offset) : undefined, search: page?.search || undefined }),
   preview: body => apiPost("/groups/preview", body),
   apply: body => apiPost("/groups", body),
-  levels: async () => ((await apiGet("/directory/settings")) as { levels?: string[] }).levels ?? []
+  levels: async () => ((await apiGet("/directory/settings")) as { levels?: string[] }).levels ?? [],
+  approval: {
+    get: (id, requestId) => apiGet("/groups/open-approval", { id, requestId }),
+    command: body => apiPost("/groups/open-approval", body)
+  }
 };
 
-export function Groups() {
+export function Groups({ selectedId = null }: { selectedId?: string | null }) {
   const [version, setVersion] = useState(0);
-  const [created, setCreated] = useState<string | null>(null);
+  const navigate = (id: string | null) => { window.location.hash = id ? "#/groups/" + encodeURIComponent(id) : "#/groups"; };
   return (
     <Panel title="Groups" description={<Prose>
-      Groups collect people for access. <strong>Rule groups</strong> follow the directory (manager, cost center, level, manager or individual
-      contributor), <strong>generators</strong> make one group per value or per manager, and <strong>static groups</strong> are managed by hand.
-      Owners run their groups day to day at <Code>/groups</Code>. A change to more than a quarter of a group's members (and at least 5 people) is held
-      for its primary owner, and every group is attested each quarter. Groups grant nothing until you grant them roles under Roles and access.</Prose>}>
-      <GroupWorkspace key={version} client={studioGroupClient} initialSelected={created} below={() => (
+      Find a team, understand its membership, and review the changes that need an owner. Rule groups follow directory attributes;
+      static groups use explicit membership. Owners manage their groups at <Code>/groups</Code>. Access comes from separate role grants.</Prose>}>
+      <GroupWorkspace key={version} client={studioGroupClient} initialSelected={selectedId} onSelect={navigate} below={() => (
         <>
-          <CreateGroup client={studioGroupClient} onCreated={id => { setCreated(id); setVersion(v => v + 1); }} />
-          <Generators onChange={() => { setCreated(null); setVersion(v => v + 1); }} />
+          <CreateGroup client={studioGroupClient} onCreated={id => { navigate(id); setVersion(v => v + 1); }} />
+          <Generators onChange={() => { navigate(null); setVersion(v => v + 1); }} />
         </>
       )} />
     </Panel>

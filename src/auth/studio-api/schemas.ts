@@ -240,6 +240,16 @@ export const groupInput = z.discriminatedUnion("op", [
 // ---- Directory attributes (NATH-61) --------------------------------------------------------------
 
 export const directoryUserQuery = z.looseObject({ id: userId });
+const peoplePage = {
+  offset: z.string().regex(/^\d{1,6}$/).optional(),
+  limit: z.string().regex(/^\d{1,3}$/).refine(value => Number(value) >= 1 && Number(value) <= 100, "Limit must be between 1 and 100").optional()
+};
+export const peopleDirectoryQuery = z.looseObject({
+  q: text(254).optional(), department: text(128).optional(), employeeType: text(128).optional(),
+  state: z.enum(["active", "blocked", "deprovisioned"]).optional(), ...peoplePage
+});
+export const peoplePersonQuery = z.looseObject({ id: userId.min(1) });
+export const peopleOrgQuery = z.looseObject({ id: userId.min(1).optional(), ...peoplePage });
 export const directoryInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("set"), userId,
     attributes: z.record(z.string().max(64), z.union([text(254), z.boolean(), z.null()])) }),

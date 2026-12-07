@@ -10,6 +10,7 @@
 import type { AuthEnv } from "../env";
 import { readBoundedText } from "../bounded-body.mjs";
 import { applyGroupOperation, groupDetail, listGroups, previewRule, GroupRefusal, GROUP_OPERATIONS } from "./service";
+import { groupApprovalState, applyGroupApproval, ApprovalRefusal } from "../open-approval";
 
 const HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const OWNER_OPERATIONS = new Set(GROUP_OPERATIONS.filter(op => !["group.create", "generator.upsert", "generator.delete", "work.run"].includes(op)));
@@ -41,6 +42,8 @@ export async function handleOwnerGroupsApi(request: Request, env: AuthEnv, url: 
   try {
     const path = url.pathname.slice("/groups/api".length);
     if (!write && path === "/session") return json({ email: session.user.email, steppedUp: await recentPasskey(env, session.user.id, session.session.id) });
+    if (!write && path === "/open-approval") return json(await groupApprovalState(env, { ...actor, sessionId: session.session.id },
+      { id: url.searchParams.get("id"), ...(url.searchParams.has("requestId") ? { requestId: url.searchParams.get("requestId") } : {}) }));
     // The level ladder (names only) so owners can pick level bounds in the rule builder.
     if (!write && path === "/levels") return json({ levels: (await env.DB.prepare("SELECT level FROM nathan_level_ladder ORDER BY rank").all<{ level: string }>()).results.map(r => r.level) });
     if (!write && path === "/list") return json(await listGroups(env, actor, { search: url.searchParams.get("search") ?? undefined }));
@@ -52,6 +55,7 @@ export async function handleOwnerGroupsApi(request: Request, env: AuthEnv, url: 
     let body: any;
     try { body = JSON.parse(raw); } catch { return fail(400, "invalid_json", "Invalid JSON"); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return fail(400, "invalid_json", "Invalid JSON");
+    if (path === "/open-approval") return json(await applyGroupApproval(env, { ...actor, sessionId: session.session.id }, body));
     if (path === "/preview") return json(await previewRule(env, actor, body));
     if (path === "/apply") {
       if (!OWNER_OPERATIONS.has(body.op)) return fail(403, "forbidden", "Only administrators can do that, in Identity Studio");
@@ -59,6 +63,7 @@ export async function handleOwnerGroupsApi(request: Request, env: AuthEnv, url: 
     }
     return fail(404, "not_found", "Not found");
   } catch (error) {
+    if (error instanceof ApprovalRefusal) return fail(error.status, error.code, error.message);
     if (error instanceof GroupRefusal) {
       const status = [403, 404, 429].includes(error.status) ? error.status : 409;
       return fail(status, status === 404 ? "not_found" : status === 403 ? "forbidden" : status === 429 ? "rate_limited" : "operation_rejected", error.message);

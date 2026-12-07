@@ -34,7 +34,7 @@ test("the Studio shell renders under renderPage with one SRI-pinned island and n
   assert.equal(response.headers.get("x-frame-options"), "DENY");
   assert.match(response.headers.get("content-security-policy"), /^default-src 'none'; connect-src 'self'; img-src 'none'; style-src 'self' 'nonce-[^']+'; script-src 'self' 'nonce-[^']+'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'$/);
   const { html, code } = await studioShell(fetcher, ORIGIN, response);
-  assert.match(html, /<title>Identity Studio · Nathan<\/title>/);
+  assert.match(html, /<title>People &amp; identity · Nathan<\/title>/);
   const props = JSON.parse(/data-nathan-island="studio"[^>]*data-props="([^"]+)"/.exec(html)[1].replaceAll("&quot;", '"'));
   assert.deepEqual(props, { email: "admin@example.test", issuerOrigin: ORIGIN });
   // Every panel of today's Studio is in the bundle.

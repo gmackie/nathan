@@ -9,7 +9,8 @@
  *               http://localhost/callback and http://127.0.0.1/callback: RFC 8252 loopback, where
  *               Better Auth 1.7 lets only the port vary (node-oidc-provider's rule), so any local
  *               port on exactly the path /callback is accepted
- *   resource    <issuer origin>/mcp, scopes openid, nathan:read and nathan:admin
+ *   resource    <issuer origin>/mcp, scopes openid, nathan:read, nathan:admin and offline_access
+ *               (offline_access is accepted but yields no refresh token: no refresh_token grant)
  *   consent     always shown (skipConsent off)
  *
  * The client grants nothing by itself. Tokens still come from Better Auth's authorization code flow
@@ -28,7 +29,9 @@ import type { AuthEnv } from "./env";
 export const NATHAN_MCP_CLIENT_ID = "nathan-mcp";
 export const AGENT_CALLBACK_PATH = "/oauth/agent-callback";
 const NAME = "Nathan MCP (agents)";
-const SCOPES = ["openid", "nathan:read", "nathan:admin"];
+// NATH-68: offline_access is allowed so a client asking for the scopes /mcp advertises is not refused;
+// without the refresh_token grant it still gets no refresh token.
+const SCOPES = ["openid", "nathan:read", "nathan:admin", "offline_access"];
 // No refresh_token grant: an administrator token lasts 5 minutes and the agent signs in again.
 const GRANTS = ["authorization_code"];
 const MARKER = JSON.stringify({ nathan_first_party: "mcp" });
