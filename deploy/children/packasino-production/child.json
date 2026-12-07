@@ -1,0 +1,15 @@
+{
+  "kit": "nathan-child/v1",
+  "app": "packasino",
+  "stage": "production",
+  "hostname": "id.rip.gmac.io",
+  "issuer": "https://id.rip.gmac.io/api/auth",
+  "appHost": "rip.gmac.io",
+  "parentIssuer": "https://id.gmac.io/api/auth",
+  "accountId": "c07a7e704db1808e1fff91bed2b1cd49",
+  "instanceName": "Packasino",
+  "workerName": "nathan-packasino-production-auth",
+  "databaseName": "nathan-packasino-production-auth",
+  "databaseId": "69b3be07-8eee-405f-b3fa-f4bc5937d737",
+  "zoneId": "c404eb1b5e46e44a6f6babeef49de5c1"
+}
