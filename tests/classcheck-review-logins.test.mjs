@@ -41,7 +41,7 @@ function reviewer(db, email, { role = "user", banned = 0, verified = 1, provisio
 
 test("arguments accept only this stage's ClassCheck native clients, plain addresses and bounded expiry", () => {
   const ok = parseArgs(["staging", "add", "--client", "classcheck-parent-staging", "--email", "Review@Example.test"]);
-  assert.deepEqual(ok, { stage: "staging", command: "add", client: "classcheck-parent-staging", email: "review@example.test", days: 90, apply: false });
+  assert.deepEqual(ok, { stage: "staging", command: "add", client: "classcheck-parent-staging", email: "review@example.test", days: 90, apply: false, llavero: true });
   assert.equal(parseArgs(["production", "rotate", "--client", "classcheck-driver-production", "--email", "a@example.test", "--days", "30", "--apply"]).days, 30);
   for (const client of ["classcheck-web-staging", "classcheck-parent-production", "classcheck-parent-staging-x", "other", "classcheck-admin-staging"])
     assert.throws(() => parseArgs(["staging", "add", "--client", client, "--email", "a@example.test"]), /limited to/, client);
@@ -187,4 +187,65 @@ test("a stage database identity mismatch stops before any change or code file", 
     assert.equal(t.db.prepare("SELECT COUNT(*) AS n FROM nathan_review_logins").get().n, 0);
     await assert.rejects(stat(join(t.home, ".config", "nathan-review-codes")));
   } finally { await t.close(); }
+});
+
+test("production add and rotate store the new code in its Llavero reference; staging, --no-llavero and failures don't block", async () => {
+  const { llaveroRef } = await import("../deploy/classcheck-id/llavero.mjs");
+  assert.equal(llaveroRef("production", "classcheck-parent-production"), "classcheck-review-code-parent-production");
+  assert.equal(llaveroRef("production", "classcheck-driver-production"), "classcheck-review-code-driver-production");
+  assert.equal(llaveroRef("staging", "classcheck-parent-staging"), null);
+  const t = await installation("production");
+  const email = "appreview@example.test", client = "classcheck-parent-production";
+  const stored = [];
+  const vault = async (ref, file) => { stored.push([ref, file, (await readFile(file, "utf8")).trim()]); return { id: "ver_" + stored.length, fingerprint: "f" + stored.length }; };
+  const logs = [];
+  const run = (argv, deps = {}) => main(["production", ...argv], { api: t.api, home: t.home, env: { NATHAN_ADMIN_EMAILS: ADMIN_EMAILS }, log: line => logs.push(line), vault, ...deps });
+  const file = codePath(t.home, { stage: "production", client, email });
+  try {
+    reviewer(t.db, email);
+    await run(["add", "--client", client, "--email", email, "--apply"]);
+    await run(["rotate", "--client", client, "--email", email, "--apply"]);
+    assert.deepEqual(stored.map(([ref, path]) => [ref, path]), [["classcheck-review-code-parent-production", file], ["classcheck-review-code-parent-production", file]]);
+    assert.notEqual(stored[0][2], stored[1][2], "rotate stores the new code");
+    assert.equal(stored[1][2], (await readFile(file, "utf8")).trim(), "Llavero gets exactly the code in the file");
+    for (const [, , code] of stored) assert.ok(!logs.join("\n").includes(code), "the code never reaches the log");
+
+    await run(["rotate", "--client", client, "--email", email, "--apply", "--no-llavero"]);
+    assert.equal(stored.length, 2);
+
+    // Llavero down: the committed rotation stands, the run fails loudly and names the recovery command.
+    const before = t.db.prepare("SELECT code_hash FROM nathan_review_logins").get().code_hash;
+    await run(["rotate", "--client", client, "--email", email, "--apply"], { vault: async () => { throw Error("HTTP 503"); } });
+    assert.equal(process.exitCode, 1);
+    process.exitCode = 0;
+    assert.notEqual(t.db.prepare("SELECT code_hash FROM nathan_review_logins").get().code_hash, before);
+    assert.match(logs.at(-1), /still holds the previous code: HTTP 503.*production store --client classcheck-parent-production/);
+
+    // store re-sends the current file without touching D1.
+    const batches = t.calls.filter(c => c === "batch").length;
+    await run(["store", "--client", client, "--email", email]);
+    assert.equal(stored.at(-1)[2], (await readFile(file, "utf8")).trim());
+    assert.equal(t.calls.filter(c => c === "batch").length, batches);
+    assert.throws(() => parseArgs(["production", "store", "--client", client, "--email", email, "--apply"]), /store only/);
+    await assert.rejects(main(["staging", "store", "--client", "classcheck-parent-staging", "--email", email], { vault, home: t.home, log: () => {} }), /Only production/);
+  } finally { await t.close(); }
+});
+
+test("the Llavero client posts only the file's code, with the agent and Access credentials, and returns metadata", async () => {
+  const { storeVersion } = await import("../deploy/classcheck-id/llavero.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "nathan-llavero-"));
+  const file = join(dir, "code");
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(file, "A".repeat(43) + "\n", { mode: 0o600 });
+  let seen;
+  const fetchImpl = async (url, init) => { seen = { url, init }; return Response.json({ version: { id: "ver_1", length: 43, fingerprint: "abc", credential: "x" } }, { status: 201 }); };
+  try {
+    const headers = new Headers({ Authorization: "Bearer t" });
+    assert.deepEqual(await storeVersion("classcheck-review-code-parent-production", file, { fetchImpl, headers }), { id: "ver_1", length: 43, fingerprint: "abc" });
+    assert.equal(seen.url, "https://keys.gmac.io/api/llavero/agent/credentials/classcheck-review-code-parent-production/versions");
+    assert.equal(seen.init.method, "POST");
+    assert.equal(seen.init.redirect, "manual");
+    assert.deepEqual(JSON.parse(seen.init.body), { value: "A".repeat(43) });
+    await assert.rejects(storeVersion("x", file, { fetchImpl: async () => new Response("no", { status: 403 }), headers }), /refused.*HTTP 403/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
