@@ -1,0 +1,16 @@
+{
+  "kit": "nathan-child/v1",
+  "app": "preflight",
+  "stage": "staging",
+  "hostname": "id.preflight-staging.forgegraf.com",
+  "issuer": "https://id.preflight-staging.forgegraf.com/api/auth",
+  "appHost": "preflight-staging.forgegraf.com",
+  "parentIssuer": "https://id.gmac.io/api/auth",
+  "accountId": "c07a7e704db1808e1fff91bed2b1cd49",
+  "instanceName": "Preflight staging",
+  "workerName": "nathan-preflight-staging-auth",
+  "databaseName": "nathan-preflight-staging-auth",
+  "databaseId": "86876824-a2d3-448a-aaaa-be69b4b5793b",
+  "zoneId": "8298ca7f182ebc11789a64e431024eef",
+  "parentWorker": "nathan-prod-auth"
+}
