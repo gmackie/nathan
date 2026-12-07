@@ -249,3 +249,20 @@ test("the Llavero client posts only the file's code, with the agent and Access c
     await assert.rejects(storeVersion("x", file, { fetchImpl: async () => new Response("no", { status: 403 }), headers }), /refused.*HTTP 403/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("a malformed Llavero Access pair is reported without quoting any of it", async () => {
+  const { agentHeaders } = await import("../deploy/classcheck-id/llavero.mjs");
+  const { mkdtemp: tmp, writeFile, chmod } = await import("node:fs/promises");
+  const dir = await tmp(join(tmpdir(), "nathan-fg-"));
+  const forge = join(dir, "fg");
+  // A fake fg: the token is fine, the Access pair is "id:secret" instead of JSON.
+  await writeFile(forge, '#!/bin/sh\ncase "$3" in LLAVERO_AGENT_TOKEN) echo tok;; *) echo "cid-123:supersecret";; esac\n');
+  await chmod(forge, 0o755);
+  try {
+    assert.throws(() => agentHeaders({}, forge), error => {
+      assert.match(error.message, /LLAVERO_T3_ACCESS .* not valid JSON/);
+      assert.ok(!error.message.includes("cid-123") && !error.message.includes("supersecret"));
+      return true;
+    });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

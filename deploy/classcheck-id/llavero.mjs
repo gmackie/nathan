@@ -39,7 +39,9 @@ export function agentHeaders(env = process.env, forge = env.FORGE_BIN || join(ho
   if (!id && !secret) {
     const raw = forgeSecret("LLAVERO_T3_ACCESS", env, forge);
     if (raw) {
-      const pair = JSON.parse(raw);
+      // A parse error would quote the start of the value; report it without any of it.
+      let pair;
+      try { pair = JSON.parse(raw); } catch { throw Error("LLAVERO_T3_ACCESS in Llavero's ForgeGraph store is not valid JSON"); }
       id = String(pair.clientId ?? "").trim(); secret = String(pair.clientSecret ?? "").trim();
     }
   }
