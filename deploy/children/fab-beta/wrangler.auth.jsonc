@@ -35,7 +35,7 @@
     "NATHAN_SECURITY_PROFILE": "standard",
     "NATHAN_ADMIN_STEPUP_REQUIRED": "true",
     "NATHAN_ADMIN_STEPUP_METHOD": "passkey-or-totp",
-    "NATHAN_MCP_WRITE_ENABLED": "false",
+    "NATHAN_MCP_WRITE_ENABLED": "true",
     "ENABLE_PASSWORD": "false",
     "ENABLE_EMAIL_OTP": "false",
     "ENTERPRISE_SSO": "false"
