@@ -22,7 +22,10 @@
  *   the caller answers 5xx and retries, nothing reports success early;
  * - an administrator's unban (keep active) is recorded and not undone by a replay or resync; only a
  *   new deprovision change from the directory applies again;
- * - SCIM groups change only the Nathan groups an administrator mapped; a mapping never grants roles.
+ * - SCIM groups change only the Nathan groups an administrator mapped; a mapping never grants roles;
+ * - NATH-61: a linked user's directory attributes (manager, cost center, level, ...) replace this
+ *   connection's values in the same batch, and the profiles of reports that name this SCIM user as
+ *   manager are re-resolved; attribute values never go to the change feed or audit targets.
  *
  * Work per Durable Object invocation is bounded (RECONCILE_LIMITS): a large group is applied in
  * several batches, possibly across invocations, and is marked applied only when complete.
@@ -30,6 +33,7 @@
 import type { AuthEnv } from "../env";
 import { revokeUserSessions } from "../session-revocation.ts";
 import { changeStatement, auditStatement } from "../../shared/rbac-store.mjs";
+import { replaceSourceValues, clearSourceValues, refreshReportsOf } from "../../shared/directory-profile.mjs";
 import { admissionMode, openInvitation, claimInvitationStatement } from "../admission-policy.mjs";
 
 type Statement = { sql: string; params: unknown[] };
@@ -40,6 +44,7 @@ export type ConnectionPolicy = {
 export type UserSnapshot = {
   id: string; externalId: string; userName: string; displayName: string; emails: { value: string }[];
   active: boolean; deleted: boolean; revision: number; groups: { id: string; externalId: string | null }[];
+  attributes?: Record<string, string>;
 };
 export type GroupSnapshot = {
   id: string; externalId: string | null; displayName: string; deleted: boolean; revision: number; members: string[];
@@ -54,7 +59,8 @@ export type ApplyResult = { changed: boolean; deprovisioned: boolean; partial?: 
  * query and limits queries per invocation, so reconciliation counts reads and written statements and
  * stops when the budget is spent; the alarm continues in a fresh invocation.
  */
-export const RECONCILE_LIMITS = { statementsPerBatch: 100, statementsPerInvocation: 500, userReserve: 60 };
+// userReserve covers one user's worst case, including NATH-61 attribute and profile statements.
+export const RECONCILE_LIMITS = { statementsPerBatch: 100, statementsPerInvocation: 500, userReserve: 80 };
 
 /** Counts D1 reads and batched statements for one invocation. */
 export class Budget {
@@ -342,6 +348,7 @@ export async function applyUser(env: AuthEnv, policy: ConnectionPolicy, snap: Us
   const hold: string | null = row?.link_hold ?? null;
   let override = { cause: row?.override_cause ?? null as string | null, by: row?.override_by ?? null as string | null, at: row?.override_at ?? null as number | null };
   let created = false;
+  let transferredFrom: string | null = null;
   const tail: Statement[] = [];
 
   if (!userId && snap.deleted) {
@@ -370,6 +377,7 @@ export async function applyUser(env: AuthEnv, policy: ConnectionPolicy, snap: Us
             statements.push(statement("UPDATE nathan_scim_users SET user_id=NULL, linked_email=NULL, link_note=?, updated_at=unixepoch() WHERE connection_id=? AND scim_id=?",
               "Link moved to the rehired directory user " + snap.id, connection, decision.transfer.scimId));
             scimBanned = decision.transfer.banned;
+            transferredFrom = decision.transfer.scimId;
             if (decision.transfer.state === "deprovisioned") state = "deprovisioned";
           }
           if (decision.reviewId) statements.push(
@@ -475,6 +483,12 @@ export async function applyUser(env: AuthEnv, policy: ConnectionPolicy, snap: Us
       "SELECT m.group_id AS \"group\" FROM nathan_group_members m JOIN nathan_scim_group_mappings mp ON mp.group_id=m.group_id " +
       "WHERE mp.connection_id=? AND m.user_id=?", connection, userId)).map(r => r.group);
     tail.push(...membershipStatements(connection, userId, [...desired].filter(g => !current.includes(g)), current.filter(g => !desired.has(g))));
+    // NATH-61: after the nathan_scim_users upsert (tail runs after it), so manager references resolve
+    // against this change's link state. A deleted directory user keeps no attributes from it.
+    tail.push(...(snap.deleted ? clearSourceValues(userId, "scim", connection)
+      : replaceSourceValues({ userId, sourceKind: "scim", sourceId: connection, attributes: snap.attributes ?? {}, actor })),
+      ...refreshReportsOf("scim", connection, snap.id),
+      ...(transferredFrom ? refreshReportsOf("scim", connection, transferredFrom) : []));
   }
   statements.push(statement(
     "INSERT INTO nathan_scim_users(connection_id,scim_id,external_id,user_name,active,deleted,user_id,link_state,link_method,link_note,linked_email,link_hold,scim_banned,applied_revision,linked_at,override_cause,override_by,override_at,updated_at) " +

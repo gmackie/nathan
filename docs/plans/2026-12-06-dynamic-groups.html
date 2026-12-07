@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nathan dynamic groups</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--foreground, #202124); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); }
+  main { width: 100%; min-width: 0; }
+  h1 { font-size: 1.2rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1rem; margin: 1.6rem 0 .5rem; }
+  h3 { font-size: .9rem; margin: 0 0 .25rem; }
+  p { max-width: 78ch; margin: .5rem 0; }
+  .meta, .muted { color: var(--muted-foreground, #606773); }
+  code, pre { font-family: var(--font-mono, Menlo, Consolas, monospace); font-size: .82em; background: var(--code-background, #f1f3f5); color: var(--code-foreground, #202124); border-radius: 4px; padding: 0 .2em; }
+  pre { padding: .6rem; overflow-x: auto; }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { text-align: left; vertical-align: top; padding: .45rem; border-bottom: 1px solid var(--border, #d8dce2); }
+  th { font-weight: 600; }
+  .badge, .chip { display: inline-block; border-radius: 999px; padding: .1rem .5rem; font-size: .72rem; font-weight: 600; white-space: nowrap; }
+  .badge { background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #2458ac); }
+  .chip.done { background: color-mix(in srgb, var(--success, #1e8e3e) 18%, transparent); color: var(--success, #1e8e3e); }
+  .chip.todo { background: var(--muted, #f1f3f5); color: var(--muted-foreground, #606773); }
+  .chip.active { background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #2458ac); }
+  .chip.risk { background: var(--warning-surface, #fff4d6); color: var(--warning-foreground, #7a5200); }
+  .chip.high { background: var(--destructive-surface, #fde7e7); color: var(--destructive, #b3261e); }
+  .callout { border-left: 3px solid var(--accent, #2458ac); background: var(--accent-surface, #eaf0ff); color: var(--accent-surface-foreground, #1a2b4d); border-radius: 0 var(--radius, .625rem) var(--radius, .625rem) 0; padding: .65rem .85rem; margin: .75rem 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: .75rem; }
+  .card { border: 1px solid var(--border, #d8dce2); border-radius: var(--radius, .625rem); background: var(--card, #f7f8fa); color: var(--card-foreground, #202124); padding: .75rem; }
+  .card ul { margin: .4rem 0 0; padding-left: 1.1rem; }
+  .goals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: .75rem; }
+  .goals ul { list-style: none; padding: 0; margin: .3rem 0 0; }
+  .goals li { padding-left: 1.3rem; position: relative; margin: .25rem 0; }
+  .goals .yes li::before { content: "✓"; position: absolute; left: 0; color: var(--success, #1e8e3e); font-weight: 700; }
+  .goals .no li::before { content: "✕"; position: absolute; left: 0; color: var(--muted-foreground, #606773); font-weight: 700; }
+
+  /* Pipeline */
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: .35rem; margin: .5rem 0; }
+  .node { flex: 1 1 120px; min-width: 0; border: 1px solid var(--border, #d8dce2); border-radius: var(--radius, .625rem); background: var(--card, #f7f8fa); padding: .5rem .6rem; font-size: .8rem; }
+  .node b { display: block; font-size: .82rem; margin-bottom: .15rem; }
+  .node.gate { border-color: var(--warning, #b06000); background: var(--warning-surface, #fff4d6); color: var(--warning-foreground, #7a5200); }
+  .arrow { align-self: center; color: var(--muted-foreground, #606773); font-weight: 700; }
+
+  /* Permission matrix */
+  .perm td:not(:first-child), .perm th:not(:first-child) { text-align: center; }
+  .y { color: var(--success, #1e8e3e); font-weight: 700; }
+  .n { color: var(--muted-foreground, #606773); }
+
+  /* Timeline */
+  .timeline { list-style: none; margin: 0; padding: 0; position: relative; }
+  .timeline::before { content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 2px; background: var(--border, #d8dce2); }
+  .timeline > li { position: relative; padding: 0 0 1rem 1.75rem; }
+  .timeline > li::before { content: ""; position: absolute; left: 0; top: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--background, #fff); border: 2px solid var(--border, #d8dce2); }
+  .timeline > li.active::before { background: var(--accent, #2458ac); border-color: var(--accent, #2458ac); }
+  .timeline .head { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; }
+
+  /* Risk grid */
+  .risks { display: grid; grid-template-columns: auto repeat(3, 1fr); gap: 3px; font-size: .75rem; }
+  .risks .cell { min-height: 54px; border-radius: 6px; background: var(--muted, #f1f3f5); padding: .3rem; display: flex; flex-wrap: wrap; gap: .25rem; align-content: flex-start; }
+  .risks .cell.hot { background: var(--destructive-surface, #fde7e7); }
+  .risks .cell.warm { background: var(--warning-surface, #fff4d6); }
+  .risks .lab { color: var(--muted-foreground, #606773); display: flex; align-items: center; justify-content: center; text-align: center; padding: .2rem; }
+  .risks .tag { background: var(--background, #fff); border: 1px solid var(--border, #d8dce2); border-radius: 999px; padding: 0 .4rem; }
+
+  .decision { border: 1px solid var(--border, #d8dce2); border-left: 3px solid var(--warning, #b06000); border-radius: 0 var(--radius, .625rem) var(--radius, .625rem) 0; padding: .55rem .75rem; margin: .5rem 0; background: var(--card, #f7f8fa); }
+  .decision p { margin: .2rem 0; }
+  details { border: 1px solid var(--border, #d8dce2); border-radius: var(--radius, .625rem); background: var(--card, #f7f8fa); padding: .6rem .75rem; margin: .6rem 0; }
+  summary { cursor: pointer; font-weight: 600; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .reveal { animation: rise .45s cubic-bezier(.2,.7,.3,1) both; animation-delay: calc(var(--i, 0) * 60ms); }
+    .flow .node, .flow .arrow { animation: rise .4s ease-out both; animation-delay: calc(200ms + var(--i, 0) * 90ms); }
+    .timeline > li.active::before { animation: pulse 1.8s ease-in-out infinite; }
+    @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent, #2458ac) 25%, transparent); } }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 class="reveal">Dynamic groups from directory attributes <span class="badge">Approved 2026-12-06</span></h1>
+  <p class="meta reveal" style="--i:1">2026-12-06 · nathan · epic NATH-60 (phases NATH-61 to NATH-66) · phase 1 on feat/NATH-61-directory-attributes</p>
+
+  <div class="callout reveal" style="--i:2"><strong>Recommendation:</strong> Build this in three layers. (1) A <em>directory profile</em> per user, filled by pluggable source adapters. SCIM comes first and Studio edits are the fallback. (2) <em>Rule groups</em> and <em>generators</em> whose membership a pure evaluator computes. (3) <em>Owner governance</em>: primary and secondary owners, temporary and permanent overrides, a freeze when a change would alter more than 25% of a group, and quarterly attestation. Groups still grant nothing on their own. Today SCIM throws away every attribute these rules need (<code>validateScimUser</code> keeps only userName, externalId, active, displayName and emails), so attribute ingest has to ship first.</div>
+
+  <h2 class="reveal" style="--i:3">How a membership change flows</h2>
+  <div class="flow" role="list" aria-label="Pipeline from source adapters to the change feed">
+    <div class="node" role="listitem" style="--i:0"><b>Source adapters</b>SCIM extensions, Studio fallback; HRIS and SIS later</div><span class="arrow" aria-hidden="true">→</span>
+    <div class="node" role="listitem" style="--i:1"><b>Directory profile</b>Raw values from each source, resolved by precedence</div><span class="arrow" aria-hidden="true">→</span>
+    <div class="node" role="listitem" style="--i:2"><b>Eval queue</b>Only the groups whose rules use a changed key, plus the manager's chain above</div><span class="arrow" aria-hidden="true">→</span>
+    <div class="node" role="listitem" style="--i:3"><b>Evaluator</b>Rule result, then the overrides on top</div><span class="arrow" aria-hidden="true">→</span>
+    <div class="node gate" role="listitem" style="--i:4"><b>Circuit breaker</b>Change over 25% → freeze and hold the diff for an owner</div><span class="arrow" aria-hidden="true">→</span>
+    <div class="node" role="listitem" style="--i:5"><b>Members + feed</b><code>member.added/removed</code>, with the source and reason</div>
+  </div>
+  <p class="muted">Users who are deprovisioned or deleted get removed even when their group is frozen, because removal fails closed. A change that would give someone a Nathan administrator grant waits for review, just like SCIM reviews do today.</p>
+
+  <h2 class="reveal" style="--i:4">Goals and non-goals</h2>
+  <div class="goals">
+    <div class="card yes"><h3>In scope</h3><ul>
+      <li>Attributes: manager, cost center, level (one attribute that can be matched by range), department, division, title, employee type, and a manager/IC flag</li>
+      <li>Groups for a manager's direct reports or whole org, with nested filters (inside Alice's org AND level ≥ L5 AND cost center 4100)</li>
+      <li>Generators that make one group per attribute value or per manager</li>
+      <li>Overrides that include or exclude a person, either until a date or permanently</li>
+      <li>Primary and secondary owners, a freeze at 25% change, quarterly attestation</li>
+      <li>A preview (dry run) before any rule is saved</li>
+    </ul></div>
+    <div class="card no"><h3>Out of scope for v1</h3><ul>
+      <li>Granting access automatically (an admin still grants roles to each group)</li>
+      <li>Conditions, approvals or resource rules (those belong in Gatekeeper)</li>
+      <li>Direct Workday, BambooHR or Rippling pulls, and OneRoster or SIS: these get follow-up issues built on the same adapter interface</li>
+      <li>Sending HR attributes in tokens or to the Gatekeeper feed</li>
+      <li>Nested groups, i.e. a group as a member of another group</li>
+    </ul></div>
+  </div>
+
+  <h2 class="reveal" style="--i:5">Data model <span class="muted" style="font-weight:400">(migrations 0045+, D1)</span></h2>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Table / change</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>nathan_user_attribute_values</code></td><td>Raw values as <code>(user_id, key, source_kind, source_id, value, updated_at)</code>. Each source writes only its own rows.</td></tr>
+      <tr><td><code>nathan_user_profiles</code></td><td>The resolved values: <code>manager_user_id</code>, <code>cost_center</code>, <code>level</code>, <code>level_rank</code>, <code>department</code>, <code>title</code>, <code>employee_type</code>, <code>is_manager</code> (an explicit flag wins, otherwise true when the person has ≥1 report). Indexed for rule SQL and for walking the reporting chain.</td></tr>
+      <tr><td><code>nathan_attribute_sources</code></td><td>Adapter registry: kind, connection, which keys it may set, and its priority. A Studio edit is the highest-priority source for a given key.</td></tr>
+      <tr><td><code>nathan_level_ladder</code></td><td>Admin-defined order (IC1…IC6, M1…) that maps a <code>level</code> to <code>level_rank</code> so rules like "≥ L5" work.</td></tr>
+      <tr><td><code>nathan_groups</code> + columns</td><td><code>kind</code> static|rule|generated, <code>state</code> active|frozen, <code>generator_id</code>, <code>generator_key</code>, <code>attested_at</code>. The 500 cap applies only to static and rule groups; generated groups get their own limit.</td></tr>
+      <tr><td><code>nathan_group_rules</code></td><td>A versioned rule AST (JSON) per group, plus <code>nathan_group_rule_deps(group_id, key)</code> so a change re-evaluates only the groups that use that key.</td></tr>
+      <tr><td><code>nathan_group_generators</code></td><td>Generator kind (per value of an attribute / per manager, direct or whole org), a name template, an optional nested filter, and the default owners.</td></tr>
+      <tr><td><code>nathan_group_overrides</code></td><td><code>effect</code> include|exclude, <code>expires_at</code> (NULL means permanent), reason, author. Expired overrides are swept out and the group re-evaluated.</td></tr>
+      <tr><td><code>nathan_group_owners</code></td><td><code>role</code> primary|secondary. A partial unique index allows exactly one primary per group.</td></tr>
+      <tr><td><code>nathan_group_pending</code></td><td>The diff held back by a freeze (adds and removes, the rule version, who or what triggered it), which an owner approves or rejects.</td></tr>
+      <tr><td><code>nathan_group_attestations</code></td><td>One row per quarter: owner, time, member count and a hash of the membership snapshot.</td></tr>
+      <tr><td><code>nathan_group_members</code> + <code>reason</code></td><td>rule | override | manual | scim, so Studio can show why each person is in the group.</td></tr>
+    </tbody>
+  </table></div>
+
+  <details><summary>Rule AST example (nested filters)</summary>
+<pre>{ "all": [
+  { "reportsTo": { "user": "usr_alice", "depth": "all", "maxDepth": 16 } },
+  { "attr": "level_rank", "op": "gte", "value": 5 },
+  { "attr": "cost_center", "op": "in", "value": ["4100", "4120"] },
+  { "not": { "isManager": true } }
+] }</pre>
+    <p class="muted">Operators: <code>eq</code>, <code>in</code>, <code>gte</code>/<code>lte</code> (on the level rank), <code>exists</code>, <code>reportsTo</code> (direct or whole org, capped depth, cycle-safe recursive CTE), <code>isManager</code>, <code>all</code>/<code>any</code>/<code>not</code>. A pure validator and evaluator live in <code>src/shared/group-rules.mjs</code>, and the same AST compiles to parameterized SQL. Limits: depth 8, 32 predicates, no free-form strings in the SQL.</p>
+  </details>
+  <details><summary>Where attributes come from in SCIM</summary>
+    <p>The enterprise extension <code>urn:ietf:params:scim:schemas:extension:enterprise:2.0:User</code> carries <code>manager.value</code>, <code>costCenter</code>, <code>department</code>, <code>division</code>, <code>organization</code> and <code>employeeNumber</code>. Core SCIM carries <code>title</code> and <code>userType</code>. A Nathan extension <code>urn:nathan:scim:1.0:User</code> adds <code>level</code> and <code>isManager</code>. <code>manager.value</code> is a SCIM id within the same connection, so it is resolved to a Nathan user through the link. A manager who isn't linked yet stays pending and gets resolved when they link. The Durable Object stores <code>attributes_json</code> on <code>scim_users</code> and its tombstones, and PATCH paths cover the extension URN.</p>
+  </details>
+
+  <h2 class="reveal" style="--i:6">Ownership and governance</h2>
+  <div class="table-scroll"><table class="perm">
+    <thead><tr><th>Action</th><th>Primary owner</th><th>Secondary owner</th><th>Nathan admin</th></tr></thead>
+    <tbody>
+      <tr><td>Add or remove a member (override, temporary or permanent)</td><td class="y">✓</td><td class="y">✓</td><td class="y">✓ break-glass</td></tr>
+      <tr><td>Change the rule (requires a preview first)</td><td class="y">✓</td><td class="y">✓</td><td class="y">✓ break-glass</td></tr>
+      <tr><td>Unfreeze, i.e. approve or reject a held diff</td><td class="y">✓</td><td class="n">✕</td><td class="y">✓ break-glass</td></tr>
+      <tr><td>Add, remove or transfer owners</td><td class="y">✓</td><td class="n">✕</td><td class="y">✓ break-glass</td></tr>
+      <tr><td>Delete the group</td><td class="y">✓</td><td class="n">✕</td><td class="y">✓ break-glass</td></tr>
+      <tr><td>Grant roles to the group</td><td class="n">✕</td><td class="n">✕</td><td class="y">✓ (unchanged)</td></tr>
+      <tr><td>Quarterly attestation</td><td class="y">✓</td><td class="n">✕</td><td class="n">✕</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted"><strong>Freeze:</strong> a change freezes the group when <code>(adds + removes) / max(current members, 1) &gt; 25%</code>. This covers a rule edit, an attribute sync, a generator run and a bulk override alike. A frozen group keeps its last applied membership, and the held diff updates in place as more changes arrive. The group's first population is exempt. Every owner action needs a passkey step-up and is audited, refused attempts included. Owners don't have to be Nathan admins, so they need a self-service "My groups" page outside Studio.</p>
+
+  <h2 class="reveal" style="--i:7">Phases</h2>
+  <ol class="timeline">
+    <li><div class="head"><h3>0. Issue and sign-off</h3><span class="chip done">Done</span></div><p class="muted">Epic NATH-60 with NATH-61 to NATH-66; decisions below.</p></li>
+    <li class="active"><div class="head"><h3>1. Attribute ingest and profile (NATH-61)</h3><span class="chip active">In review</span></div><p class="muted">The adapter interface, SCIM extension parsing and storage, resolving manager references, the resolved profile, the level ladder, and attribute view/edit in Studio People.</p>
+      <details><summary>Tasks</summary><div class="table-scroll"><table>
+        <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td>Parse the enterprise and Nathan extensions</td><td><code>src/auth/scim/validation.mjs</code>, <code>patch.mjs</code></td><td>Okta and Entra fixture payloads, PATCH on extension paths</td><td><span class="chip todo">Todo</span></td></tr>
+          <tr><td>Store <code>attributes_json</code> in the DO and its tombstones</td><td><code>src/auth/scim/schema.mjs</code>, <code>directory.ts</code></td><td>Upgrading an existing DO keeps its rows</td><td><span class="chip todo">Todo</span></td></tr>
+          <tr><td>Reconcile into attribute values and the profile, resolve managers</td><td><code>src/auth/scim/lifecycle.ts</code>, new <code>src/auth/directory-sources/</code></td><td>A pending manager resolves when they link; cycles are refused</td><td><span class="chip todo">Todo</span></td></tr>
+          <tr><td>Studio fallback editing</td><td><code>src/ui/pages/studio/panels/People.tsx</code>, studio-api</td><td>Step-up, audit, and the edit wins over the adapter</td><td><span class="chip todo">Todo</span></td></tr>
+        </tbody></table></div></details></li>
+    <li><div class="head"><h3>2. Rule engine</h3><span class="chip todo">Todo</span></div><p class="muted">AST validation, compiling to SQL, the reporting-chain CTE, the dependency index, a bounded eval queue (drained via waitUntil and cron), and the preview API.</p></li>
+    <li><div class="head"><h3>3. Governance</h3><span class="chip todo">Todo</span></div><p class="muted">Owners, overrides and the expiry sweep, the freeze with held diffs, attestation, audit events, and the new feed kinds (<code>group.frozen</code>, <code>group.unfrozen</code>, <code>group.owner_changed</code>, <code>group.attested</code>).</p></li>
+    <li><div class="head"><h3>4. Generators</h3><span class="chip todo">Todo</span></div><p class="muted">Groups per attribute value and per manager (direct and whole org) with nested filters. A group whose value disappears is emptied and flagged, never deleted automatically, because it may still carry grants.</p></li>
+    <li><div class="head"><h3>5. UI</h3><span class="chip todo">Todo</span></div><p class="muted">A rule builder with a live preview, a "why is this person here" view, the frozen-diff review screen, and the owners' "My groups" page. All in stock Kumo.</p></li>
+    <li><div class="head"><h3>6. Staging and security review</h3><span class="chip todo">Todo</span></div><p class="muted">Push from live Okta and Entra with the enterprise extension, an org of 5,000 people, an independent security review, then a draft PR until verified. Follow-up issues for HRIS and SIS adapters.</p></li>
+  </ol>
+
+  <h2 class="reveal" style="--i:8">Risks</h2>
+  <div class="risks" role="table" aria-label="Risks by likelihood (rows) and impact (columns)">
+    <div class="lab"></div><div class="lab">Low impact</div><div class="lab">Medium impact</div><div class="lab">High impact</div>
+    <div class="lab">Likely</div><div class="cell warm"></div><div class="cell warm"><span class="tag">R3 small-group freezes</span></div><div class="cell hot"><span class="tag">R1 owner self-escalation</span></div>
+    <div class="lab">Possible</div><div class="cell"></div><div class="cell warm"><span class="tag">R4 eval cost</span></div><div class="cell hot"><span class="tag">R2 bad HR sync</span></div>
+    <div class="lab">Unlikely</div><div class="cell"></div><div class="cell"><span class="tag">R5 manager cycles</span></div><div class="cell warm"><span class="tag">R6 attribute PII</span></div>
+  </div>
+  <details><summary>Mitigations</summary><ul>
+    <li><strong>R1</strong> A secondary owner adds themselves to a group that carries grants. <em>Mitigation:</em> adding yourself needs another owner or an admin; any change that would give a Nathan admin grant goes to review.</li>
+    <li><strong>R2</strong> An HRIS bug moves cost centers or managers in bulk. <em>Mitigation:</em> the 25% freeze holds the diff; removals for deprovisioned users still apply.</li>
+    <li><strong>R3</strong> One change in a 3-person group is already 33% and freezes it. <em>Mitigation:</em> a minimum absolute change before the threshold applies (decision 2).</li>
+    <li><strong>R4</strong> A manager change can ripple up a long chain of whole-org groups. <em>Mitigation:</em> the dependency index, batched evaluation (removals first, compare-and-set per group, like SCIM), and capped depth.</li>
+    <li><strong>R5</strong> A manager cycle in the source data. <em>Mitigation:</em> the CTE tracks the path it has walked, and the offending link is ignored and reported in the connection's error log.</li>
+    <li><strong>R6</strong> HR attributes are personal data. <em>Mitigation:</em> keep them out of logs, tokens and the feed; delete them with the user; let only admins read them.</li>
+  </ul></details>
+
+  <h2 class="reveal" style="--i:9">Decisions (owner accepted the suggestions, 2026-12-06)</h2>
+  <div class="decision"><p><strong>1. Unfreeze:</strong> primary owner only.</p></div>
+  <div class="decision"><p><strong>2. Small groups:</strong> the 25% rule applies only when at least 5 members change.</p></div>
+  <div class="decision"><p><strong>3. Attestation:</strong> by the primary owner; flagged 90 days after the last attestation, frozen at 120.</p></div>
+  <div class="decision"><p><strong>4. Break-glass:</strong> Nathan admins can act on any group (step-up, audited); groups whose owner is deprovisioned go to an admin queue.</p></div>
+  <div class="decision"><p><strong>5. Generated reports groups:</strong> the generator's owner is primary and the manager is secondary.</p></div>
+</main>
+</body>
+</html>

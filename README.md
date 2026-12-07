@@ -4,6 +4,12 @@
 
 Nathan is an independent, developer-first open-source blueprint built on [Better Auth](https://www.better-auth.com/) and [Cloudflare Workers](https://developers.cloudflare.com/workers/). It is not affiliated with or endorsed by Cloudflare. It aims to make protecting an application a guided workflow: discover your Cloudflare account and hostnames, configure identity providers and MFA, register OIDC clients, create a private application gateway, then deploy and verify.
 
+**People is Nathan's management UI.** The authenticated `/studio` workspace opens with the People directory, profiles, reporting relationships, group cards, and directory sources. Identity, access, application, and provider administration remain in the same workspace. The group-owner portal at `/groups` uses the same group experience with its existing restricted permissions. These screens read Nathan's live database; they do not load the prototype's fictional company or browser-local identity edits. See [People workspace](docs/people-workspace.md) for routes, data authority, and verification boundaries.
+
+**Open Approval can govern held group changes.** For explicitly configured groups, People shows the durable approval request and history, requires a distinct primary-owner decision, and applies it through Nathan's guarded native transaction. The integration is disabled by default and uses a private service binding. See [People and Open Approval](docs/open-approval.md) for setup, authority, and recovery semantics.
+
+Employees use [`/people`](docs/people.md) for the member directory, profiles, organization, availability and celebrations. Administrators configure that directory from **Instance → Employee directory settings** in Studio. Downstream applications can read a separately reviewed, explicitly published profile through the [Published People API](docs/enterprise-people-api.md); this API does not expose private HR fields or grant application access. The [People integration notes](docs/people-integration.md) explain how these surfaces preserve the existing feature work and their distinct permissions.
+
 The static Cloudflare Pages marketing site is in [`site/`](site/README.md). Run `npm run build:site` to generate `dist/site/`, or `npm run verify:site` to check the page, public cost report and selectable cost scenarios. This site build is separate from the authentication Workers.
 
 > [!WARNING]
@@ -33,6 +39,16 @@ flowchart TB
 ```
 
 **One identity provider at \`login.example.com\` can provide SSO for the apex \`example.com\` and every approved subdomain** (including nested subdomains), as well as external applications. Each relying application keeps its own exact callback and host-only session; a user can move across apps via Nathan's existing login session without sharing a risky \`.example.com\` cookie. Applications can consume Nathan via Worker bindings, standard OIDC, or an HTTP gateway. A gateway is **not** proof of security unless every other origin route and preview is closed.
+
+## Connect an application
+
+| What the app needs | Integration |
+| --- | --- |
+| Share sign-in across apps or platforms | Register each app with a [shared OIDC issuer](docs/oidc.md). Give each environment its own client, exact callback and app session. |
+| Keep identity and Studio inside the app Worker | [Install the Nathan Worker package](docs/embedded-worker.md). Give the installation an identity D1, canonical HTTPS origin and owner. |
+| Keep a dedicated identity Worker and app-facing sign-in | Use the [private binding deployment](deploy/classcheck-id/README.md), with app-scoped RPC and Access-protected management. |
+
+Record the app ID, stage, issuer, exact callbacks, token audiences and role definitions in the application's deployment configuration. Store credentials in the stage's secret manager. Use [Nathan's application registry and RBAC](docs/quickstart-rbac.md) for current access decisions. Verify sign-in, access and logout in staging before enabling the client for users.
 
 ## What's implemented in the development branch?
 

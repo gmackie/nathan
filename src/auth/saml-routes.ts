@@ -4,7 +4,7 @@
  * Identity Studio admin API. Kept out of worker.ts so it stays a small,
  * additive routing change.
  */
-import type { AuthEnv } from "./env";
+import { browserOrigin, managementEmail, type AuthEnv } from "./env";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { mayAdminister } from "./bootstrap";
 import { samlProviderFromPath, samlConnectionUsable, resolveSsoConnection, inspectSamlMessage, formDataMatches } from "./saml-policy.mjs";
@@ -108,7 +108,7 @@ export const SAML_ADMIN_REFUSAL="SAML change rejected. Check the metadata, confi
 
 /** Nathan-owned SAML routes outside /api/auth. Returns null when not matched. */
 export async function handleSamlRoutes(request:Request,env:AuthEnv,auth:any,url:URL):Promise<Response|null>{
-  const issuer=new URL(env.NATHAN_ISSUER);
+  const issuer=new URL(browserOrigin(env));
   if(url.pathname==="/sign-in/sso/start"&&request.method==="POST"){
     if(env.ENTERPRISE_SSO!=="true")return reject(404,"Enterprise sign-in is not enabled");
     if(request.headers.get("Origin")!==issuer.origin||request.headers.get("Sec-Fetch-Site")==="cross-site")
@@ -122,8 +122,13 @@ export async function handleSamlRoutes(request:Request,env:AuthEnv,auth:any,url:
     if(!target)return reject(404,"No enterprise sign-in is configured for this email domain");
     const headers=new Headers({"Content-Type":"application/json",Origin:issuer.origin});
     for(const h of ["Cookie","User-Agent","cf-connecting-ip"]){const v=request.headers.get(h);if(v)headers.set(h,v);}
+    let callbackURL = "/";
+    if (body.oauth_query === undefined) {
+      if (env[managementEmail] && body.setup === "passkey") callbackURL = "/security?setup=admin#passkeys-section";
+      else if (body.studio === true) callbackURL = "/studio";
+    }
     return auth.handler(new Request(issuer.origin+"/api/auth/sign-in/sso",{method:"POST",headers,
-      body:JSON.stringify({providerId:target.providerId,providerType:target.type,callbackURL:body.studio===true && !body.oauth_query?"/studio":"/",
+      body:JSON.stringify({providerId:target.providerId,providerType:target.type,callbackURL,
         // Better Auth verifies the signature; anything else is dropped.
         ...(typeof body?.oauth_query==="string"&&body.oauth_query.length<=6144?{oauth_query:body.oauth_query}:{})})}));
   }

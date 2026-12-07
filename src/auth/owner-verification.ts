@@ -9,6 +9,12 @@ const purpose = "owner-mailbox:v1:verification";
 const unavailable = () => new APIError("FORBIDDEN", { message: "Request a fresh administrator verification email." });
 type OwnerUser = { id: string; email: string };
 
+/** Requires the exact subject that verified the installer-designated password invitation. */
+export const originalOwnerPasswordClaim = `EXISTS(SELECT 1 FROM nathan_invitations used
+  WHERE used.id=b.owner_invitation_id AND used.created_by=b.cloudflare_user_id
+  AND used.email=b.admin_email AND used.used_by_user=u.id AND used.uses=1 AND used.used_method='password'
+  AND used.revoked_at IS NULL)`;
+
 /** Better Auth signs the email address. The installer also requires the particular provisional
  * subject and invitation, so sending a new invitation cannot revive an earlier verification URL. */
 export async function sendOwnerVerification(env: AuthEnv, user: OwnerUser, url: string) {

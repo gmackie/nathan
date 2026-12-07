@@ -53,7 +53,12 @@ test("the security page offers a QR area, the secret for manual entry and a secu
   // NATH-38: the passkey code lives in the hashed `security` island the Worker serves.
   const src = /<script type="module" src="(\/__nathan\/ui\/security-[A-Za-z0-9_-]+\.js)"/.exec(html)?.[1];
   assert.ok(src, "the page loads the security island");
-  const island = await (await mf.dispatchFetch(ORIGIN + src)).text();
+  // The island and the chunks it imports (NATH-65: the owners' groups page shares the passkey code,
+  // so the bundler moves it into a shared chunk).
+  const entry = await (await mf.dispatchFetch(ORIGIN + src)).text();
+  const base = src.slice(0, src.lastIndexOf("/") + 1);
+  const chunks = await Promise.all([...entry.matchAll(/from"\.\/(chunk-[A-Za-z0-9_-]+\.js)"/g)].map(async m => (await mf.dispatchFetch(ORIGIN + base + m[1])).text()));
+  const island = [entry, ...chunks].join("\n");
   assert.match(island, /authenticatorAttachment=/);
   assert.match(island, /"cross-platform"/, "the YubiKey button asks for a cross-platform authenticator");
   assert.match(island, /\/security\/api\/totp-qr/);

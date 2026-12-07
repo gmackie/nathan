@@ -5,7 +5,7 @@
 | Staging | beta.classcheck.io | id-stg.classcheck.io | nathan-classcheck-stg-auth |
 | Production | classcheck.io | id.classcheck.io | nathan-classcheck-prod-auth |
 
-The ClassCheck web Worker serves end-user pages and calls its own stage’s named Nathan bindings. Cloudflare Access protects every path on the management custom domain. Nathan authenticates management independently and requires recent management-host passkey evidence for Studio. Each environment has its own D1, signing secret, configuration encryption key, confidential web registration, and Access audience.
+The ClassCheck web Worker serves end-user pages and calls its own stage’s named Nathan bindings. Cloudflare Access protects every path on the management custom domain. Nathan authenticates management independently and requires a passkey or an authenticator code verified on the management host within the last 15 minutes for Studio. Each environment has its own D1, signing secret, configuration encryption key, confidential web registration, and Access audience.
 
 ## Install and deploy
 
@@ -50,14 +50,36 @@ The ClassCheck web Worker serves end-user pages and calls its own stage’s name
 
 ## Management enrollment
 
-The single owner has a seven-day invitation for independent management password enrollment. At the management root, sign in through Cloudflare Access with the approved account and open `/security/setup-owner`. Choose a password and follow the verification email in that browser. The deployment operator can now promote the matching, verified owner using Nathan’s existing CLI. Use a local Nathan config for the same account, exact stage D1 and operator allowlist.
+1. Open the stage’s management hostname and sign in through Cloudflare Access with the invited owner address. Choose a management password and open the Nathan verification email in that browser.
+2. Sign in with that password and choose **Continue to account security**. Nathan binds the verified account to the original installer invitation and records the action. If you lose the password after verifying your email, choose **Reset your Studio password** before completing that step. A one-time email link lets you set a new password in the same browser. An installation with an owner account verified through another route can still use `node scripts/nathan.mjs admin promote "$stage_nathan_config_json" --apply` with its own Cloudflare account, D1 and allowlist.
+3. Choose an authenticator app or a passkey. For an app, scan the QR or copy the key and enter the six-digit code. For a passkey, register it and verify it when prompted. Choose **Complete initial setup** to open Studio. You can add a second method later. If you lose your only Studio authenticator, contact the authorized Cloudflare account operator for audited recovery. Studio accepts an enrolled method at sign-in. [Administrator recovery](../../docs/setup-lifecycle.md#4-recovery-upgrades-and-key-custody)
+4. Open **Manage users** to search by name or email, create or revoke invitations, or change administrator access for a verified account. Additional administrators must also be admitted by the management host’s Cloudflare Access policy. On the management sign-in page they can choose **Set or reset your management password** and follow a one-time email link before enrolling their authenticator. Resetting their password ends their existing Nathan sessions. Use a separate address for someone who also needs to sign in as a ClassCheck customer. ClassCheck owns product roles and school assignments.
 
-```sh
-node scripts/nathan.mjs admin promote "$stage_nathan_config_json" --apply
-```
+Both stage configs select `NATHAN_MANAGEMENT_AUTHENTICATORS=passkey-or-totp`. Apply the identity migrations through `0044_management_totp.sql` before enabling this Worker. An existing Studio policy requiring both factors or a recent passkey continues to apply.
 
-Sign in at the management hostname, open `/security?setup=admin`, enroll a passkey and TOTP, retain the recovery codes, complete setup, and use the new passkey to open Studio. ClassCheck app roles do not grant Studio access.
+The migration preserves an enabled account’s sole legacy authenticator. An owner who started a single authenticator enrollment before the upgrade can finish with a code from the original setup key. An account with duplicate, explicitly unfinished enrollments and two-factor sign-in disabled can start enrollment again. If multiple possibly active secrets remain, Studio asks the person to contact the Cloudflare account operator. The operator verifies the account and uses the audited recovery procedure before re-enrollment. [Administrator recovery](../../docs/setup-lifecycle.md#4-recovery-upgrades-and-key-custody)
 
 ## Release and rollback
 
 Use the **classcheck-id** ForgeGraph target for subsequent Nathan releases. Verify the app binding and API audience for the stage. Preserve host-only cookie settings and the prior ClassCheck web and Nathan Worker versions. Roll back a Worker version while retaining its D1 and expand-only application data. The one-time bootstrap leaves completed ownership, revoked invitations, disabled clients and all later grants intact on re-execution.
+
+## App Review codes
+
+Apple reviewers cannot receive the emailed code, so give them a review code for a dedicated reviewer account. The purpose, eligibility rules and threat model are described in [Standalone application sign-in](../../docs/app-auth.md#app-review-codes). A review code is a standing credential for a real account. Bind it to one native client and one address, keep expiry short, and rotate or revoke it promptly.
+
+Prerequisites: the reviewer account is admitted through ClassCheck provisioning and has an active membership. It has signed in once with an emailed code so that its mailbox is verified. It holds no admin role, grant, second factor or passkey. Run every command from the Nathan checkout root with an account-authorized `CLOUDFLARE_API_TOKEN`. `add` and `rotate` also need the stage's `NATHAN_ADMIN_EMAILS` so operator addresses are refused locally. D1 refuses them again in the same transaction. Only `classcheck-parent-<stage>` and `classcheck-driver-<stage>` are accepted. Without `--apply`, a change is only described.
+
+```sh
+export NATHAN_ADMIN_EMAILS="$(cd deploy/classcheck-id && forge secret get NATHAN_ADMIN_EMAILS --stage "$stage")"
+node deploy/classcheck-id/review-logins.mjs staging add --client classcheck-parent-staging --email appreview@classcheck.io           # dry run
+node deploy/classcheck-id/review-logins.mjs staging add --client classcheck-parent-staging --email appreview@classcheck.io --apply   # 90 days
+node deploy/classcheck-id/review-logins.mjs staging list
+```
+
+`add` generates the code locally and never prints it. It writes the code to `~/.config/nathan-review-codes/<stage>/<client>/<email>.code` (file `0600`, directories `0700`) and prints only that path. Paste the code from the file into App Store Connect's review notes and do not copy it anywhere else. `list` shows the client, address, created, rotated, expiry, revocation and last-use times and the use count, never digests.
+
+- **Llavero:** on production, `add` and `rotate` also store the new code as a new version of its vault-only Llavero reference, `classcheck-review-code-parent-production` or `classcheck-review-code-driver-production`, at keys.gmac.io. The script reads Llavero's agent token and Access pair from Llavero's ForgeGraph store and prints only the version id and fingerprint. If Llavero is unreachable, the D1 change still stands, the run exits 1, and `review-logins.mjs production store --client <id> --email <address>` re-sends the current file. `--no-llavero` skips the step. Staging codes stay local.
+- **Rotate** after each review cycle that shared the code, or if the file or notes may have leaked: `review-logins.mjs <stage> rotate --client <id> --email <address> [--days 90] --apply`. The previous code stops working when the batch commits, and the sessions it created end with it, as with revoke. JWT access tokens that were already issued stay valid until they expire, at most 900 seconds. Rotation is refused if the account is no longer eligible. In that case revoke instead.
+- **Revoke** when review ends or on any suspicion of misuse: `review-logins.mjs <stage> revoke --client <id> --email <address> --apply`. This marks the login revoked. In the same batch, it deletes the sessions that this login created and revokes their OAuth access and refresh tokens. It also removes the local code file. A revoked login can be re-added later with a fresh code.
+
+Each change commits with its `review_login_*` audit row in one D1 batch after the script verifies the stage's D1 UUID. A refused eligibility guard rolls back the whole batch. Check `review_code_sign_in` audit rows for unexpected failures or use outside a review window.

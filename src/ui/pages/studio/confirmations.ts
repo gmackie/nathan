@@ -26,9 +26,10 @@ const NL = "\n\n";
 // ---- Administrators and policy ----------------------------------------------------------------
 
 export const admins = {
-  grant: (email: string): Confirmation => ({
+  grant: (email: string, classCheck = false): Confirmation => ({
     title: "Grant administrator", phrase: "CONFIRM GRANT ADMIN " + email, confirmLabel: "Grant administrator",
-    question: "Grant administrator rights to verified Nathan account " + email + "?"
+    question: "Grant administrator rights to verified Nathan account " + email + "?" +
+      (classCheck ? " This address will be reserved for Studio and its ClassCheck customer sign-in will stop." : "")
   }),
   revoke: (id: string): Confirmation => ({
     title: "Revoke administrator", phrase: "CONFIRM REVOKE ADMIN " + id, destructive: true, confirmLabel: "Revoke",
@@ -273,4 +274,67 @@ export const samlIdp = {
     question: "Activate only after every SP has loaded the new metadata (at least 24 hours)."
   }),
   retire: (): Confirmation => ({ title: "Retire key", typed: true, destructive: true, phrase: "CONFIRM RETIRE SAML IDP KEY", question: "SPs stop trusting signatures made with this key." })
+};
+
+// ---- Directory attributes (NATH-61) -----------------------------------------------------------
+
+export const directory = {
+  ladder: (levels: string[]): Confirmation => ({
+    title: "Replace level ladder", phrase: "CONFIRM LEVEL LADDER", confirmLabel: "Replace ladder",
+    question: "Order levels from lowest to highest as: " + (levels.join(" < ") || "(empty)") + "?" + NL +
+      "Range rules (for example level at least IC5) use this order. Levels not on the ladder have no rank and match no range."
+  })
+};
+
+// ---- People directory (NATH-67) -----------------------------------------------------------------
+
+export const peopleDirectory = {
+  settings: (enabled: boolean, population: string, visible: string[]): Confirmation => ({
+    title: "Save people directory settings", phrase: "CONFIRM PEOPLE SETTINGS", confirmLabel: "Save",
+    destructive: population === "everyone" || visible.includes("email") || visible.includes("phone"),
+    question: (enabled ? "Turn the people directory ON for " + (population === "everyone" ? "EVERY active account" : "people with HR directory data") : "Turn the people directory OFF") +
+      "?" + NL + "Members will see: " + (visible.join(", ") || "only name, title, department and reporting line") + "."
+  })
+};
+
+// ---- Groups (NATH-62..65) ---------------------------------------------------------------------
+// Shared by Identity Studio and the owners' page (/groups); src/auth/groups/service.ts checks each phrase.
+
+const people = (n: number) => n + (n === 1 ? " person" : " people");
+
+export const groups = {
+  unfreeze: (id: string, adds: number, removes: number): Confirmation => ({
+    title: "Approve the held change", phrase: "CONFIRM UNFREEZE " + id, confirmLabel: "Approve and unfreeze",
+    question: "Unfreeze " + id + " and apply the change its rule computed: add " + people(adds) + " and remove " + people(removes) + "?" + NL +
+      "Nathan recomputes the change from current data when it applies it. The group's grants then follow its new membership."
+  }),
+  transfer: (id: string, email: string): Confirmation => ({
+    title: "Transfer primary ownership", phrase: "CONFIRM TRANSFER " + id + " TO " + email.toLowerCase(), confirmLabel: "Transfer",
+    question: "Make " + email + " the primary owner of " + id + "?" + NL +
+      "The current primary owner stays on as a secondary owner. Only the primary owner manages owners, approves frozen changes, attests and deletes the group."
+  }),
+  removeOwner: (id: string, email: string): Confirmation => ({
+    title: "Remove owner", phrase: "CONFIRM REMOVE OWNER " + id + " " + email.toLowerCase(), destructive: true, confirmLabel: "Remove owner",
+    question: "Remove " + email + " as an owner of " + id + "? They can no longer see or change this group."
+  }),
+  delete: (id: string, grants: number): Confirmation => ({
+    title: "Delete group", phrase: "CONFIRM DELETE GROUP " + id, destructive: true, confirmLabel: "Delete group",
+    question: "Delete " + id + " with its memberships, owners and overrides?" +
+      (grants ? NL + "It has " + grants + (grants === 1 ? " grant" : " grants") + ": everyone who gets access only through this group loses it." : "")
+  }),
+  attest: (id: string, members: number): Confirmation => ({
+    title: "Attest membership", confirmLabel: "Attest",
+    question: "Confirm that the " + people(members) + " in " + id + " should be there, and that its owners and grants are right?" + NL +
+      "Nathan records who attested, when, and a fingerprint of today's members. The next attestation is due in 90 days."
+  }),
+  convert: (id: string): Confirmation => ({
+    title: "Turn into a rule group", confirmLabel: "Use the rule",
+    question: "Let a rule decide who is in " + id + "? Its current members become the rule's; anyone the rule doesn't match leaves." + NL +
+      "A change of more than 25% of members (and at least 5 people) is held for the primary owner instead of applied."
+  }),
+  deleteGenerator: (id: string, groups: number): Confirmation => ({
+    title: "Delete generator", phrase: "CONFIRM DELETE GENERATOR " + id, destructive: true, confirmLabel: "Delete generator",
+    question: "Delete generator " + id + "? Its " + groups + (groups === 1 ? " group stays" : " groups stay") +
+      " with their grants, as ordinary rule groups with their last rule."
+  })
 };

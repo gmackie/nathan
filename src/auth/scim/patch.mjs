@@ -11,9 +11,12 @@
  *   sub-attribute paths such as "name.givenName" (Entra) or include id/schemas/meta (Okta);
  * - filtered paths: emails[type eq "work"].value (Entra), members[value eq "<id>"] (Okta);
  * - Entra removes group members with path "members" and a value array instead of a filter.
- * Attributes Nathan does not store (name, title, enterprise extension, ...) are accepted and ignored.
+ * Directory attributes (NATH-61: title, userType, the enterprise extension and Nathan's extension) are
+ * patched through src/shared/directory-attributes.mjs. Other attributes Nathan does not store (name,
+ * phoneNumbers, unknown extension sub-attributes, ...) are accepted and ignored.
  */
 import { SCIM_PATCH } from "./validation.mjs";
+import { patchScimAttribute, sameAttributes } from "../../shared/directory-attributes.mjs";
 
 export class ScimError extends Error {
   /** @param {number} status @param {string} scimType @param {string} detail */
@@ -35,7 +38,7 @@ const RESOURCE_ID = /^[0-9a-f-]{36}$/i;
 const ENTERPRISE = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user";
 const MAX_OPERATIONS = 100;
 /** Core User attributes Nathan accepts but does not store (lowercase, RFC 7643 §4.1). */
-const IGNORED_USER = new Set(["name", "nickname", "profileurl", "title", "usertype", "preferredlanguage", "locale", "timezone",
+const IGNORED_USER = new Set(["name", "nickname", "profileurl", "preferredlanguage", "locale", "timezone",
   "phonenumbers", "addresses", "ims", "photos", "roles", "entitlements", "x509certificates", "password", "groups"]);
 /** Keys of a pathless value object that describe the resource rather than change it. */
 const RESOURCE_KEYS = new Set(["id", "schemas", "meta"]);
@@ -87,13 +90,18 @@ function boundedEmails(emails) {
 }
 
 /**
- * @typedef {{ userName: string, externalId: string, displayName: string, emails: {value:string,type:string,primary:boolean}[], active: boolean }} StagedUser
+ * `attributeRejections` (output only): keys of directory attributes whose values were invalid and left unchanged.
+ * @typedef {{ userName: string, externalId: string, displayName: string, emails: {value:string,type:string,primary:boolean}[], active: boolean, attributes: Record<string,string>, attributeRejections?: string[] }} StagedUser
  * @param {StagedUser} current @param {any} body @returns {StagedUser}
  */
 export function applyUserPatch(current, body) {
-  const next = { ...current, emails: current.emails.map(e => ({ ...e })) };
+  /** @type {string[]} */
+  const rejected = [];
+  const next = { ...current, emails: current.emails.map(e => ({ ...e })), attributes: { ...(current.attributes ?? {}) } };
   /** @param {string} op @param {string} rawPath @param {unknown} value */
   const apply = (op, rawPath, value) => {
+    // NATH-61: never fails the request (a deprovisioning in the same PATCH must apply).
+    if (patchScimAttribute(next.attributes, op, rawPath, value, rejected)) return;
     const path = normalize(rawPath);
     if (path === "#enterprise" || IGNORED_USER.has(path.split(".")[0].split("[")[0])) return;
     if (path === "active") {
@@ -138,7 +146,7 @@ export function applyUserPatch(current, body) {
     for (const [key, item] of Object.entries(value)) if (!RESOURCE_KEYS.has(key.toLowerCase())) apply(op, key, item);
   }
   if (!EMAIL.test(next.userName) || next.userName.length > 254) throw invalidValue("SCIM userName must be a valid email");
-  return next;
+  return { ...next, attributeRejections: [...new Set(rejected)].sort() };
 }
 
 /** @param {unknown} members */
@@ -196,7 +204,7 @@ export function applyGroupPatch(current, body) {
 
 /** @param {StagedUser} a @param {StagedUser} b */
 export const sameUser = (a, b) => a.userName === b.userName && a.externalId === b.externalId && a.displayName === b.displayName &&
-  a.active === b.active && JSON.stringify(a.emails) === JSON.stringify(b.emails);
+  a.active === b.active && JSON.stringify(a.emails) === JSON.stringify(b.emails) && sameAttributes(a.attributes ?? {}, b.attributes ?? {});
 /** @param {StagedGroup} a @param {StagedGroup} b */
 export const sameGroup = (a, b) => a.displayName === b.displayName && a.externalId === b.externalId &&
   JSON.stringify([...a.members].sort()) === JSON.stringify([...b.members].sort());

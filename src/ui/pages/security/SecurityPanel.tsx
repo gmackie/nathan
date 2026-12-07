@@ -10,7 +10,7 @@
  * - The QR is inline SVG drawn from /security/api/totp-qr's module matrix, so img-src stays 'none'.
  * - All server-supplied text (status, passkey names, recovery codes) is rendered as React text.
  */
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -32,11 +32,11 @@ import type { ComponentType } from "react";
 import { authenticatorLink } from "../../../auth/totp-link.mjs";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../icon-defaults.ts";
 import {
-  api, addPasskey, bootstrapStatus, completeBootstrap, enableTotp, listPasskeys, passkeyStepUp, qrPath, totpQr, totpSecret,
+  api, addPasskey, bootstrapStatus, completeBootstrap, enableTotp, listPasskeys, passkeyStepUp, qrPath, redeemEnrollmentCode, totpQr, totpSecret,
   verifyTotp, type BootstrapStatus, type PasskeySummary, type QrMatrix
 } from "./security-client.ts";
 
-export type SecurityPanelProps = Record<string, never>;
+export interface SecurityPanelProps { managementHost?: boolean }
 
 type Tone = "info" | "success" | "error";
 interface Message { tone: Tone; text: string; lines?: string[] }
@@ -103,15 +103,20 @@ function Status({ id, message }: { id: string; message: Message | null }) {
 }
 
 function adminInstruction(status: BootstrapStatus) {
+  if (status.requiresFactorRecovery) return "Contact your Cloudflare account operator to recover your authenticator before adding a sign-in method.";
+  if (status.enrollmentCode === "code_required") return "Enter the one-time enrollment code your operator gave you, then add your first passkey or authenticator app on this page.";
   if (status.requiresSignIn) return "Sign in with your administrator identity provider, password, or passkey to continue.";
   if (status.requiresPasskeyRecovery) return status.isInitialAdmin
     ? "Contact your Cloudflare account operator for initial owner recovery. This installation requires a registered passkey."
     : "Ask an administrator to revoke your administrator grant. Then enroll a passkey on your Security page and ask them to restore your grant.";
+  if (status.pendingLegacyTotp) return "Enter the six-digit code from the app where you saved your original setup key to finish enrollment.";
+  if (status.managementTotp && status.totpVerified && !status.passkeys && status.requirements?.recentPasskey)
+    return "Enter your authenticator code below, then add your first passkey and verify it to open Studio.";
   if (status.sessionReady) return "Your administrator session is verified.";
   if (!status.ready && status.requirements?.totp && !status.totpVerified) return "This installation requires both a passkey and an authenticator app. Set up your authenticator app below.";
   if ((!status.ready && status.requirements?.passkey) || (status.requirements?.recentPasskey && !status.passkeys))
     return "Add a passkey below, then verify with it to open Studio.";
-  if (!status.ready) return "Choose a passkey (recommended) or set up an authenticator app below.";
+  if (!status.ready) return "Choose an authenticator app or a passkey below.";
   if (status.state !== "complete") return status.isInitialAdmin ? "Your authenticator is enrolled. Complete initial setup to continue." : "The initial administrator needs to complete setup.";
   if (status.requirements?.recentPasskey) return "Verify with your passkey to open Studio.";
   return "Verify with your enrolled passkey or enter a six-digit code from your authenticator app to open Studio.";
@@ -122,22 +127,49 @@ function AdminSetup({ admin, busy, message, signIn, finishSetup, stepUp, checkSt
   signIn: () => void; finishSetup: () => void; stepUp: () => void; checkStatus: () => void;
 }) {
   return (
-    <Section id="admin-setup" title="Administrator setup" icon={ShieldCheck} hidden={!admin}>
+    <Section id="admin-setup" title={admin?.state === "complete" ? "Administrator access" : "Administrator setup"} icon={ShieldCheck} hidden={!admin && !message}>
       {admin && <p style={S.muted}>{adminInstruction(admin)}</p>}
       <div style={S.actions}>
-        {admin?.requiresSignIn ? <Button variant="primary" disabled={busy} onClick={signIn}>Sign in for Studio</Button> : !admin?.requiresPasskeyRecovery && <>
-          {admin?.isInitialAdmin && admin.state !== "complete" && <Button id="admin-finish" variant="primary"
+        {admin?.requiresSignIn && !admin.requiresFactorRecovery &&
+          <Button variant="primary" disabled={busy} onClick={signIn}>Sign in for Studio</Button>}
+        {admin && !admin.requiresSignIn && !admin.requiresFactorRecovery && !admin.requiresPasskeyRecovery && <>
+          {admin.isInitialAdmin && admin.state !== "complete" && <Button id="admin-finish" variant="primary"
             disabled={busy || !admin.ready} onClick={finishSetup}>Complete initial setup</Button>}
-          {admin?.sessionReady ? <LinkButton href="/studio" variant="primary">Open Identity Studio</LinkButton> : <>
-            {admin?.passkeys ? <Button id="admin-stepup" variant="secondary" icon={icon(Fingerprint)}
+          {admin.sessionReady ? (admin.managementHost
+            ? <LinkButton href="/studio/users" variant="primary">Open user management</LinkButton>
+            : <LinkButton href="/studio" variant="primary">Open Identity Studio</LinkButton>) : <>
+            {admin.passkeys ? <Button id="admin-stepup" variant="secondary" icon={icon(Fingerprint)}
               disabled={busy} onClick={stepUp}>Verify with passkey</Button> : <Link href="#passkeys-section">Set up a passkey</Link>}
-            {admin?.totpVerified && !admin.requirements?.recentPasskey && <Link href="#totp-code">Use an authenticator code</Link>}
-            {!admin?.totpVerified && <Link href="#totp">Set up an authenticator app</Link>}
+            {(admin.pendingLegacyTotp || (admin.totpVerified && (!admin.requirements?.recentPasskey || (admin.managementTotp && !admin.passkeys)))) &&
+              <Link href="#totp-code">Use an authenticator code</Link>}
+            {!admin.totpVerified && !admin.pendingLegacyTotp && <Link href="#totp">Set up an authenticator app</Link>}
           </>}
         </>}
         <Button id="admin-status" variant="secondary" disabled={busy} onClick={checkStatus}>Refresh status</Button>
       </div>
       <Status id="admin-setup-status" message={message} />
+    </Section>
+  );
+}
+
+/**
+ * NATH-51: the operator's one-time enrollment code. Shown only while this session needs one; the
+ * server consumes it and binds it to this session, which alone may then add the first factor.
+ */
+function EnrollmentCode({ busy, value, setValue, submit, message }: {
+  busy: boolean; value: string; setValue: (v: string) => void; submit: () => void; message: Message | null;
+}) {
+  return (
+    <Section id="enrollment-code" title="Enrollment code" icon={Key}>
+      <p style={S.muted}>Your operator gave you a one-time code when they made you an administrator. Enter it here, then add your first passkey or authenticator app in this same session within 30 minutes. It works once.</p>
+      <TextField id="enrollment-code-input" label="Enrollment code">
+        <Input id="enrollment-code-input" aria-label="Enrollment code" autoComplete="one-time-code" spellCheck={false}
+          maxLength={40} value={value} onChange={e => setValue(e.currentTarget.value)} />
+      </TextField>
+      <div style={S.actions}>
+        <Button id="enrollment-code-submit" variant="primary" disabled={busy || value.trim().length < 25} onClick={submit}>Use code</Button>
+      </div>
+      <Status id="enrollment-code-status" message={message} />
     </Section>
   );
 }
@@ -152,9 +184,9 @@ function QrCode({ matrix }: { matrix: QrMatrix }) {
   );
 }
 
-function TotpSetup({ totpUri, qr, recoveryCodes, hydrated, copy }: {
+function TotpSetup({ totpUri, qr, recoveryCodes, hydrated, managementHost, copy }: {
   totpUri: string | null; qr: QrMatrix | null | "unavailable"; recoveryCodes: string[] | null;
-  hydrated: boolean; copy: (text: string, done: string) => void;
+  hydrated: boolean; managementHost: boolean; copy: (text: string, done: string) => void;
 }) {
   const { secret, grouped } = totpSecret(totpUri ?? "");
   // The only href the built-in authenticator link ever gets.
@@ -195,7 +227,7 @@ function TotpSetup({ totpUri, qr, recoveryCodes, hydrated, copy }: {
         <code id="totp-secret" style={S.mono}>{grouped}</code>
       </div>
 
-      <div id="totp-setup" style={{ display: recoveryCodes ? "grid" : "none", gap: 8 }}>
+      {!managementHost && <div id="totp-setup" style={{ display: recoveryCodes ? "grid" : "none", gap: 8 }}>
         <Banner variant="alert" icon={icon(Key)} title="Recovery codes"
           description="Shown once. Copy them to a secure offline manager now; each code works one time." />
         {recoveryCodes && recoveryCodes.length ? (
@@ -207,12 +239,12 @@ function TotpSetup({ totpUri, qr, recoveryCodes, hydrated, copy }: {
             </div>
           </>
         ) : null}
-      </div>
+      </div>}
     </div>
   );
 }
 
-export function SecurityPanel(_props: SecurityPanelProps) {
+export function SecurityPanel({ managementHost = false }: SecurityPanelProps) {
   const [hydrated, setHydrated] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -220,12 +252,16 @@ export function SecurityPanel(_props: SecurityPanelProps) {
   const [adminMessage, setAdminMessage] = useState<Message | null>(null);
 
   // TOTP
-  const [password, setPassword] = useState("");
+  const passwordInput = useRef<HTMLInputElement>(null);
   const [totpUri, setTotpUri] = useState<string | null>(null);
   const [qr, setQr] = useState<QrMatrix | null | "unavailable">(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [code, setCode] = useState("");
   const [totpMessage, setTotpMessage] = useState<Message | null>(null);
+
+  // NATH-51 enrollment code
+  const [enrollmentCode, setEnrollmentCode] = useState("");
+  const [codeMessage, setCodeMessage] = useState<Message | null>(null);
 
   // Passkeys
   const [passkeyMessage, setPasskeyMessage] = useState<Message | null>(null);
@@ -238,19 +274,29 @@ export function SecurityPanel(_props: SecurityPanelProps) {
 
   useEffect(() => {
     setHydrated(true);
-    void bootstrapStatus().then(showBootstrap).catch(() => setAdmin(null));
-  }, []);
+    void bootstrapStatus().then(showBootstrap).catch(() => {
+      if (managementHost || new URLSearchParams(location.search).get("setup") === "admin")
+        setAdminMessage({ tone: "error", text: "Could not load your setup requirements. Refresh the status to try again." });
+    });
+  }, [managementHost]);
 
   const run = (work: () => Promise<void>) => async () => {
     setBusy(true);
     try { await work(); } finally { setBusy(false); }
   };
   const disabled = !hydrated || busy;
-  const factorsDisabled = disabled || admin?.requiresPasskeyRecovery || admin?.requiresSignIn;
+  const codeRequired = admin?.enrollmentCode === "code_required";
+  const factorsDisabled = disabled || (managementHost && !admin) || admin?.requiresFactorRecovery ||
+    admin?.requiresPasskeyRecovery || admin?.requiresSignIn || codeRequired;
 
   const signIn = run(async () => {
     try { await api("/sign-out", "POST", {}); location.assign("/sign-in?setup=admin"); }
     catch (e) { setAdminMessage({ tone: "error", text: errorText(e) }); }
+  });
+
+  const signInForPasskey = run(async () => {
+    try { await api("/sign-out", "POST", {}); location.assign("/sign-in?setup=passkey"); }
+    catch (e) { setPasskeyMessage({ tone: "error", text: errorText(e) }); }
   });
 
   const checkStatus = run(async () => {
@@ -259,10 +305,12 @@ export function SecurityPanel(_props: SecurityPanelProps) {
   });
 
   const finishSetup = run(async () => {
-    if (!confirm(admin?.totpVerified ? "Have you saved your authenticator recovery codes? Complete administrator setup?" : "Complete administrator setup with your passkey?")) return;
+    if (!managementHost && !confirm(admin?.totpVerified ? "Have you saved your authenticator recovery codes? Complete administrator setup?" : "Complete administrator setup with your passkey?")) return;
     try {
       await completeBootstrap();
-      showBootstrap(await bootstrapStatus());
+      const status = await bootstrapStatus();
+      if (managementHost && status.sessionReady) location.assign("/studio/users");
+      else showBootstrap(status);
     } catch (e) { setAdminMessage({ tone: "error", text: errorText(e) }); }
   });
 
@@ -271,18 +319,28 @@ export function SecurityPanel(_props: SecurityPanelProps) {
       await passkeyStepUp();
       setAdminMessage({ tone: "success", text: "Fresh passkey authentication completed. Redirecting to Identity Studio." });
       const status = await bootstrapStatus();
-      if (status.sessionReady) location.assign("/studio");
+      if (status.sessionReady) location.assign(managementHost ? "/studio/users" : "/studio");
       else showBootstrap(status);
     } catch (e) { setAdminMessage({ tone: "error", text: errorText(e) }); }
   });
 
+  const useCode = run(async () => {
+    try {
+      await redeemEnrollmentCode(enrollmentCode);
+      setEnrollmentCode("");
+      setCodeMessage(null);
+      showBootstrap(await bootstrapStatus());
+    } catch (e) { setCodeMessage({ tone: "error", text: errorText(e) }); }
+  });
+
   const startTotp = run(async () => {
     try {
-      const result = await enableTotp(password);
+      // Autofill can populate the server-rendered password field before hydration.
+      const result = await enableTotp(passwordInput.current?.value ?? "");
       const uri = String(result.totpURI || "");
       setTotpUri(uri);
       setQr(null);
-      setRecoveryCodes(Array.isArray(result.backupCodes) ? result.backupCodes.map(String) : []);
+      if (!managementHost) setRecoveryCodes(Array.isArray(result.backupCodes) ? result.backupCodes.map(String) : []);
       setTotpMessage({ tone: "info", text: "Enter the 6-digit code to verify enrollment." });
       setQr((await totpQr(uri)) ?? "unavailable");
     } catch (e) { setTotpMessage({ tone: "error", text: errorText(e) }); }
@@ -297,8 +355,12 @@ export function SecurityPanel(_props: SecurityPanelProps) {
     try {
       await verifyTotp(code);
       setCode("");
-      setTotpMessage({ tone: "success", text: "Authenticator code verified." });
-      if (admin) showBootstrap(await bootstrapStatus());
+      setTotpMessage({ tone: "success", text: admin && !admin.totpVerified ? "TOTP enrollment verified." : "Authenticator code verified." });
+      if (admin) {
+        const status = await bootstrapStatus();
+        if (managementHost && status.sessionReady && location.hash !== "#passkeys-section") location.assign("/studio/users");
+        else showBootstrap(status);
+      }
     } catch (e) { setTotpMessage({ tone: "error", text: errorText(e) }); }
   });
 
@@ -323,34 +385,43 @@ export function SecurityPanel(_props: SecurityPanelProps) {
       <AdminSetup admin={admin} busy={disabled} message={adminMessage} signIn={signIn}
         finishSetup={finishSetup} stepUp={stepUp} checkStatus={checkStatus} />
 
+      {codeRequired && <EnrollmentCode busy={disabled} value={enrollmentCode} setValue={setEnrollmentCode} submit={useCode} message={codeMessage} />}
+
       <Section id="totp" title="Authenticator application (TOTP)" icon={DeviceMobile}>
         <p style={S.muted}>
-          {admin?.totpVerified ? "Enter the current six-digit code from your authenticator app." : "Connect your authenticator app, save the recovery codes, and enter a six-digit code to verify setup."}
+          {managementHost ? "If you lose your only Studio authenticator, contact your Cloudflare account operator for recovery."
+            : admin?.totpVerified ? "Enter the current six-digit code from your authenticator app." : "Connect your authenticator app, save the recovery codes, and enter a six-digit code to verify setup."}
         </p>
-        {!admin?.totpVerified && <>
+        {!admin?.totpVerified && !admin?.pendingLegacyTotp && !admin?.requiresFactorRecovery && <>
           <TextField id="password" label="Password (if this account uses password login)">
             <Input id="password" aria-label="Password" type="password" autoComplete="current-password"
-              value={password} onChange={e => setPassword(e.currentTarget.value)} />
+              ref={passwordInput} />
           </TextField>
           <div style={S.actions}>
             <Button id="totp-start" variant="primary" disabled={factorsDisabled} onClick={startTotp}>Set up authenticator app</Button>
           </div>
         </>}
 
-        <TotpSetup totpUri={totpUri} qr={qr} recoveryCodes={recoveryCodes} hydrated={hydrated} copy={copy} />
+        <TotpSetup totpUri={totpUri} qr={qr} recoveryCodes={recoveryCodes} hydrated={hydrated} managementHost={managementHost} copy={copy} />
 
-        <TextField id="totp-code" label="Six-digit code">
-          <Input id="totp-code" aria-label="Six-digit code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}"
-            maxLength={6} value={code} onChange={e => setCode(e.currentTarget.value)} />
-        </TextField>
-        <div style={S.actions}>
-          <Button id="totp-verify" variant="primary" disabled={factorsDisabled || !/^[0-9]{6}$/.test(code)} onClick={verify}>Verify code</Button>
-        </div>
+        <form className="nathan-stack" onSubmit={event => { event.preventDefault(); void verify(); }}>
+          <TextField id="totp-code" label="Six-digit code">
+            <Input id="totp-code" aria-label="Six-digit code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}"
+              disabled={factorsDisabled} required maxLength={6} value={code} onChange={e => setCode(e.currentTarget.value)} />
+          </TextField>
+          <div style={S.actions}>
+            <Button id="totp-verify" type="submit" variant="primary" disabled={factorsDisabled || !/^[0-9]{6}$/.test(code)}>Verify code</Button>
+          </div>
+        </form>
         <Status id="totp-status" message={totpMessage} />
       </Section>
 
       <Section id="passkeys-section" title="Passkeys" icon={Fingerprint}>
-        <p style={S.muted}>We recommend a passkey for phishing-resistant sign-in. Use your device’s screen lock or a hardware security key.</p>
+        <p style={S.muted}>Use your device’s screen lock or a hardware security key for phishing-resistant sign-in.</p>
+        {managementHost && !admin?.requiresFactorRecovery && <>
+          <p style={S.muted}>If your last sign-in was over 24 hours ago, sign in again. You’ll return here to add your passkey.</p>
+          <Button variant="secondary" disabled={factorsDisabled} onClick={signInForPasskey}>Sign in again to add a passkey</Button>
+        </>}
         <div style={S.actions}>
           <Button id="passkey-add" variant="primary" icon={icon(Fingerprint)} disabled={factorsDisabled}
             onClick={enrol("", "Passkey")}>Add passkey</Button>

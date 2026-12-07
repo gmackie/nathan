@@ -24,7 +24,7 @@ Through the supported oauth-provider `extensions[].claims.accessToken` hook (`sr
 | --- | --- | --- |
 | `principal_kind` | every JWT access token | `user`, `machine` or `agent`, see below |
 | `roles` | user and agent-for-user tokens whose requested audiences are **all** registered and bound to the **same** app, when the evaluator allows the user and they hold roles | sorted role keys from NATH-13's evaluator for that app. A **hint** for simple apps; omitted otherwise |
-| `nathan_amr` | verified primary method for this live session | `["pop"]` for a passkey, `["email"]` for hosted email sign-in |
+| `nathan_amr` | verified primary method for this live session | `["pop"]` for a passkey, `["email"]` for hosted email sign-in, `["review_code"]` for an [App Review code](app-auth.md#app-review-codes) |
 | `nathan_acr` | live session with verified passkey evidence | `urn:nathan:acr:passkey` |
 | `nathan_auth_time` | live session with verified passkey evidence | when the passkey assertion was verified (seconds since epoch) |
 
@@ -153,7 +153,7 @@ Gatekeeper's principal id is `principal:<url-encoded issuer>:sub:<url-encoded su
 
 ## Remote MCP tokens
 
-Tokens from Nathan's MCP authorization server ([remote-mcp.md](remote-mcp.md), NATH-14) follow this profile with the same issuer and keys: `aud` is the MCP server's resource URL, `principal_kind` is always `agent`, `sub` is the user, `scope` holds the scopes effective at issuance, and they live 300 s. To accept them in Gatekeeper, use the entry above with `audience` set to the MCP resource. Gatekeeper sees the signature only; the MCP server's `nathanMcp()` additionally checks the live grant, so a revoked connection stops there within 60 s and at Gatekeeper when the token expires. They are `agent` tokens, so the live-session rule for `user` tokens does not apply: a connection deliberately outlives the browser session that approved it (30 days with refresh). Instead every refresh and grant check runs the NATH-13 evaluator, so banning the user, removing their role or disabling the app stops new tokens at once.
+Tokens from Nathan's MCP authorization server ([remote-mcp.md](remote-mcp.md), NATH-14) follow this profile with the same issuer and keys: `aud` is the MCP server's resource URL, `principal_kind` is always `agent`, `sub` is the user, `scope` holds the scopes effective at issuance, and they live 300 s. To accept them in Gatekeeper, use the entry above with `audience` set to the MCP resource. Gatekeeper sees the signature only; the MCP server's `nathanMcp()` additionally checks the live grant, so a revoked connection stops there within 60 s and at Gatekeeper when the token expires. They are `agent` tokens, so the live-session rule for `user` tokens does not apply: a connection deliberately outlives the browser session that approved it (30 days, sliding with each refresh up to 90 days from consent). Instead every refresh and grant check runs the NATH-13 evaluator, so banning the user, removing their role or disabling the app stops new tokens at once.
 
 ## Roles: read the directory, not the token
 

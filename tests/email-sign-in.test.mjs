@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
+import { identityMigrationNames } from "../scripts/lib/identity-migrations.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { consumeAddressLimit, reserveProofAttempt, releaseProofAttempt, auditRefusedProof, pruneEmailOtpLimits, FAILURE_BUDGET } from "../src/auth/email-otp-policy.mjs";
 import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
-import { emailTarget, liveAdminSession, reserveEmailDelivery, publishEmailDelivery } from "../src/auth/email-sign-in-policy.ts";
+import { awaitPublication, emailTarget, liveAdminSession, reserveEmailDelivery, publishEmailDelivery } from "../src/auth/email-sign-in-policy.ts";
 import { allowRequests } from "../src/auth/request-limit.ts";
 import { evidenceClaims } from "../src/shared/token-claims.mjs";
 
@@ -56,8 +57,13 @@ test("email evidence is bound to a session and cannot assert admin assurance", (
   assert.deepEqual(evidenceClaims(row, { userId: "member", sessionId: "session-1" }), { nathan_amr: ["email"] });
   assert.deepEqual(evidenceClaims(row, { userId: "another", sessionId: "session-1" }), {});
   assert.deepEqual(evidenceClaims(row, { userId: "member", sessionId: "old-session" }), {});
-  for (const script of ["pack-release", "verify-release"])
-    assert.match(readFileSync("scripts/" + script + ".mjs", "utf8"), /0019_email_otp\.sql","0020_hosted_email_sign_in\.sql","0021_email_delivery_order\.sql/);
+});
+
+test("the identity migration inventory keeps hosted email schema in upgrade order", async () => {
+  const migrations = await identityMigrationNames("migrations");
+  assert.deepEqual(migrations.slice(18, 21), [
+    "0019_email_otp.sql", "0020_hosted_email_sign_in.sql", "0021_email_delivery_order.sql"
+  ]);
 });
 
 test("the invitation and new user roll back together and an active directory subject can be admitted", async () => {
@@ -198,4 +204,33 @@ test("an older accepted delivery cannot resurrect its challenge after a newer de
   publishFromPreviousWorker.run(email, newer.expires_at + 1);
   assert.equal(raw.prepare("SELECT generation FROM nathan_email_sign_ins WHERE email=?").get(email).generation, "prior");
   raw.close();
+});
+
+test("before publication, a review code's wait reads publication state only after the code matches", async () => {
+  const raw = migratedDatabase(), base = d1(raw), seen = [];
+  const db = { prepare: sql => { seen.push(sql); return base.prepare(sql); }, batch: statements => base.batch(statements) };
+  const email = "review@example.test", query = "client_id=c&sig=s";
+  const flow = { id: "f1", generation: "g1", email, invitation_id: null, subject_id: null, oauth_query: query, second_factor: null };
+  const delivery = await reserveEmailDelivery(base, flow);
+  const asked = [];
+  const refuse = async (...args) => { asked.push(args); return false; };
+  const reads = async () => { seen.length = 0; const result = await awaitPublication(db, "f1", refuse, 40, 10); return { result, reads: [...seen] }; };
+
+  // A code that does not match does the same reads, published or not: nothing tells the two apart.
+  const before = await reads();
+  await publishEmailDelivery(base, { ...flow, subject_id: "u" }, delivery);
+  const after = await reads();
+  assert.deepEqual(before, after);
+  assert.deepEqual(before, { result: false, reads: [before.reads[0]] });
+  assert.match(before.reads[0], /nathan_email_flow_requests/);
+  assert.deepEqual(asked, [[email, query], [email, query]], "the check gets the request's address and signed query");
+
+  // A matching code sees the published flow at once, and waits out a flow that stays unpublished.
+  assert.equal(await awaitPublication(db, "f1", async () => true, 40, 10), true);
+  await reserveEmailDelivery(base, { ...flow, id: "f2", generation: "g2" });
+  const started = Date.now();
+  assert.equal(await awaitPublication(db, "f2", async () => true, 60, 10), false);
+  assert.ok(Date.now() - started >= 60);
+  // No request on record (throttled, unknown or expired id): nothing to match, no wait.
+  assert.equal(await awaitPublication(db, "missing", async () => true, 60, 10), false);
 });

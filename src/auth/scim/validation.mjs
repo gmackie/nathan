@@ -1,3 +1,4 @@
+import {scimUserAttributes} from "../../shared/directory-attributes.mjs";
 export const SCIM_USER="urn:ietf:params:scim:schemas:core:2.0:User";
 export const SCIM_GROUP="urn:ietf:params:scim:schemas:core:2.0:Group";
 export const SCIM_LIST="urn:ietf:params:scim:api:messages:2.0:ListResponse";
@@ -35,7 +36,9 @@ export function validateScimUser(body){
      e.value.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.value)))
     throw Error("Invalid SCIM emails");
   const displayName=(body.displayName||body.name?.formatted||userName).slice(0,256);
-  return {userName,externalId,active,displayName,
+  // NATH-61: invalid directory attributes are dropped (keys reported), never a refusal.
+  const {attributes,rejected:attributeRejections}=scimUserAttributes(body);
+  return {userName,externalId,active,displayName,attributes,attributeRejections,
     emails:emails.map(e=>({value:e.value.toLowerCase(),type:e.type==="work"?"work":"other",primary:e.primary===true}))};
 }
 export function validateScimGroup(body){

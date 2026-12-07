@@ -7,11 +7,12 @@ export class CloudflareClient {
   async request(path, options = {}) {
     if (!path.startsWith("/") || path.startsWith("//")) throw Error("Invalid API path");
     const headers = { Authorization: "Bearer " + this.token };
-    if (options.body) headers["Content-Type"] = "application/json";
+    const multipart = options.body instanceof FormData;
+    if (options.body && !multipart) headers["Content-Type"] = "application/json";
     const response = await fetch("https://api.cloudflare.com/client/v4" + path, {
       method: options.method || "GET",
       headers,
-      body: options.body ? JSON.stringify(options.body) : undefined,
+      body: multipart ? options.body : options.body ? JSON.stringify(options.body) : undefined,
       redirect: "error",
       signal: AbortSignal.timeout(12000)
     });
@@ -44,9 +45,10 @@ export class CloudflareClient {
     }
     throw Error("D1 inventory exceeds the safe discovery limit");
   }
-  async workerDomains() {
+  async workerDomains(hostname) {
     if(!this.accountId)throw Error("Account ID required");
-    const rows=await this.request("/accounts/"+this.accountId+"/workers/domains");
+    const filter = hostname ? "?hostname=" + encodeURIComponent(hostname) : "";
+    const rows=await this.request("/accounts/"+this.accountId+"/workers/domains" + filter);
     if(!Array.isArray(rows))throw Error("Unexpected Worker custom-domain inventory");
     return rows;
   }
@@ -130,6 +132,32 @@ export class CloudflareClient {
     if (!this.accountId) throw Error("Account ID required");
     return this.request("/accounts/" + this.accountId + "/d1/database", { method: "POST", body: { name } });
   }
+  /** NATH-23: bindings and settings of an existing Worker (variables and binding targets, never secret values). */
+  async workerSettings(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/settings");
+  }
+  async workerSubdomain(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/subdomain");
+  }
+  async disableWorkerSubdomain(workerName) {
+    if (!/^[a-z0-9-]{1,63}$/.test(workerName)) throw Error("Invalid Worker name");
+    return this.request("/accounts/" + this.accountId + "/workers/scripts/" + workerName + "/subdomain",
+      { method: "POST", body: { enabled: false, previews_enabled: false } });
+  }
+  async zoneWorkerRoutes(zoneId) {
+    if (!/^[a-f0-9]{32}$/.test(zoneId)) throw Error("Invalid Cloudflare zone ID");
+    const rows = await this.request("/zones/" + zoneId + "/workers/routes");
+    if (!Array.isArray(rows)) throw Error("Unexpected Worker route inventory");
+    return rows;
+  }
+  /** Attaches one exact hostname. Callers must have proven the hostname free or already theirs. */
+  async attachWorkerDomain({ hostname, zoneId, service }) {
+    if (!/^[a-f0-9]{32}$/.test(zoneId) || !/^[a-z0-9-]{1,63}$/.test(service)) throw Error("Invalid custom domain request");
+    return this.request("/accounts/" + this.accountId + "/workers/domains", { method: "PUT",
+      body: { hostname, zone_id: zoneId, service, environment: "production", enabled: true, previews_enabled: false } });
+  }
 }
 export function zoneForHostname(zones, hostname) {
   return zones.filter(z => hostname === z.name || hostname.endsWith("." + z.name))
@@ -158,25 +186,56 @@ export async function ensureIdpSecrets(client, workerName, putSecret) {
  * DNS records at the identity hostname conflict unless they are the record Cloudflare
  * manages for this installation's own Worker custom domain (a re-run or upgrade).
  */
-export function hostnameConflicts(records, domains, hostname, workerName) {
-  const ownsHostname = domains.some(d => d.hostname === hostname && d.service === workerName);
-  return ownsHostname ? [] : records;
+export function hasIdentityDomain(domains, hostname, worker, zoneId) {
+  if (!Array.isArray(domains)) throw Error("Invalid Worker domain inventory");
+  const matches = domains.filter(domain => domain.hostname === hostname);
+  if (!matches.length) return false;
+  const [domain] = matches;
+  // The script endpoint publishes to the service's production environment.
+  if (matches.length !== 1 || domain.service !== worker || domain.zone_id !== zoneId ||
+      domain.environment !== "production" || domain.enabled === false || domain.previews_enabled)
+    throw Error("Existing Worker custom domain differs from the installation");
+  return true;
 }
-export async function inspectDeployment(client, cfg) {
+/** Use the guarded custom-domain publish operation used by Wrangler itself. A single-host,
+ * non-replacing request lets the API check DNS and Worker ownership when it commits. */
+export async function publishIdentityDomains(client, cfg, hosts) {
+  const worker = cfg.name + "-auth";
+  const base = "/accounts/" + client.accountId + "/workers";
+  const zones = await client.zones();
+  for (const hostname of hosts) {
+    const zone = zoneForHostname(zones, hostname);
+    if (!zone || zone.status !== "active") throw Error("Cannot publish a hostname outside an active zone");
+    const path = base + "/domains?hostname=" + encodeURIComponent(hostname);
+    if (hasIdentityDomain(await client.request(path), hostname, worker, zone.id)) continue;
+    const origins = [{ hostname, zone_id: zone.id, enabled: true, previews_enabled: false }];
+    await client.request(base + "/scripts/" + worker + "/domains/records", { method: "PUT", body: {
+      origins, override_scope: false, override_existing_origin: false, override_existing_dns_record: false
+    } });
+    const readback = await client.request(path);
+    if (!hasIdentityDomain(readback, hostname, worker, zone.id))
+      throw Error("Worker domain attachment could not be verified");
+  }
+}
+
+export async function inspectDeployment(client, cfg, { verifyDomain = false } = {}) {
   const [zones, workers, existingDatabase] = await Promise.all([
     client.zones(), client.workers(), client.databaseNamed(cfg.database.name)
   ]);
+  if (!Array.isArray(workers) || workers.some(w => !w || typeof w.id !== "string" || !w.id))
+    throw Error("Cannot verify the existing Worker inventory");
   const zone = zoneForHostname(zones, cfg.hostname);
   const records = zone ? await client.dnsRecords(zone.id, cfg.hostname) : [];
-  // Custom-domain inventory is read only when there is something to explain, so a
-  // first install does not need Workers custom-domain read permission.
-  const conflicts = records.length
-    ? hostnameConflicts(records, await client.workerDomains(), cfg.hostname, cfg.name + "-auth")
-    : [];
+  const authWorker = workers.find(w => w.id === cfg.name + "-auth");
+  const attached = zone && (verifyDomain || records.length > 0) &&
+    hasIdentityDomain(await client.workerDomains(cfg.hostname), cfg.hostname, cfg.name + "-auth", zone.id);
+  if (attached && !authWorker) throw Error("Existing identity domain requires its matching Worker");
+  const conflicts = attached ? [] : records;
   return {
     accountId: client.accountId,
     zone: zone ? { id: zone.id, name: zone.name, status: zone.status } : null,
-    existingAuthWorker: Array.isArray(workers) && workers.some(w => w.id === cfg.name + "-auth"),
+    existingAuthWorker: Boolean(authWorker),
+    workerMigrationTag: authWorker?.migration_tag ?? null,
     existingDatabase,
     dnsConflicts: conflicts.map(x => ({ type: x.type, name: x.name, id: x.id })),
     warning: !zone ? "No active Cloudflare zone for requested hostname" : null

@@ -18,13 +18,14 @@
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
+import { Link } from "@cloudflare/kumo/components/link";
 import type { ReactNode } from "react";
 import { renderPage } from "../ui/render.tsx";
 import { AuthLayout } from "../ui/layouts/AuthLayout.tsx";
 import { RefusalPage } from "../ui/layouts/RefusalPage.tsx";
 import { NathanIcon, ProviderIcon } from "../ui/icons.tsx";
 import type { ResolvedAppearance } from "../ui/appearance.ts";
-import { displayName } from "../shared/providers.mjs";
+import { signInLabel } from "../shared/providers.mjs";
 
 export interface HostedPageOptions {
   /** Issuer host for the fixed footer (for example id.example.com). */
@@ -34,9 +35,14 @@ export interface HostedPageOptions {
 }
 
 export interface SignInOptions extends HostedPageOptions {
+  passkeySetup?: boolean;
+  managementAccount?: string;
+  managementPasswordHref?: string;
   /** The ?error= code a refused sign-in returned with (NATH-16/19). */
   error?: string | null;
   emailHref?: string;
+  /** Button text per provider id (providerLabels); otherwise signInLabel's default. NATH-51. */
+  labels?: Readonly<Record<string, string>>;
 }
 
 /** Fixed explanations for refusal codes a sign-in can return with. The code is always shown too. */
@@ -76,14 +82,15 @@ const needsScript = { "data-needs-script": "", disabled: true } as const;
 
 export function signInPage(providers: string[], passwordEnabled: boolean, enterpriseSso = false, opts: SignInOptions = {}): Response {
   const { appearance, issuer } = opts;
-  const primary = primaryMethod(appearance, providers, passwordEnabled);
+  const primary = opts.managementAccount && passwordEnabled ? "email" : primaryMethod(appearance, providers, passwordEnabled);
   const iconButtons = appearance?.layout.socialButtonsVariant === "iconButton";
   const error = signInErrorMessage(opts.error);
 
   const providerButtons = providers.length ? (
     <div className={iconButtons ? "nathan-providers-icons" : "nathan-providers"} key="providers">
       {providers.map(p => {
-        const label = "Continue with " + displayName(p);
+        // NATH-51: "Sign in with <name>" for the Nathan upstream; "Continue with <provider>" otherwise.
+        const label = opts.labels?.[p] ?? signInLabel(p);
         const variant = primary === "provider:" + p ? "primary" : "secondary";
         return iconButtons ? (
           <Button key={p} type="button" variant={variant} shape="square" size="lg" aria-label={label} title={label}
@@ -118,11 +125,12 @@ export function signInPage(providers: string[], passwordEnabled: boolean, enterp
     <section className="nathan-section" key="password">
       <h2 className="nathan-subtitle">Email and password</h2>
       <form className="nathan-form" method="post" action="/sign-in" data-password="" noValidate>
-        <Input label="Email" name="email" type="email" autoComplete="username" />
+        <Input label="Email" name="email" type="email" autoComplete="username" defaultValue={opts.managementAccount} readOnly={Boolean(opts.managementAccount)} />
         <Input label="Password" name="password" type="password" autoComplete="current-password" />
         <Button type="submit" variant={primary === "email" ? "primary" : "secondary"} size="lg" className="nathan-block"
           {...needsScript}>Sign in</Button>
       </form>
+      {opts.managementPasswordHref && <Link href={opts.managementPasswordHref}>Set or reset your management password</Link>}
       <form className="nathan-form" method="post" action="/sign-in" data-two-factor="" hidden noValidate>
         <Input label="Authenticator code" name="code" autoComplete="one-time-code" inputMode="numeric" />
         {/* The second step, shown only after the password step; then it is the page's one action. */}
@@ -148,8 +156,10 @@ export function signInPage(providers: string[], passwordEnabled: boolean, enterp
 
   return renderPage(
     <AuthLayout title="Sign in" issuer={issuer} appearance={appearance}>
-      <div className="nathan-stack" data-nathan-sign-in="">
-        <p className="nathan-muted">Use your configured identity provider, passkey, or approved enterprise account.</p>
+      <div className="nathan-stack" data-nathan-sign-in="" data-passkey-setup={opts.passkeySetup ? "" : undefined}>
+        <p className="nathan-muted">{opts.managementAccount && passwordEnabled
+          ? "Sign in with your management password or an enrolled passkey."
+          : "Use your configured identity provider, passkey, or approved enterprise account."}</p>
         <noscript>
           <Banner variant="alert" icon={<NathanIcon name="warning" />} description="Signing in needs JavaScript. Turn it on for this site and reload the page." />
         </noscript>
@@ -170,8 +180,9 @@ const OIDC_SCOPES: Readonly<Record<string, string>> = {
   offline_access: "Keep access while you are away (refresh tokens)"
 };
 
-export function consentPage(verified: boolean, clientName: string, scope: string, opts: HostedPageOptions = {}): Response {
-  const { issuer, appearance } = opts;
+export function consentPage(verified: boolean, clientName: string, scope: string,
+  opts: HostedPageOptions & { adminAgent?: { redirectUri: string } } = {}): Response {
+  const { issuer, appearance, adminAgent } = opts;
   if (!verified) {
     return renderPage(
       <RefusalPage title="Consent request not valid" message="Invalid or expired consent request. Start again from the application."
@@ -183,6 +194,12 @@ export function consentPage(verified: boolean, clientName: string, scope: string
   return renderPage(
     <AuthLayout title={clientName + " wants to access your account"} issuer={issuer} route={clientName} appearance={appearance}>
       <div className="nathan-stack" data-nathan-oauth-consent="">
+        {adminAgent ? (
+          <Banner variant="alert" icon={<NathanIcon name="warning" />}
+            description={"An AI agent or tool is asking for administrator access to this Nathan. Allow only if you started it yourself, just now. " +
+              "The sign-in code will go to " + (adminAgent.redirectUri || "an unknown address") +
+              (/\/oauth\/agent-callback$/.test(adminAgent.redirectUri) ? ", and you will be asked to paste the address into that agent." : ".")} />
+        ) : null}
         <p className="nathan-text">{"Client " + clientName + " requests access."}</p>
         <p className="nathan-text">{"Requested scopes: " + scope}</p>
         {scopes.length ? (

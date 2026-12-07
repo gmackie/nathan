@@ -1,0 +1,360 @@
+/**
+ * NATH-57: OIDC client registration through the admin MCP server, with sealed secret delivery.
+ *
+ * Callers reach these only through handleMcp's write gate (src/auth/mcp.ts): writes enabled on the
+ * deployment, a /mcp access token with nathan:admin, a verified allowlisted administrator whose
+ * token `sid` is a live session passing admin assurance (enrollment and step-up), the per-minute
+ * limit, and the tool's exact confirm string.
+ *
+ * - Registration goes through Better Auth's own adminCreateOAuthClient, called as that same
+ *   administrator session, so its validation and clientPrivileges check apply. The client is
+ *   disabled before anything is returned.
+ * - Better Auth's update, rotate and delete endpoints accept only the admin who created the client,
+ *   so those operations write the oauthClient row directly. They apply only to clients registered
+ *   here (nathan_mcp_client_registrations); Studio, realm, gateway and MCP-admin clients are refused.
+ * - No result, error or audit row contains a client secret. A new or rotated secret leaves the
+ *   Worker only as a JWE sealed to the caller's one-time key, parked for one pickup.
+ */
+import type { AuthEnv } from "./env";
+import { makeSignature } from "better-auth/crypto";
+import { audit } from "./admin-service";
+import { loadVerifiedRealm } from "./domain-realm";
+import {
+  registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
+  newClientSecret, newHandoffId, validHandoffId, hashClientSecret, HANDOFF_TTL_SECONDS,
+  registrationPurpose, validateAdminMcpRedirects, applicationTypeFor, ADMIN_MCP_PURPOSE, ADMIN_MCP_CLIENT_SCOPES
+} from "../mcp/client-registration.mjs";
+
+export type McpPrincipal = { actor: string; scopes: string[]; sessionId: string | null };
+type Args = Record<string, any>;
+
+/** A claim with no linked client after this long is treated as abandoned (the Worker died mid-create). */
+const STALE_CLAIM_SECONDS = 120;
+
+const origin = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
+const issuer = (env: AuthEnv) => origin(env) + "/api/auth";
+/** Nathan's own admin MCP resource; NATH-68 admin-mcp clients are linked to it and to nothing else. */
+const adminMcpResource = (env: AuthEnv) => origin(env) + "/mcp";
+
+/** Redirect URIs for a registration of `purpose` (sign-in or admin-mcp). */
+function redirectsFor(env: AuthEnv, purpose: string, value: unknown, confidential: boolean) {
+  const uris = validateRedirectUris(value, { issuerOrigin: origin(env), confidential });
+  return purpose === ADMIN_MCP_PURPOSE ? validateAdminMcpRedirects(uris) : uris;
+}
+
+/**
+ * Better Auth request headers for the administrator session bound into the MCP token. The cookie
+ * is built here, signed with BETTER_AUTH_SECRET exactly as Better Auth signs it, used for one
+ * internal call and never returned. handleMcp has already checked that the session is live and
+ * belongs to the token's administrator.
+ */
+async function asAdminSession<T>(env: AuthEnv, auth: any, principal: McpPrincipal, call: (headers: Headers) => Promise<T>): Promise<T> {
+  if (!principal.sessionId) throw Error("A live administrator session is required");
+  const row = await env.DB.prepare('SELECT "token","expiresAt","updatedAt" FROM "session" WHERE "id"=? AND "userId"=? LIMIT 1')
+    .bind(principal.sessionId, principal.actor).first<{ token: string; expiresAt: unknown; updatedAt: unknown }>();
+  if (!row?.token) throw Error("A live administrator session is required");
+  const context = await auth.$context;
+  const signature = await makeSignature(row.token, context.secret);
+  const headers = new Headers({ Cookie: context.authCookies.sessionToken.name + "=" + encodeURIComponent(row.token + "." + signature) });
+  try { return await call(headers); }
+  finally {
+    // Better Auth's session lookup may slide the browser session's expiry; an MCP write must not
+    // keep the administrator's browser session alive, so put the original values back.
+    await env.DB.prepare('UPDATE "session" SET "expiresAt"=?, "updatedAt"=? WHERE "id"=?')
+      .bind(row.expiresAt, row.updatedAt, principal.sessionId).run().catch(() => {});
+  }
+}
+
+/** Hosts inside a verified domain-wide realm register through the realm flow, not here. */
+async function refuseRealmHosts(env: AuthEnv, uris: string[]) {
+  const realm = await loadVerifiedRealm(env);
+  if (!realm) return;
+  for (const uri of uris) {
+    const host = new URL(uri).hostname;
+    if (host === realm.apex || host.endsWith("." + realm.apex))
+      throw Error("Hosts in the verified realm " + realm.apex + " register through Identity Studio's domain-wide SSO flow");
+  }
+}
+
+type Managed = { registration_key: string; client_id: string; purpose: string; tokenEndpointAuthMethod: string | null; hasSecret: number; disabled: number | null; redirectUris: string; linked: number };
+const NOT_MANAGED = "Not a client registered through nathan_client_register; manage it in Identity Studio";
+async function managedClient(env: AuthEnv, clientId: string): Promise<Managed> {
+  // NATH-68: an admin-mcp registration is linked to the /mcp resource by design; any other link is Studio's.
+  const row = await env.DB.prepare(
+    'SELECT r.registration_key, r.client_id, r.purpose, c."tokenEndpointAuthMethod", c."clientSecret" IS NOT NULL AS hasSecret, c."disabled", c."redirectUris", ' +
+    '(EXISTS (SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND NOT (r.purpose=? AND x."resourceId"=?)) ' +
+    'OR EXISTS (SELECT 1 FROM nathan_client_principals p WHERE p.client_id=c."clientId")) AS linked ' +
+    'FROM nathan_mcp_client_registrations r JOIN "oauthClient" c ON c."clientId"=r.client_id WHERE r.client_id=? LIMIT 1'
+  ).bind(ADMIN_MCP_PURPOSE, adminMcpResource(env), clientId).first<Managed>();
+  if (!row) throw Error(NOT_MANAGED);
+  // Studio linked it to an API resource or set its principal kind: it is no longer a plain app client.
+  if (row.linked) throw Error("This client was given API resources or a principal kind in Identity Studio; manage it there");
+  return row;
+}
+
+/**
+ * A redirect change or rotation on a client that is live (enabled) could hand a running app's
+ * sign-in to whoever holds the token. So it disables the client, revokes its tokens and consents,
+ * and requires Identity Studio (a person) to enable it again. Disabled, never-enabled clients
+ * (onboarding) stay under MCP control.
+ */
+function liveClientLockdown(env: AuthEnv, client: Managed) {
+  if (client.disabled === 1) return [];
+  return [
+    env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(client.client_id),
+    env.DB.prepare("UPDATE nathan_mcp_client_registrations SET studio_enable_required=1 WHERE client_id=?").bind(client.client_id),
+    ...["oauthAccessToken", "oauthRefreshToken", "oauthConsent"].map(table =>
+      env.DB.prepare('DELETE FROM "' + table + '" WHERE "clientId"=?').bind(client.client_id))
+  ];
+}
+
+/** Seals `secret` to the caller's key and parks it; returns the statements and the public handoff details. */
+async function prepareHandoff(env: AuthEnv, sealTo: unknown, actor: string, clientId: string, registration: string, secret: string) {
+  // Any earlier handoff for this client holds a secret that this one replaces.
+  const { key, thumbprint } = await importSealKey(sealTo);
+  const id = newHandoffId();
+  const now = Math.floor(Date.now() / 1000), expires = now + HANDOFF_TTL_SECONDS;
+  const sealed = await sealPayload(key, thumbprint, {
+    v: 1, issuer: issuer(env), client_id: clientId, client_secret: secret, registration, handoff: id, iat: now, exp: expires
+  });
+  return {
+    statements: [
+      env.DB.prepare("DELETE FROM nathan_mcp_secret_handoffs WHERE expires_at<? OR client_id=?").bind(now, clientId),
+      env.DB.prepare("INSERT INTO nathan_mcp_secret_handoffs(id,client_id,key_thumbprint,sealed,created_by,expires_at) VALUES (?,?,?,?,?,?)")
+        .bind(id, clientId, thumbprint, sealed, actor, expires)
+    ],
+    handoff: { id, keyThumbprint: thumbprint, expiresAt: expires, pickup: origin(env) + "/mcp/handoff" }
+  };
+}
+
+const auditRow = (env: AuthEnv, actor: string, action: string, target: string, outcome: string) =>
+  env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
+    .bind(crypto.randomUUID(), actor, action, target, outcome);
+
+/** Runs `work`, recording "attempted" first and "failed" if it throws (the success row is written by `work`). */
+async function audited<T>(env: AuthEnv, actor: string, action: string, target: string, work: () => Promise<T>): Promise<T> {
+  await audit(env, actor, action, target, "attempted");
+  try { return await work(); }
+  catch (error) { await audit(env, actor, action, target, "failed").catch(() => {}); throw error; }
+}
+
+function deliverCommand(env: AuthEnv, handoffId: string, registration: string) {
+  const [app, stage] = registration.split("/");
+  return "node scripts/nathan.mjs client deliver --handoff " + handoffId + " --issuer " + issuer(env) +
+    " --app " + app + " --stage " + stage + " --cwd <" + app + " repo> --apply";
+}
+
+export async function registerClient(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  const key = registrationKey(args.app, args.stage);
+  const name = clientName(args.name);
+  const purpose = registrationPurpose(args.purpose);
+  const adminMcp = purpose === ADMIN_MCP_PURPOSE;
+  // NATH-68: an admin MCP client is always public (PKCE S256, no secret): it runs on someone's machine.
+  if (adminMcp && args.clientType !== undefined && args.clientType !== "public") throw Error("Admin MCP clients are public (PKCE, no secret)");
+  const { confidential, method } = clientAuth(adminMcp ? "public" : args.clientType, args.tokenEndpointAuthMethod);
+  const redirectUris = redirectsFor(env, purpose, args.redirectUris, confidential);
+  if (confidential && args.sealTo === undefined) throw Error("Confidential clients need sealTo (run `node scripts/nathan.mjs client key`)");
+  if (!confidential && args.sealTo !== undefined) throw Error("Public clients have no secret; omit sealTo");
+  // Refuse a bad key before anything is created.
+  if (confidential) await importSealKey(args.sealTo);
+  await refuseRealmHosts(env, redirectUris);
+
+  return audited(env, principal.actor, "mcp_client_register", key, async () => {
+    const claimToken = crypto.randomUUID();
+    const claim = await env.DB.prepare(
+      "INSERT INTO nathan_mcp_client_registrations(registration_key,claim_token,requested_by,purpose) VALUES (?,?,?,?) " +
+      "ON CONFLICT(registration_key) DO UPDATE SET claim_token=excluded.claim_token, requested_by=excluded.requested_by, purpose=excluded.purpose, claimed_at=unixepoch() " +
+      "WHERE nathan_mcp_client_registrations.client_id IS NULL AND nathan_mcp_client_registrations.claimed_at<unixepoch()-? " +
+      "RETURNING claim_token"
+    ).bind(key, claimToken, principal.actor, purpose, STALE_CLAIM_SECONDS).first<{ claim_token: string }>();
+    if (!claim) {
+      const existing = await env.DB.prepare(
+        'SELECT r.client_id, r.purpose, c."disabled", c."redirectUris", c."tokenEndpointAuthMethod" FROM nathan_mcp_client_registrations r ' +
+        'LEFT JOIN "oauthClient" c ON c."clientId"=r.client_id WHERE r.registration_key=? LIMIT 1'
+      ).bind(key).first<{ client_id: string | null; purpose: string; disabled: number | null; redirectUris: string | null; tokenEndpointAuthMethod: string | null }>();
+      if (!existing?.client_id) throw Error("Registration of " + key + " is in progress; retry in " + STALE_CLAIM_SECONDS + " seconds");
+      if (existing.purpose !== purpose) throw Error(key + " is already registered with purpose " + existing.purpose + "; use another app or stage label");
+      if (existing.redirectUris === null) throw Error("The client registered for " + key + " no longer exists; delete it with nathan_client_delete first");
+      const current: string[] = JSON.parse(existing.redirectUris);
+      await audit(env, principal.actor, "mcp_client_register", key + " client=" + existing.client_id, "existing");
+      return {
+        created: false, registration: key, purpose, clientId: existing.client_id, issuer: issuer(env), disabled: existing.disabled === 1,
+        redirectUris: current, tokenEndpointAuthMethod: existing.tokenEndpointAuthMethod,
+        redirectUrisMatch: current.length === redirectUris.length && current.every((u, i) => u === redirectUris[i]),
+        note: "Already registered; no secret was issued. If the secret was never delivered, use nathan_client_rotate_secret. " +
+          "Use nathan_client_update_redirects if the redirect URIs differ."
+      };
+    }
+
+    let clientId: string | undefined;
+    try {
+      const created: any = await asAdminSession(env, auth, principal, (headers): Promise<any> => auth.api.adminCreateOAuthClient({
+        headers,
+        body: {
+          client_name: name, redirect_uris: redirectUris, token_endpoint_auth_method: method,
+          application_type: adminMcp ? "native" : applicationTypeFor(redirectUris), grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+          require_pkce: true, skip_consent: false,
+          ...(adminMcp ? {
+            // NATH-68: the admin MCP scopes, and the /mcp audience through Better Auth's per-client
+            // resource link (enforced by default). The worker forces consent for every client linked to /mcp.
+            scope: ADMIN_MCP_CLIENT_SCOPES.join(" "), resources: [adminMcpResource(env)],
+            metadata: { nathan_mcp_registration: key, nathan_admin_mcp: true }
+          } : {
+            // A sign-in client: no Nathan API or MCP scopes.
+            scope: "openid profile email offline_access", metadata: { nathan_mcp_registration: key }
+          })
+        }
+      }));
+      clientId = typeof created?.client_id === "string" ? validClientId(created.client_id) : undefined;
+      if (!clientId) throw Error("Client creation failed");
+      const secret = created.client_secret;
+      if (confidential && (typeof secret !== "string" || secret.length < 16)) throw Error("Client creation returned no secret");
+      const handoff = confidential ? await prepareHandoff(env, args.sealTo, principal.actor, clientId, key, secret) : null;
+      const disabled = await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=? RETURNING "disabled"').bind(clientId).first();
+      if (!disabled) throw Error("Client creation failed");
+      // Link only through our own claim: a slower call whose claim was taken over must not link.
+      // An admin MCP client grants administrator access to whoever completes its sign-in, so only a
+      // person in Identity Studio may enable it (nathan_client_set_disabled refuses).
+      const linked = await env.DB.prepare(
+        "UPDATE nathan_mcp_client_registrations SET client_id=?, linked_at=unixepoch(), studio_enable_required=? " +
+        "WHERE registration_key=? AND claim_token=? AND client_id IS NULL RETURNING client_id"
+      ).bind(clientId, adminMcp ? 1 : 0, key, claimToken).first();
+      if (!linked) throw Error("Registration of " + key + " was taken over by another call; retry to read its result");
+      // Park the sealed secret and record success together.
+      await env.DB.batch([
+        ...(handoff?.statements ?? []),
+        auditRow(env, principal.actor, "mcp_client_register", key + (adminMcp ? " purpose=admin-mcp" : "") + " client=" + clientId, "succeeded_disabled")
+      ]);
+      if (adminMcp) return {
+        created: true, registration: key, purpose, clientId, issuer: issuer(env), disabled: true, redirectUris,
+        tokenEndpointAuthMethod: method, resource: adminMcpResource(env), scopes: [...ADMIN_MCP_CLIENT_SCOPES],
+        next: "An administrator enables this client in Identity Studio (Applications). Then configure the MCP client with " +
+          "url " + adminMcpResource(env) + ", OAuth client ID " + clientId + " and scopes nathan:read (add nathan:admin for writes, " +
+          "offline_access for refresh tokens). Every sign-in shows the consent screen."
+      };
+      return {
+        created: true, registration: key, purpose, clientId, issuer: issuer(env), disabled: true, redirectUris,
+        tokenEndpointAuthMethod: method,
+        ...(handoff ? { handoff: handoff.handoff, deliver: deliverCommand(env, handoff.handoff.id, key) } : {}),
+        next: "Deliver the credentials, deploy the app, then enable the client with nathan_client_set_disabled " +
+          "(confirm \"CONFIRM ENABLE " + clientId + "\")."
+      };
+    } catch (error) {
+      // Leave nothing half-made: no client without its registration, no claim without a client.
+      if (clientId) {
+        const linkedHere = await env.DB.prepare("SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=? AND claim_token=?")
+          .bind(clientId, claimToken).first().catch(() => null);
+        if (linkedHere) await env.DB.prepare("UPDATE nathan_mcp_client_registrations SET client_id=NULL, linked_at=NULL WHERE client_id=?").bind(clientId).run().catch(() => {});
+        const removed = await env.DB.prepare('DELETE FROM "oauthClient" WHERE "clientId"=?').bind(clientId).run().then(() => true, () => false);
+        if (!removed) {
+          await audit(env, principal.actor, "mcp_client_register", key + " client=" + clientId, "orphaned").catch(() => {});
+          throw Error("Registration failed and client " + clientId + " could not be removed; disable or delete it in Identity Studio");
+        }
+      }
+      await env.DB.prepare("DELETE FROM nathan_mcp_client_registrations WHERE registration_key=? AND claim_token=? AND client_id IS NULL")
+        .bind(key, claimToken).run().catch(() => {});
+      throw error;
+    }
+  });
+}
+
+export async function updateRedirects(env: AuthEnv, principal: McpPrincipal, args: Args) {
+  const clientId = validClientId(args.clientId);
+  return audited(env, principal.actor, "mcp_client_redirects", clientId, async () => {
+    const client = await managedClient(env, clientId);
+    const redirectUris = redirectsFor(env, client.purpose, args.redirectUris, client.tokenEndpointAuthMethod !== "none");
+    await refuseRealmHosts(env, redirectUris);
+    const lockdown = liveClientLockdown(env, client);
+    // A public client's application type follows its redirects: Better Auth takes http loopback only on native clients.
+    const type = client.tokenEndpointAuthMethod !== "none" ? null : client.purpose === ADMIN_MCP_PURPOSE ? "native" : applicationTypeFor(redirectUris);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE "oauthClient" SET "redirectUris"=?, "applicationType"=COALESCE(?,"applicationType") WHERE "clientId"=?')
+        .bind(JSON.stringify(redirectUris), type, clientId),
+      // Consents were given for the old destinations.
+      env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(clientId),
+      ...lockdown,
+      auditRow(env, principal.actor, "mcp_client_redirects", clientId + " " + redirectUris.join(" "), lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
+    ]);
+    return { clientId, redirectUris, previous: JSON.parse(client.redirectUris), disabled: true,
+      ...(lockdown.length ? { studioEnableRequired: true, note: "The client was live, so it was disabled and its tokens revoked. Enable it again in Identity Studio." } : {}) };
+  });
+}
+
+export async function rotateSecret(env: AuthEnv, principal: McpPrincipal, args: Args) {
+  const clientId = validClientId(args.clientId);
+  await importSealKey(args.sealTo);
+  return audited(env, principal.actor, "mcp_client_rotate", clientId, async () => {
+    const client = await managedClient(env, clientId);
+    if (client.tokenEndpointAuthMethod === "none" || !client.hasSecret) throw Error("Public clients have no secret to rotate");
+    const secret = newClientSecret();
+    const handoff = await prepareHandoff(env, args.sealTo, principal.actor, clientId, client.registration_key, secret);
+    const stored = await hashClientSecret(secret);
+    const lockdown = liveClientLockdown(env, client);
+    // The new secret replaces the old one and its handoff is parked in the same transaction.
+    await env.DB.batch([
+      env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=? WHERE "clientId"=? AND "tokenEndpointAuthMethod"<>\'none\'').bind(stored, clientId),
+      ...handoff.statements,
+      ...lockdown,
+      auditRow(env, principal.actor, "mcp_client_rotate", clientId, lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
+    ]);
+    return { clientId, rotated: true, registration: client.registration_key, handoff: handoff.handoff,
+      deliver: deliverCommand(env, handoff.handoff.id, client.registration_key),
+      note: lockdown.length
+        ? "The client was live, so it was disabled and its tokens revoked. Deliver the new secret, redeploy, then enable it in Identity Studio."
+        : "The previous secret no longer works. Deliver the new one and redeploy the app." };
+  });
+}
+
+export async function deleteClient(env: AuthEnv, principal: McpPrincipal, args: Args) {
+  const clientId = validClientId(args.clientId);
+  return audited(env, principal.actor, "mcp_client_delete", clientId, async () => {
+    const client = await env.DB.prepare("SELECT registration_key FROM nathan_mcp_client_registrations WHERE client_id=? LIMIT 1")
+      .bind(clientId).first<{ registration_key: string }>();
+    if (!client) throw Error(NOT_MANAGED);
+    // Tokens, consents and resource links cascade from oauthClient; they are listed for clarity.
+    await env.DB.batch([
+      ...["oauthAccessToken", "oauthRefreshToken", "oauthConsent", "oauthClientResource"].map(table =>
+        env.DB.prepare('DELETE FROM "' + table + '" WHERE "clientId"=?').bind(clientId)),
+      env.DB.prepare('DELETE FROM "oauthClient" WHERE "clientId"=?').bind(clientId),
+      env.DB.prepare("DELETE FROM nathan_mcp_secret_handoffs WHERE client_id=?").bind(clientId),
+      env.DB.prepare("DELETE FROM nathan_mcp_client_registrations WHERE client_id=?").bind(clientId),
+      auditRow(env, principal.actor, "mcp_client_delete", client.registration_key + " client=" + clientId, "succeeded")
+    ]);
+    return { clientId, deleted: true, registration: client.registration_key,
+      note: "Issued tokens and consents for this client were deleted. Remove the app's NATHAN_CLIENT_* secrets." };
+  });
+}
+
+/**
+ * POST /mcp/handoff {"handoff":"nh_..."}: one-time pickup of a sealed secret. Unauthenticated by
+ * design: the response is a JWE only the holder of the caller's one-time private key can open.
+ * The row is deleted as it is read, so a second pickup (or an expired one) gets 404.
+ */
+export async function pickupHandoff(request: Request, env: AuthEnv) {
+  const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" };
+  const fail = (status: number, error: string) => new Response(JSON.stringify({ error }), { status, headers });
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  if (!request.headers.get("Content-Type")?.startsWith("application/json")) return fail(415, "json_required");
+  if (Number(request.headers.get("Content-Length") ?? "0") > 256) return fail(400, "invalid_request");
+  let body: any;
+  try {
+    const raw = await request.text();
+    if (raw.length > 256) throw Error();
+    body = JSON.parse(raw);
+  } catch { return fail(400, "invalid_request"); }
+  if (!validHandoffId(body?.handoff)) return fail(400, "invalid_request");
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  const bucket = Math.floor(Date.now() / 60000);
+  const hits = await env.DB.prepare(
+    "INSERT INTO nathan_mcp_limits(id,request_count,expires_at) VALUES (?,1,?) ON CONFLICT(id) DO UPDATE SET request_count=request_count+1 RETURNING request_count"
+  ).bind("handoff:" + ip + ":" + bucket, (bucket + 2) * 60).first<{ request_count: number }>();
+  if (!hits || hits.request_count > 20) return fail(429, "rate_limited");
+  const row = await env.DB.prepare(
+    "DELETE FROM nathan_mcp_secret_handoffs WHERE id=? RETURNING client_id, key_thumbprint, sealed, created_by, expires_at"
+  ).bind(body.handoff).first<{ client_id: string; key_thumbprint: string; sealed: string; created_by: string; expires_at: number }>();
+  if (!row || row.expires_at < Math.floor(Date.now() / 1000)) return fail(404, "not_found");
+  // The picker is not authenticated: record where it came from, not who issued the handoff. An
+  // audit failure must not lose the (already deleted) handoff.
+  await audit(env, "handoff_pickup", "mcp_secret_handoff", row.client_id + " issued_by=" + row.created_by + " ip=" + ip.slice(0, 64), "picked_up").catch(() => {});
+  return new Response(JSON.stringify({ sealed: row.sealed, clientId: row.client_id, keyThumbprint: row.key_thumbprint }), { status: 200, headers });
+}

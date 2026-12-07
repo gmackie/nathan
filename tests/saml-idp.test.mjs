@@ -4,7 +4,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { identityMigrationNames } from "../scripts/lib/identity-migrations.mjs";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { X509Certificate, createPublicKey } from "node:crypto";
 import * as samlify from "samlify";
@@ -245,11 +246,9 @@ test("SP metadata import: HTTP-POST ACS URLs in default/index order, signing cer
   await assert.rejects(parseSpMetadata(md.replace(/SPSSODescriptor/g, "IDPSSODescriptor")), /SPSSODescriptor/);
 });
 
-test("0018 is the only 0018 migration, is packaged with the release and enforces key and SP invariants", () => {
-  const migrations = readdirSync("migrations").filter(f => f.endsWith(".sql")).sort();
+test("0018 is the only 0018 migration, is included in the identity migration inventory and enforces key and SP invariants", async () => {
+  const migrations = await identityMigrationNames("migrations");
   assert.deepEqual(migrations.filter(f => f.startsWith("0018")), ["0018_saml_idp.sql"]);
-  for (const script of ["scripts/pack-release.mjs", "scripts/verify-release.mjs"])
-    assert.match(readFileSync(script, "utf8"), /0018_saml_idp\.sql/, script);
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   for (const file of migrations) db.exec(readFileSync("migrations/" + file, "utf8"));

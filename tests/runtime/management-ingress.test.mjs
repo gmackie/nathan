@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 import { SignJWT, generateKeyPair, exportJWK } from "jose";
 import { authWorker, bundle, enrollAdmin, randomKey, start } from "./helpers.mjs";
+import { makeCertificate } from "../fixtures/x509.mjs";
+import { authnRequestId, idpMetadata, samlResponse } from "../fixtures/saml-idp.mjs";
+import { attributeMapping } from "../../src/auth/saml-policy.mjs";
 import { passkeySignIn, softwarePasskey } from "./passkey-authenticator.mjs";
 
 const host = "id.management.test";
@@ -106,6 +109,61 @@ test("management accepts its own Access-bound passkey session and keeps ordinary
   assert.equal(newKey.status, 403, "adding a passkey to an enrolled administrator requires a recent passkey sign-in");
 });
 
+test("management SSO returns a first-passkey sign-in to the Passkeys section", async t => {
+  const install = await authWorker(host, { ...vars, ENTERPRISE_SSO: "true" },
+    { outboundService: () => Response.json({ keys: [jwk] }) });
+  t.after(() => install.dispose());
+  const database = await install.getD1Database("DB");
+  await enrollAdmin(database, secret);
+  const idp = makeCertificate({ cn: "Management IdP" });
+  const issuer = "https://idp.example.test/saml", entryPoint = "https://idp.example.test/sso";
+  const entityID = origin + "/api/auth/sso/saml2/sp/metadata?providerId=staff-idp";
+  const acs = origin + "/api/auth/sso/saml2/sp/acs/staff-idp";
+  const config = { entryPoint, audience: entityID, callbackUrl: origin + "/",
+    idpMetadata: { metadata: idpMetadata({ entityID: issuer, ssoUrl: entryPoint, certB64s: [idp.certB64] }) },
+    spMetadata: { entityID }, wantAssertionsSigned: true, authnRequestsSigned: false, mapping: attributeMapping("generic") };
+  await database.prepare(`INSERT INTO ssoProvider(id,issuer,samlConfig,userId,providerId,domain,domainVerified)
+    VALUES('staff-idp',?,?,'admin-1','staff-idp','example.test',1)`).bind(entityID,JSON.stringify(config)).run();
+  await database.prepare(`INSERT INTO nathan_saml_connections(provider_id,domain,idp_entity_id,sso_url,certificates,attribute_preset,enabled,created_by)
+    VALUES('staff-idp','example.test',?,?,'[]','generic',1,'admin-1')`).bind(issuer,entryPoint).run();
+  const email = "admin@example.test";
+  for (const [intent, expected] of [[{}, "/"], [{ setup: "passkey" }, "/security?setup=admin#passkeys-section"]]) {
+    const start = await install.dispatchFetch(origin + "/sign-in/sso/start", { method: "POST",
+      headers: { ...assertion(ownerJwt), Origin: origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ email, ...intent }) });
+    assert.equal(start.status, 200);
+    const { url } = await start.json();
+    const form = new URLSearchParams({ RelayState: new URL(url).searchParams.get("RelayState"),
+      SAMLResponse: samlResponse({ issuer, audience: entityID, acs, inResponseTo: authnRequestId(url), email,
+        privateKey: idp.privateKey, certB64: idp.certB64 }) });
+    const callback = await install.dispatchFetch(acs, { method: "POST", redirect: "manual", body: form.toString(),
+      headers: { ...assertion(ownerJwt), "Content-Type": "application/x-www-form-urlencoded" } });
+    assert.equal(callback.status, 302);
+    assert.equal(new URL(callback.headers.get("Location"), origin).href, origin + expected);
+    assert.ok(callback.headers.getSetCookie().some(cookie => cookie.includes("session_token=")));
+  }
+});
+
+test("the management choice also admits a passkey-only administrator and honors a stricter enrollment policy", async () => {
+  const install = await authWorker(host, { ...vars, NATHAN_MANAGEMENT_AUTHENTICATORS: "passkey-or-totp" },
+    { outboundService: () => Response.json({ keys: [jwk] }) });
+  try {
+    const database = await install.getD1Database("DB");
+    await enrollAdmin(database, secret);
+    const key = softwarePasskey();
+    await database.prepare("UPDATE passkey SET publicKey=?, credentialID=? WHERE userId='admin-1'").bind(key.publicKey,key.credentialId).run();
+    await database.prepare("DELETE FROM twoFactor WHERE userId='admin-1'").run();
+    const client = { dispatchFetch(url,init) {
+      return install.dispatchFetch(url,{...init,headers:{...init?.headers,...assertion(ownerJwt)}});
+    } };
+    const session = await passkeySignIn(client,origin,key,"admin-1");
+    const status = () => client.dispatchFetch(origin+"/studio/api/users",{headers:{Cookie:session.cookie}});
+    assert.equal((await status()).status,200);
+    await database.prepare("INSERT INTO nathan_security_overrides(id,require_both_admin_authenticators,modified_by) VALUES ('primary',1,'admin-1')").run();
+    assert.equal((await status()).status,403);
+  } finally { await install.dispose(); }
+});
+
 test("only the invited bootstrap owner can choose a management password and verify the real mailbox link", async () => {
   let verification;
   const install = await authWorker(host, { ...vars, ENABLE_PASSWORD: "true", EMAIL_FROM: "operator@example.test", RESEND_API_KEY: randomKey() },
@@ -195,4 +253,109 @@ test("incomplete standalone setup fails closed; an existing hosted deployment ke
   const legacy = await authWorker(host);
   try { assert.equal((await legacy.dispatchFetch(origin + "/sign-in")).status, 200); }
   finally { await legacy.dispose(); }
+});
+
+test("a shared issuer keeps public OIDC on the login host and admits Studio operators on its Access host", async () => {
+  const adminOrigin = "https://admin." + host;
+  const worker = await authWorker(host, {
+    NATHAN_ADMIN_ORIGIN: adminOrigin, NATHAN_ACCESS_TEAM_DOMAIN: team, NATHAN_ACCESS_AUD: audience, NATHAN_FLEET_PARENT: "true",
+    BETTER_AUTH_SECRET: secret, NATHAN_SECURITY_PROFILE: "standard", NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp"
+  }, { outboundService(request) {
+    assert.equal(request.url, "https://" + team + "/cdn-cgi/access/certs");
+    return Response.json({ keys: [jwk] });
+  } });
+  try {
+    const database = await worker.getD1Database("DB");
+    const local = await enrollAdmin(database, secret);
+    const key = softwarePasskey();
+    await database.prepare("UPDATE passkey SET publicKey=?, credentialID=? WHERE userId=?")
+      .bind(key.publicKey, key.credentialId, "admin-1").run();
+    const fetcher = { dispatchFetch(url, init) {
+      return worker.dispatchFetch(url, { ...init, headers: { ...init?.headers, ...assertion(ownerJwt) } });
+    } };
+    const discoveryPath = "/api/auth/.well-known/openid-configuration";
+    const discovery = await worker.dispatchFetch(origin + discoveryPath);
+    assert.equal(discovery.status, 200);
+    assert.equal((await discovery.json()).issuer, origin + "/api/auth");
+    assert.equal((await worker.dispatchFetch(origin + "/sign-in")).status, 200);
+    for (const path of ["/studio", "/studio/api/clients", "/studio/api/v1/status"]) {
+      assert.equal((await fetcher.dispatchFetch(origin + path, { headers: { Cookie: local.cookie } })).status, 403);
+      assert.equal((await worker.dispatchFetch(adminOrigin + path)).status, 403);
+    }
+    assert.equal((await fetcher.dispatchFetch(adminOrigin + discoveryPath)).status, 404);
+    assert.equal((await fetcher.dispatchFetch("https://preview.example.test/studio")).status, 421);
+    for (const claims of [{ iss: "https://other.cloudflareaccess.com" }, { aud: "another-app" }, { exp: 1 }]) {
+      const headers = assertion(await accessJwt(claims));
+      assert.equal((await worker.dispatchFetch(adminOrigin + "/studio", { headers })).status, 403);
+    }
+    // The public session has a current local admin role and step-up. OAuth management
+    // must still require the verified host, even when the caller uses a plugin route.
+    const publicClients = await worker.dispatchFetch(origin + "/api/auth/oauth2/get-clients", { headers: { Cookie: local.cookie } });
+    assert.equal(publicClients.status, 401);
+    const api = adminOrigin + "/studio/api/v1";
+    assert.equal((await fetcher.dispatchFetch(api + "/status", { headers: { Cookie: local.cookie } })).status, 401);
+    const options = await fetcher.dispatchFetch(adminOrigin + "/api/auth/passkey/generate-authenticate-options");
+    assert.equal((await options.json()).rpId, host);
+    const session = await passkeySignIn(fetcher, adminOrigin, key, "admin-1");
+    const headers = { Cookie: session.cookie };
+    assert.equal((await fetcher.dispatchFetch(adminOrigin + "/studio", { headers })).status, 200);
+    const status = await fetcher.dispatchFetch(api + "/status", { headers });
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).data.issuer, origin + "/api/auth");
+    const register = from => fetcher.dispatchFetch(api + "/clients", {
+      method: "POST", headers: { ...headers, Origin: from, "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "native", publicClient: true, name: "Shared Studio check", redirectUri: "io.example.check:/oauth" })
+    });
+    assert.equal((await register(origin)).status, 403);
+    const result = await register(adminOrigin);
+    assert.equal(result.status, 200);
+    const client = (await result.json()).data;
+    assert.ok(client.client_id);
+    // The public session has a current local admin role and step-up, but no Access: the admin MCP
+    // and its scopes stay on the administrator host, like Studio. Ordinary OIDC is unaffected.
+    const mcp = await worker.dispatchFetch(origin + "/mcp", { method: "POST", headers: { Authorization: "Bearer " + "a".repeat(40) } });
+    assert.equal(mcp.status, 403);
+    const authorize = (scope, extra = {}) => worker.dispatchFetch(origin + "/api/auth/oauth2/authorize?" + new URLSearchParams({
+      client_id: client.client_id, response_type: "code", redirect_uri: "io.example.check:/oauth", scope, state: "state-1",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256", ...extra
+    }), { headers: { Cookie: local.cookie }, redirect: "manual" });
+    for (const [scope, extra] of [["openid nathan:admin"], ["openid nathan:read"], ["openid", { resource: origin + "/mcp" }]]) {
+      const refused = await authorize(scope, extra);
+      assert.equal(refused.status, 400, scope);
+      assert.equal((await refused.json()).error, "invalid_scope", scope);
+    }
+    const ordinary = await authorize("openid email");
+    assert.notEqual(ordinary.status, 400);
+    assert.ok(!new URL(ordinary.headers.get("Location") ?? origin, origin).searchParams.has("error"), ordinary.headers.get("Location") ?? "");
+    const childIssuer = "https://child.example.test/api/auth";
+    const fleet = api + "/fleet/invitations";
+    const post = (path, body) => fetcher.dispatchFetch(path, {
+      method: "POST", headers: { ...headers, Origin: adminOrigin, "Content-Type": "application/json" }, body: JSON.stringify(body)
+    });
+    const issue = await post(fleet, { childIssuer });
+    assert.equal(issue.status, 200);
+    const invitation = (await issue.json()).data;
+    assert.equal(invitation.parentIssuer, origin + "/api/auth");
+    assert.equal(invitation.childIssuer, childIssuer);
+    assert.ok(invitation.code);
+    assert.equal((await post(fleet + "/cancel", { id: invitation.id, childIssuer })).status, 200);
+    const list = await fetcher.dispatchFetch(fleet, { headers });
+    const stored = (await list.json()).data.invitations.find(row => row.id === invitation.id);
+    assert.equal(stored.state, "closed");
+    assert.equal(stored.code, undefined);
+    await operator(database, "another-admin", "peer@example.test");
+    await database.prepare("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('another-admin','peer@example.test','admin-1')").run();
+    assert.equal((await worker.dispatchFetch(adminOrigin + "/healthz", { headers: assertion(await accessJwt({ email: "peer@example.test" })) })).status, 403);
+    await database.prepare("UPDATE user SET banned=1 WHERE id='admin-1'").run();
+    assert.equal((await fetcher.dispatchFetch(api + "/status", { headers })).status, 403);
+  } finally { await worker.dispose(); }
+});
+
+test("incomplete shared Access settings keep Studio closed and public discovery available", async () => {
+  const worker = await authWorker(host, { NATHAN_ADMIN_ORIGIN: "https://admin." + host });
+  try {
+    assert.equal((await worker.dispatchFetch(origin + "/studio")).status, 403);
+    assert.equal((await worker.dispatchFetch("https://admin." + host + "/studio")).status, 503);
+    assert.equal((await worker.dispatchFetch(origin + "/api/auth/.well-known/openid-configuration")).status, 200);
+  } finally { await worker.dispose(); }
 });

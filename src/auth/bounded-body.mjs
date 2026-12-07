@@ -13,12 +13,22 @@
  * @returns {Promise<string|null>}
  */
 export async function readBoundedText(request, maxBytes) {
+  const all = await readBoundedBytes(request, maxBytes);
+  return all === null ? null : new TextDecoder().decode(all);
+}
+
+/**
+ * The body as bytes, or null when it is larger than maxBytes (same rules as readBoundedText).
+ * @param {Request} request @param {number} maxBytes
+ * @returns {Promise<Uint8Array|null>}
+ */
+export async function readBoundedBytes(request, maxBytes) {
   const declared = request.headers.get("Content-Length");
   if (declared !== null && (!/^\d+$/.test(declared.trim()) || Number(declared) > maxBytes)) {
     await request.body?.cancel().catch(() => {});
     return null;
   }
-  if (!request.body) return "";
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const chunks = [];
   let total = 0;
@@ -32,5 +42,5 @@ export async function readBoundedText(request, maxBytes) {
   const all = new Uint8Array(total);
   let at = 0;
   for (const c of chunks) { all.set(c, at); at += c.byteLength; }
-  return new TextDecoder().decode(all);
+  return all;
 }

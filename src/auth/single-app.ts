@@ -28,11 +28,20 @@ const limited = (): { ok: false; error: "rate_limited" } => ({ ok: false, error:
 
 const COOKIE = "__Host-nathan-email";
 
-function clientIp(value: unknown): string {
+/** A well-formed IPv4 or IPv6 address, or "unknown". */
+export function clientIp(value: unknown): string {
   if (typeof value !== "string") return "unknown";
   const ip = value.trim();
   if (!ip || ip.length > 64 || !/^[0-9a-fA-F:.]+$/.test(ip)) return "unknown";
-  return ip;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip.split(".").every(part => Number(part) <= 255) ? ip : "unknown";
+  if (!ip.includes(":")) return "unknown";
+  try {
+    // The URL parser accepts exactly the IPv6 literal syntax (including an embedded IPv4 tail).
+    new URL("http://[" + ip + "]/");
+    return ip;
+  } catch {
+    return "unknown";
+  }
 }
 
 function refusal(status: number): { ok: false; error: "unavailable" | "invalid" | "rate_limited" } | null {
@@ -66,7 +75,7 @@ function hostedRequest(env: AuthEnv, action: "request" | "verify", body: object,
 
 /** Same generic answer as the hosted page: it does not say whether a code was mailed. */
 export async function beginEmailSignIn(env: AuthEnv, input: { email?: unknown; ip?: unknown }, ctx: ExecutionContext): Promise<SingleAppBegin> {
-  if (!singleAppMode(env) || !emailEnabled(env)) return unavailable();
+  if (env.NATHAN_INSTALL_ACTIVE === "false" || !singleAppMode(env) || !emailEnabled(env)) return unavailable();
   const email = normalizeEmail(input?.email);
   if (!email) return invalid();
   try {
@@ -83,7 +92,7 @@ export async function beginEmailSignIn(env: AuthEnv, input: { email?: unknown; i
  * code creates stays on the identity worker; the app makes its own session.
  */
 export async function finishEmailSignIn(env: AuthEnv, input: { email?: unknown; code?: unknown; ip?: unknown }, ctx: ExecutionContext): Promise<SingleAppFinish> {
-  if (!singleAppMode(env) || !emailEnabled(env)) return unavailable();
+  if (env.NATHAN_INSTALL_ACTIVE === "false" || !singleAppMode(env) || !emailEnabled(env)) return unavailable();
   const email = normalizeEmail(input?.email);
   const code = typeof input?.code === "string" ? input.code.replace(/\s/g, "") : "";
   if (!email || !/^\d{6}$/.test(code)) return invalid();

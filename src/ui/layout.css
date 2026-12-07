@@ -425,3 +425,108 @@
 @media (max-width: 767px) {
   .nathan-studio-main { padding: 12px 16px 32px; }
 }
+
+/*
+ * NATH-65: group management (Studio's Groups panel and the owners' /groups page). Structure only, on
+ * Kumo tokens, like the rest of Studio.
+ */
+.nathan-groups-page { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.nathan-groups-page-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; justify-content: space-between; }
+.nathan-groups-page-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+.nathan-groups-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.nathan-groups-tile {
+  display: grid; gap: 2px; text-align: left; padding: 12px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-base); color: inherit; font: inherit;
+}
+.nathan-groups-tile:hover { background: var(--color-kumo-recessed); }
+.nathan-groups-tile:focus-visible { outline: 2px solid var(--color-kumo-brand, currentColor); outline-offset: 2px; }
+.nathan-groups-tile[aria-pressed="true"] { border-color: var(--color-kumo-brand, currentColor); box-shadow: inset 0 0 0 1px var(--color-kumo-brand, currentColor); }
+.nathan-groups-tile-count { font-size: 22px; font-weight: 600; color: var(--text-color-kumo-strong); line-height: 1.2; }
+.nathan-groups-tile-label { font-size: 14px; font-weight: 600; }
+.nathan-groups-tile-hint { font-size: 12px; }
+.nathan-groups-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+.nathan-groups-name { display: grid; gap: 2px; justify-items: start; }
+.nathan-groups-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.nathan-groups-header { display: grid; gap: 8px; }
+.nathan-groups-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.nathan-groups-builder { gap: 12px; }
+.nathan-groups-condition {
+  display: grid; gap: 8px; padding: 12px; border-radius: 8px;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-recessed);
+}
+.nathan-groups-condition-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; }
+.nathan-groups-nested { display: grid; gap: 8px; padding-left: 12px; border-left: 2px solid var(--color-kumo-hairline); }
+
+/*
+ * NATH-67: the people directory (/people). Structure only, on Kumo tokens: cards, avatars, the org
+ * chart tree and the two-column layouts collapse to one column on phones.
+ */
+.nathan-people-page { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.nathan-people-page a[aria-current="page"] { font-weight: 600; }
+.nathan-people-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start; }
+.nathan-people-aside { display: grid; gap: 16px; }
+.nathan-people-filters { display: grid; grid-template-columns: minmax(220px, 2fr) repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; align-items: end; }
+.nathan-people-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.nathan-people-card {
+  display: flex; gap: 12px; align-items: flex-start; padding: 14px; border-radius: 8px; text-decoration: none; color: inherit;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-base); min-width: 0;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.nathan-people-card:hover { background: var(--color-kumo-recessed); border-color: var(--color-kumo-line); }
+.nathan-people-card:focus-visible { outline: 2px solid var(--color-kumo-brand, currentColor); outline-offset: 2px; }
+.nathan-people-card-body, .nathan-people-mini-body { display: grid; gap: 2px; min-width: 0; justify-items: start; }
+.nathan-people-name { font-weight: 600; color: var(--text-color-kumo-strong); overflow-wrap: anywhere; }
+.nathan-people-pronouns { font-weight: 400; color: var(--text-color-kumo-subtle); font-size: 13px; }
+.nathan-people-sub, .nathan-people-meta { font-size: 13px; color: var(--text-color-kumo-subtle); overflow-wrap: anywhere; }
+.nathan-people-meta, .nathan-people-fact dt { display: inline-flex; align-items: center; gap: 4px; }
+.nathan-people-status { font-size: 13px; color: var(--text-color-kumo-default); overflow-wrap: anywhere; }
+.nathan-people-avatar { flex: none; border-radius: 999px; object-fit: cover; background: var(--color-kumo-recessed); border: 1px solid var(--color-kumo-hairline); }
+.nathan-people-avatar-sm { width: 32px; height: 32px; font-size: 12px; }
+.nathan-people-avatar-md { width: 48px; height: 48px; font-size: 16px; }
+.nathan-people-avatar-lg { width: 112px; height: 112px; font-size: 36px; }
+.nathan-people-avatar-initials { display: inline-grid; place-items: center; font-weight: 600; color: var(--text-color-kumo-subtle); box-sizing: border-box; }
+.nathan-people-minis { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.nathan-people-mini { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.nathan-people-mini .nathan-people-sub { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.nathan-people-details summary { cursor: pointer; font-size: 13px; color: var(--text-color-kumo-subtle); margin: 8px 0; }
+.nathan-people-hero { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+.nathan-people-hero-body { gap: 6px; min-width: 0; flex: 1 1 280px; }
+.nathan-people-hero .nathan-people-sub { font-size: 15px; }
+.nathan-people-chain { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 13px; color: var(--text-color-kumo-subtle); }
+.nathan-people-chain-step { display: inline-flex; align-items: center; gap: 4px; }
+.nathan-people-profile-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
+.nathan-people-bio { white-space: pre-line; overflow-wrap: anywhere; }
+.nathan-people-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.nathan-people-tag { text-decoration: none; }
+.nathan-people-facts { display: grid; gap: 10px; margin: 0; }
+.nathan-people-fact { display: grid; gap: 2px; }
+.nathan-people-fact dt { font-size: 12px; color: var(--text-color-kumo-subtle); }
+.nathan-people-fact dd { margin: 0; overflow-wrap: anywhere; }
+.nathan-people-tree { list-style: none; margin: 0; padding: 0 0 0 18px; display: grid; gap: 6px; border-left: 1px solid var(--color-kumo-hairline); }
+.nathan-people-tree-root { padding-left: 0; border-left: 0; }
+.nathan-people-node { display: grid; gap: 6px; }
+.nathan-people-node-row {
+  display: flex; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 8px; min-width: 0;
+  border: 1px solid var(--color-kumo-hairline); background: var(--color-kumo-base);
+}
+.nathan-people-node-row .nathan-people-mini-body { flex: 1 1 auto; }
+.nathan-people-node-above .nathan-people-node-row { background: var(--color-kumo-recessed); }
+.nathan-people-node-spacer { width: 28px; flex: none; }
+.nathan-people-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: start; }
+.nathan-people-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.nathan-people-photo-row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.nathan-people-file { position: relative; display: inline-flex; cursor: pointer; }
+.nathan-people-file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.nathan-people-file-label {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; font-size: 14px;
+  border: 1px solid var(--color-kumo-line); background: var(--color-kumo-base);
+}
+.nathan-people-file:focus-within .nathan-people-file-label { outline: 2px solid var(--color-kumo-brand, currentColor); outline-offset: 2px; }
+@media (max-width: 900px) {
+  .nathan-people-layout, .nathan-people-profile-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  .nathan-people-avatar-lg { width: 88px; height: 88px; font-size: 28px; }
+  .nathan-people-node-row { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) { .nathan-people-card { transition: none; } }

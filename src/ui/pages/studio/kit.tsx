@@ -184,6 +184,12 @@ export type Outcome =
   | { kind: "ok"; message: string; data?: unknown; secret?: boolean }
   | { kind: "error"; error: ApiError | Error };
 
+/**
+ * NATH-65: pages outside Studio (the owners' /groups page) confirm a step-up in place with a
+ * passkey instead of sending people to admin setup.
+ */
+export const StepUpRecovery = createContext<(() => ReactNode) | null>(null);
+
 function recovery(error: ApiError | Error): ReactNode {
   if (!(error instanceof ApiError)) return null;
   if (error.code === "step_up_required") return <LinkButton href="/security?setup=admin" variant="secondary" size="sm">Verify your authenticator</LinkButton>;
@@ -193,9 +199,11 @@ function recovery(error: ApiError | Error): ReactNode {
 }
 
 export function ErrorBanner({ error }: { error: ApiError | Error }) {
+  const stepUp = useContext(StepUpRecovery);
+  const action = stepUp && error instanceof ApiError && error.code === "step_up_required" ? stepUp() : recovery(error);
   const issues = error instanceof ApiError && error.issues?.length
     ? error.issues.map(i => (i.path ? i.path + ": " : "") + i.message).join("; ") : undefined;
-  return <Banner variant="error" icon={icon(XCircle)} title={error.message} description={issues} action={recovery(error)} />;
+  return <Banner variant="error" icon={icon(XCircle)} title={error.message} description={issues} action={action} />;
 }
 
 /**
@@ -203,17 +211,25 @@ export function ErrorBanner({ error }: { error: ApiError | Error }) {
  * logged or stored, and dropped when the administrator confirms they stored it (or leaves the panel).
  */
 export function SecretOnce({ value, onDone }: { value: unknown; onDone: () => void }) {
+  // NATH-51: an administrator enrollment code is for a person, not a secrets manager.
+  const enrollment = isEnrollmentCode(value);
   return (
     <div className="nathan-stack" data-nathan-secret="">
       <Banner variant="alert" icon={icon(Key)} title="Shown once"
-        description="Copy the secret below to a secrets manager now. Nathan never shows it again." />
-      <JsonView value={value} label="One-time secret" />
-      <Row><Button variant="secondary" onClick={onDone}>I stored it, hide it</Button></Row>
+        description={enrollment ? ENROLLMENT_CODE_HANDOFF : "Copy the secret below to a secrets manager now. Nathan never shows it again."} />
+      <JsonView value={value} label={enrollment ? "One-time enrollment code" : "One-time secret"} />
+      <Row><Button variant="secondary" onClick={onDone}>{enrollment ? "I handed it over, hide it" : "I stored it, hide it"}</Button></Row>
     </div>
   );
 }
 
-const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token)$/;
+export const ENROLLMENT_CODE_HANDOFF = "Give this one-time enrollment code to the new administrator in person, or through a trusted channel " +
+  "the parent Nathan doesn't control. Don't store it. It expires in 30 minutes, works once, and Nathan never shows it again.";
+function isEnrollmentCode(value: unknown) {
+  return Boolean(value && typeof value === "object" && typeof (value as { enrollmentCode?: unknown }).enrollmentCode === "string");
+}
+
+const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token|enrollmentCode)$/;
 
 /** True when an API result carries a one-time secret anywhere (client secrets, SCIM bearer tokens). */
 export function carriesSecret(value: unknown, depth = 0): boolean {

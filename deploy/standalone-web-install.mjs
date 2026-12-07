@@ -11,6 +11,7 @@ export function standaloneWebStatements(spec, owner, secret, { displayName, role
   const { worker, origin, clientId } = spec;
   const app = worker.vars.NATHAN_APP_ID;
   const actor = "cli:" + worker.account_id;
+  const ownerInvitationId = randomUUID();
   const now = new Date().toISOString();
   // Better Auth's default storeClientSecret uses base64url(SHA-256(secret)), without padding.
   const verifier = createHash("sha256").update(secret).digest("base64url");
@@ -23,8 +24,8 @@ export function standaloneWebStatements(spec, owner, secret, { displayName, role
   });
   const initial = { app: { id: app, accessMode: "approved" }, permissions: [], roles: [] };
   return [
-    sql("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES('primary',?,?,'pending')", actor, owner),
-    sql("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES (?,?,?,unixepoch()+7*86400)", randomUUID(), owner, actor),
+    sql("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES (?,?,?,unixepoch()+7*86400)", ownerInvitationId, owner, actor),
+    sql("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state,owner_invitation_id) VALUES('primary',?,?,'pending',?)", actor, owner, ownerInvitationId),
     auditStatement(actor, "invitation_create", "bootstrap-owner", "succeeded"),
     sql("INSERT INTO nathan_applications(id,hostname,roles,enabled,access_mode) VALUES (?,?,'[]',1,'approved')", app, new URL(origin).hostname),
     ...syncStatements(app, planSync(initial, manifest), actor),
