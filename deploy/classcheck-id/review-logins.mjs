@@ -2,13 +2,16 @@
  * App Review sign-in codes for the ClassCheck native clients.
  *
  *   node deploy/classcheck-id/review-logins.mjs <stage> list [--client <id>] [--email <address>]
- *   node deploy/classcheck-id/review-logins.mjs <stage> add|rotate|revoke --client <id> --email <address> [--days 90] [--apply]
+ *   node deploy/classcheck-id/review-logins.mjs <stage> add|rotate|revoke --client <id> --email <address> [--days 90] [--apply] [--no-llavero]
+ *   node deploy/classcheck-id/review-logins.mjs production store --client <id> --email <address>
  *
  * Without --apply, add/rotate/revoke only validate and describe the change. With --apply, the
  * script verifies the stage's dedicated D1 identity, commits the change and its audit row in one
  * batch (a refused eligibility guard rolls back the whole batch), and verifies the audit receipt.
  * A new code is generated locally with a CSPRNG and never printed: it is written to a 0600 file
  * under ~/.config/nathan-review-codes/<stage>/<client>/<email>.code and only that path is shown.
+ * A production add or rotate also stores the new code in its Llavero reference (llavero.mjs);
+ * --no-llavero skips that. A Llavero failure is reported but never undoes the committed change.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, rename, rm } from "node:fs/promises";
@@ -19,19 +22,21 @@ import { CloudflareClient } from "../../scripts/lib/cloudflare.mjs";
 import { normalizeEmail } from "../../src/auth/admission-policy.mjs";
 import { REVIEW_CLIENT, REVIEW_CODE, REVIEW_DEFAULT_DAYS, REVIEW_MAX_DAYS, reviewCodeHash } from "../../src/shared/review-login.mjs";
 import { readStage } from "./bootstrap.mjs";
+import { llaveroRef, storeVersion } from "./llavero.mjs";
 
-const COMMANDS = new Set(["list", "add", "rotate", "revoke"]);
+const COMMANDS = new Set(["list", "add", "rotate", "revoke", "store"]);
 // File-name safe: no path separators, no leading dot, no dot runs.
 const SAFE_EMAIL = /^[a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 
 export function parseArgs(argv) {
   const [stage, command, ...rest] = argv;
   if (stage !== "staging" && stage !== "production") throw Error("Choose staging or production");
-  if (!COMMANDS.has(command)) throw Error("Expected list, add, rotate or revoke");
-  const options = { stage, command, client: null, email: null, days: REVIEW_DEFAULT_DAYS, apply: false };
+  if (!COMMANDS.has(command)) throw Error("Expected list, add, rotate, revoke or store");
+  const options = { stage, command, client: null, email: null, days: REVIEW_DEFAULT_DAYS, apply: false, llavero: true };
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i];
     if (flag === "--apply") { if (options.apply) throw Error("Repeated --apply"); options.apply = true; continue; }
+    if (flag === "--no-llavero") { options.llavero = false; continue; }
     const key = { "--client": "client", "--email": "email", "--days": "days" }[flag];
     const value = rest[++i];
     if (!key || value === undefined || value.startsWith("--")) throw Error("Unexpected argument " + flag);
@@ -51,6 +56,9 @@ export function parseArgs(argv) {
     throw Error("--days must be a whole number from 1 to " + REVIEW_MAX_DAYS);
   if (command === "list") {
     if (options.apply) throw Error("list is read-only");
+  } else if (command === "store") {
+    if (options.apply || !options.llavero) throw Error("store only re-sends the local code to Llavero; it takes --client and --email");
+    if (!options.client || !options.email) throw Error("store needs --client and --email");
   } else if (!options.client || !options.email) throw Error(command + " needs --client and --email");
   return options;
 }
@@ -160,10 +168,18 @@ const when = seconds => seconds == null ? "-" : new Date(Number(seconds) * 1000)
 
 /**
  * Entry point with injectable dependencies for tests: `api` (a CloudflareClient-like object),
- * `home`, `env` and `log`. The code itself never reaches `log`.
+ * `home`, `env`, `log` and `vault` (stores a production code in Llavero). The code itself never reaches `log`.
  */
-export async function main(argv, { api, home = homedir(), env = process.env, log = console.log } = {}) {
+export async function main(argv, { api, home = homedir(), env = process.env, log = console.log, vault = storeVersion } = {}) {
   const options = parseArgs(argv);
+  if (options.command === "store") {
+    // Re-send the current local code (for example after a Llavero outage during rotate). No D1 change.
+    const ref = llaveroRef(options.stage, options.client);
+    if (!ref) throw Error("Only production review codes have a Llavero reference");
+    const version = await vault(ref, codePath(home, options));
+    log("Stored " + codePath(home, options) + " in Llavero " + ref + " as " + version.id + " (fingerprint " + version.fingerprint + ")");
+    return;
+  }
   const spec = await readStage(options.stage);
   if (options.command !== "list" && options.command !== "revoke") refuseOperator(options.email, env.NATHAN_ADMIN_EMAILS);
   if (options.command !== "list" && !options.apply) {
@@ -207,7 +223,20 @@ export async function main(argv, { api, home = homedir(), env = process.env, log
           (options.command === "add" ? ", with no active review login (use rotate)" : ", with an unrevoked review login (use add)"));
     }
     if (!(await check()).length) throw Error("Review login receipt missing");
-    if (pending) { await rename(pending, destination); pending = null; log("Wrote the review code to " + destination); }
+    if (pending) {
+      await rename(pending, destination); pending = null; log("Wrote the review code to " + destination);
+      const ref = options.llavero ? llaveroRef(options.stage, options.client) : null;
+      if (ref) {
+        try {
+          const version = await vault(ref, destination);
+          log("Stored it in Llavero " + ref + " as " + version.id + " (fingerprint " + version.fingerprint + ")");
+        } catch (error) {
+          process.exitCode = 1;
+          log("The change is committed, but Llavero " + ref + " still holds the previous code: " + error.message +
+            ". Store it with: node deploy/classcheck-id/review-logins.mjs production store --client " + options.client + " --email " + options.email);
+        }
+      }
+    }
     else { await rm(destination, { force: true }); log("Revoked the review login for " + options.client + " " + options.email + " on " + spec.name); }
   } finally {
     if (pending) await rm(pending, { force: true });

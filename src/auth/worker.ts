@@ -739,6 +739,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
   await env.DB.batch([
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
+    env.DB.prepare("DELETE FROM nathan_email_flow_requests WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
   ]);
   await pruneRbacChanges(env);
