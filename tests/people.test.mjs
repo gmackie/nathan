@@ -248,3 +248,20 @@ test("the API: sign-in, members only, same-origin writes and photos", async () =
   const card = (await (await call(t, "eng2", "/people/api/person?id=eng1")).json()).data.person;
   assert.equal(card.photo, etag);
 });
+
+test("review fixes: an email used as a name stays hidden; 'everyone' needs a verified address; paging is bounded", async () => {
+  const t = setup();
+  t.run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role","banned") VALUES (?,?,?,1,0,0,\'user\',0)', "scimmed", "Scimmed@Example.test", "scimmed@example.test");
+  t.hr("scimmed", { title: "Engineer", department: "Engineering", manager: "vp" });
+  const card = async () => (await service.searchPeople(t.env, as("eng1"), { department: "engineering", today: TODAY })).people.find(p => p.id === "scimmed");
+  assert.equal((await card()).name, "Unnamed member");
+  assert.equal((await service.personProfile(t.env, as("eng1"), "scimmed", TODAY)).person.name, "Unnamed member");
+  assert.equal((await service.searchPeople(t.env, as("eng1"), { search: "example.test", today: TODAY })).total, 0, "the email-name is not searchable");
+  await service.setPeopleSettings(t.env, { enabled: true, population: "directory", visible: ["email"], birthdays: true, anniversaries: true, newHireDays: 30, confirm: "CONFIRM PEOPLE SETTINGS" }, "admin");
+  assert.equal((await card()).name, "Scimmed@Example.test", "shown once email is visible");
+  t.run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role","banned") VALUES (\'unverified\',\'Ada\',\'ada@example.test\',0,0,0,\'user\',0)');
+  await service.setPeopleSettings(t.env, { enabled: true, population: "everyone", visible: [], birthdays: true, anniversaries: true, newHireDays: 30, confirm: "CONFIRM PEOPLE SETTINGS" }, "admin");
+  await refused(service.searchPeople(t.env, as("unverified"), { today: TODAY }), "not_member");
+  assert.ok(!(await service.searchPeople(t.env, as("eng1"), { today: TODAY })).people.some(p => p.id === "unverified"));
+  assert.equal((await service.searchPeople(t.env, as("eng1"), { offset: 99000, today: TODAY })).offset, 0);
+});

@@ -14,8 +14,8 @@ The pages link to `/security` and `/groups`, and those pages link back.
 ## Who is in the directory
 
 - **Members** are accounts that are not blocked or deprovisioned by SCIM. By default they must also have HR directory data, meaning a resolved profile from SCIM, HRIS or a Studio attribute override (see [scim.md](scim.md), "Directory attributes").
-- **Who can look:** only members and Nathan administrators can open the directory, and they see only members. On a shared or customer-facing instance, an ordinary sign-up therefore never sees the staff roster.
-- **Widening it:** Studio can widen the directory to every active account. Use this only on an instance that only staff use.
+- **Who can look:** only members and Nathan administrators can open the directory, and they see only members. An administrator who is not a member needs a current administrator session, the same as for Studio. On a shared or customer-facing instance, an ordinary sign-up therefore never sees the staff roster.
+- **Widening it:** Studio can widen the directory to every active account with a verified email address. Use this only on an instance that only staff use.
 - **Turning it off:** an administrator can turn the directory off. While it is off, `/people/api/*` answers `404 people_disabled` to everyone.
 
 ## Where the data comes from
@@ -33,12 +33,13 @@ The pages link to `/security` and `/groups`, and those pages link back.
   - **Shown by default:** pronouns, location, time zone, bio, skills, level, division, organization, employee type and start date.
   - **Hidden by default:** email, phone, cost center and employee number.
   - Hidden fields are never sent to a browser and are never matched by search.
+  - A name that is just the person's email (SCIM sources that send no display name leave one) shows as "Unnamed member" and is not searchable while email is hidden.
 - **Birthdays** are opt-in per person, as a month and day only. An administrator can hide all of them.
 - **Time off** shows only its kind (out of office, vacation, working remotely or traveling) and its dates, never a reason.
 - **Photos:**
   - Resized in the browser to a square of at most 256 px and 96 KB.
   - The server accepts only JPEG, PNG or WebP, checked by magic bytes against the declared type. SVG is never accepted.
-  - Served only to members, with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cross-Origin-Resource-Policy: same-origin` and a private cache keyed by the photo's etag.
+  - Served only to members, with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cross-Origin-Resource-Policy: same-origin` and a private cache of at most an hour, keyed by the photo's etag.
 - **Image CSP:** the `/people` pages are the only Nathan pages with `img-src 'self' blob:`. Every other page keeps `img-src 'none'`.
 - **Audit and logs:** the audit log records `people_profile_set`, `people_photo_set`, `people_photo_removed` and `people_settings_set` by account, never with values. Values never reach logs, tokens or the RBAC change feed.
 

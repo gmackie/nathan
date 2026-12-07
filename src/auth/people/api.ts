@@ -42,7 +42,7 @@ export async function handlePeopleApi(request: Request, env: AuthEnv, url: URL, 
           "Content-Type": photo.contentType, "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; sandbox", "Cross-Origin-Resource-Policy": "same-origin",
           // The page asks with ?v=<etag>, so a changed photo is a new URL.
-          "Cache-Control": url.searchParams.get("v") === photo.etag ? "private, max-age=86400" : "private, no-cache", ETag: '"' + photo.etag + '"'
+          "Cache-Control": url.searchParams.get("v") === photo.etag ? "private, max-age=3600" : "private, no-cache", ETag: '"' + photo.etag + '"'
         } });
       }
       return fail(404, "not_found", "Not found");

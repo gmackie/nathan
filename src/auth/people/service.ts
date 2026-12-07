@@ -44,7 +44,9 @@ export async function peopleSettings(env: AuthEnv): Promise<PeopleSettings> {
 function memberSql(a: string, settings: PeopleSettings) {
   return "(coalesce(" + a + ".\"banned\",0) NOT IN (1,'1') " +
     "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users d WHERE d.user_id=" + a + ".\"id\" AND d.link_state='deprovisioned' AND d.override_cause IS NULL)" +
-    (settings.population === "directory" ? " AND EXISTS(SELECT 1 FROM nathan_user_profiles hp WHERE hp.user_id=" + a + ".\"id\")" : "") + ")";
+    (settings.population === "directory" ? " AND EXISTS(SELECT 1 FROM nathan_user_profiles hp WHERE hp.user_id=" + a + ".\"id\")"
+      // Without HR data, only verified addresses: an unverified sign-up must not join (or read) the roster.
+      : " AND " + a + ".\"emailVerified\" IN (1,'1')") + ")";
 }
 
 /** Settings, after checking the directory is on and the viewer may look (a member, or an administrator). */
@@ -56,7 +58,9 @@ export async function viewerContext(env: AuthEnv, viewer: Viewer) {
   return { settings, member, visible: new Set(settings.visible) };
 }
 
-const CARD_COLUMNS = 'u."id" AS id, u."name" AS name, p.title AS title, p.department AS department, pp.location AS location, ' +
+// A SCIM source that sends no display name leaves the email as the account name; that is the email.
+const NAME_IS_EMAIL = 'lower(trim(coalesce(u."name",\'\')))=lower(u."email")';
+const CARD_COLUMNS = 'u."id" AS id, u."name" AS name, (' + NAME_IS_EMAIL + ') AS name_is_email, p.title AS title, p.department AS department, pp.location AS location, ' +
   "pp.pronouns AS pronouns, pp.status_emoji AS status_emoji, pp.status_text AS status_text, pp.status_until AS status_until, ph.etag AS photo, " +
   "(SELECT t.kind FROM nathan_people_time_off t WHERE t.user_id=u.\"id\" AND t.starts_on<=?1 AND t.ends_on>=?1 ORDER BY t.starts_on LIMIT 1) AS out_kind, " +
   "(SELECT t.ends_on FROM nathan_people_time_off t WHERE t.user_id=u.\"id\" AND t.starts_on<=?1 AND t.ends_on>=?1 ORDER BY t.starts_on LIMIT 1) AS out_until";
@@ -71,7 +75,8 @@ function card(row: any, visible: Set<string>, now: number): Card {
   const status = (row.status_text || row.status_emoji) && (row.status_until === null || row.status_until > now)
     ? { emoji: row.status_emoji ?? null, text: row.status_text ?? null, until: row.status_until ?? null } : null;
   return {
-    id: row.id, name: row.name || "Unnamed member", title: row.title ?? null, department: row.department ?? null,
+    // A name that is just the email is shown only when email is.
+    id: row.id, name: row.name && !(Number(row.name_is_email) === 1 && !visible.has("email")) ? row.name : "Unnamed member", title: row.title ?? null, department: row.department ?? null,
     ...(visible.has("location") ? { location: row.location ?? null } : {}),
     ...(visible.has("pronouns") ? { pronouns: row.pronouns ?? null } : {}),
     photo: row.photo ?? null, status,
@@ -88,7 +93,7 @@ export async function searchPeople(env: AuthEnv, viewer: Viewer, q: { search?: s
   const params: unknown[] = [q.today];
   const search = lineValue(q.search ?? null, "Search", 100);
   if (search) {
-    const fields = ['lower(coalesce(u."name",\'\'))', "lower(coalesce(p.title,''))", "lower(coalesce(p.department,''))"];
+    const fields = [visible.has("email") ? 'lower(coalesce(u."name",\'\'))' : "CASE WHEN " + NAME_IS_EMAIL + ' THEN \'\' ELSE lower(coalesce(u."name",\'\')) END', "lower(coalesce(p.title,''))", "lower(coalesce(p.department,''))"];
     if (visible.has("location")) fields.push("lower(coalesce(pp.location,''))");
     if (visible.has("skills")) fields.push("lower(coalesce(pp.skills_json,''))");
     if (visible.has("email")) fields.push('lower(u."email")');
@@ -99,7 +104,7 @@ export async function searchPeople(env: AuthEnv, viewer: Viewer, q: { search?: s
   if (department) { params.push(department); where.push("p.department=?" + params.length + " COLLATE NOCASE"); }
   const location = visible.has("location") ? lineValue(q.location ?? null, "Location", 80) : null;
   if (location) { params.push(location); where.push("pp.location=?" + params.length + " COLLATE NOCASE"); }
-  const offset = Number.isInteger(q.offset) && q.offset! > 0 && q.offset! < 100000 ? q.offset! : 0;
+  const offset = Number.isInteger(q.offset) && q.offset! > 0 && q.offset! <= 4800 ? q.offset! : 0;
   const condition = where.join(" AND ");
   const [rows, total] = await env.DB.batch([
     env.DB.prepare("SELECT " + CARD_COLUMNS + " FROM " + CARD_FROM + " WHERE " + condition +

@@ -197,7 +197,9 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.
   if (url.pathname.startsWith("/people/api/")) {
     const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
-    return handlePeopleApi(request, env, url, session as PeopleSession, Boolean(session?.user && await isAdmin(session, env)));
+    // Administrators who are not members may look too, but only with a current administrator session.
+    const admin = Boolean(session?.user && await isAdmin(session, env) && await mayAdminister(env, session.user.id, session.session.id));
+    return handlePeopleApi(request, env, url, session as PeopleSession, admin);
   }
   if ((url.pathname === "/people" || url.pathname.startsWith("/people/")) && request.method === "GET") {
     const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
