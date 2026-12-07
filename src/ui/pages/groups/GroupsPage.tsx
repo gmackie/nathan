@@ -16,6 +16,7 @@ export function GroupsPage({ email }: { email: string }) {
         <nav aria-label="Account" className="nathan-groups-page-nav">
           <NathanMark />
           <span className="nathan-groups-page-links">
+            <Link href="/people">People</Link>
             <Link href="/security">Account security</Link>
             <Link href="/sign-in">Switch account</Link>
           </span>

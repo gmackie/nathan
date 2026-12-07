@@ -2,6 +2,8 @@ import { serveUiAsset } from "../ui/assets.ts";
 import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
 import { groupsPage } from "../ui/pages/groups/GroupsPage.tsx";
+import { handlePeopleApi, type PeopleSession } from "./people/api";
+import { peoplePage } from "../ui/pages/people/PeoplePage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
@@ -191,6 +193,22 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       { issuer: issuer.host,
         // NATH-59: say plainly that this is administrator access and where the code will go.
         ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
+  }
+  // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.
+  if (url.pathname.startsWith("/people/api/")) {
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
+    // Administrators who are not members may look too, but only with a current administrator session.
+    const admin = Boolean(session?.user && await isAdmin(session, env) && await mayAdminister(env, session.user.id, session.session.id));
+    return handlePeopleApi(request, env, url, session as PeopleSession, admin);
+  }
+  if ((url.pathname === "/people" || url.pathname.startsWith("/people/")) && request.method === "GET") {
+    const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
+    if (!session?.user?.id) return Response.redirect(issuer.origin + "/sign-in", 302);
+    const rest = url.pathname.slice("/people".length).replace(/^\//, "");
+    if (rest === "") return peoplePage({ view: "directory" });
+    if (rest === "chart") return peoplePage({ view: "chart", personId: url.searchParams.get("focus") });
+    if (rest === "me") return peoplePage({ view: "me" });
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(rest)) return peoplePage({ view: "person", personId: rest });
   }
   // NATH-65: group owners (not necessarily administrators) manage their groups here.
   if (url.pathname.startsWith("/groups/api/")) {

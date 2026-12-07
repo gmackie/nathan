@@ -249,6 +249,13 @@ export const directoryInput = z.discriminatedUnion("op", [
 ]);
 export const directoryClientInput = z.looseObject({ name: z.string().min(1).max(100), confirm });
 
+// ---- People directory (NATH-67) ------------------------------------------------------------------
+
+export const peopleSettingsInput = z.looseObject({
+  enabled: z.boolean(), population: z.enum(["directory", "everyone"]), visible: z.array(z.string().max(32)).max(32),
+  birthdays: z.boolean(), anniversaries: z.boolean(), newHireDays: z.number().int().min(0).max(365), confirm
+});
+
 // ---- Access tokens --------------------------------------------------------------------------------
 
 export const tokenInput = z.discriminatedUnion("op", [
