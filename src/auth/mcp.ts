@@ -88,7 +88,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     }
     if(name==="nathan_client_set_disabled"){
       if(typeof args.disabled!=="boolean")throw Error("Invalid disabled flag");
-      return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor);
+      return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor,principal.clientId);
     }
     // NATH-57: client registration with sealed secret delivery (./mcp-clients.ts).
     if(name==="nathan_client_register")return registerClient(env,auth,principal,args);
@@ -169,7 +169,9 @@ async function callTool(name:string,rawArgs:unknown,params:any,env:AuthEnv,auth:
     const work=await dispatchMcpWork(env,principal,"tools/call",{...params,name,arguments:args},negotiation);
     if(work!==null)return work;
     const out=await executeTool(name,args,env,auth,principal);
-    if(isWriteTool(name))await audit(env,principal.actor,"mcp_write",name,"succeeded");
+    // NATH-68 review N3: asking to enable a Studio-only client only creates an approval request.
+    const approvalOnly=typeof out==="object"&&out!==null&&(out as {approvalRequired?:unknown}).approvalRequired===true;
+    if(isWriteTool(name))await audit(env,principal.actor,"mcp_write",name,approvalOnly?"approval_requested":"succeeded");
     return textContent(out);
   }catch(error){
     if(error instanceof McpWorkError)throw error;

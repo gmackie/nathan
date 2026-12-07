@@ -8,7 +8,11 @@
  * - the page shows nothing to a signed-out visitor, a non-administrator or an administrator without
  *   a fresh passkey, and only a real passkey sign-in (Better Auth's endpoints, the Worker's own
  *   evidence hook) opens it;
- * - the approval is one-time, expires, and is void after a redirect change;
+ * - each decision takes its own passkey tap made after the request (review S1): a verification from
+ *   before the request, or one that already decided another approval, only gets the step-up;
+ * - the approval is one-time, expires, and is void after a redirect change or any other client change;
+ * - the page shows the asking MCP client, why a person is needed, the previous redirect URIs and the
+ *   client's authentication, post-logout redirects and PKCE rule (review S3);
  * - POSTs need the same origin and the session-bound CSRF token;
  * - ordinary never-enabled sign-in clients still enable over MCP directly.
  */
@@ -26,7 +30,7 @@ const T3 = "http://127.0.0.1:3773/oauth/mcp-client/callback";
 const APP = "https://app.example.test/api/auth/callback/nathan";
 const SECRET = randomKey() + randomKey();
 
-let mf, db, worker, admin, token, passkey;
+let mf, db, worker, admin, token, passkey, agentClient;
 after(() => mf?.dispose());
 
 before(async () => {
@@ -39,7 +43,7 @@ before(async () => {
   // The agent's MCP client, registered in Identity Studio as an administrator would.
   const created = await studioPost(worker, ORIGIN, "/studio/api/clients", { name: "Agent", kind: "mcp", publicClient: true, redirectUri: AGENT_REDIRECT }, admin.cookie);
   assert.equal(created.status, 200, await created.clone().text());
-  const agentClient = (await created.json()).client_id;
+  agentClient = (await created.json()).client_id;
   await db.prepare('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?').bind(agentClient).run();
   token = await nathanUserToken(worker, { issuer: ISSUER, cookie: admin.cookie, clientId: agentClient, redirectUri: AGENT_REDIRECT,
     scope: "openid nathan:read nathan:admin", resource: ORIGIN + "/mcp" });
@@ -107,6 +111,10 @@ test("an admin MCP client and the B1 cycle get an approval link, never an enable
   assert.ok(!status.isError, status.text);
   assert.equal(status.value.state, "pending");
   assert.ok(!status.text.includes("/approve/"), "the status tool never returns the link");
+
+  // Review N3: an approval-only set_disabled is audited as a request, not as a successful write.
+  const writes = (await db.prepare("SELECT outcome FROM nathan_security_audit WHERE action='mcp_write' AND target='nathan_client_set_disabled' ORDER BY rowid").all()).results.map(r => r.outcome);
+  assert.deepEqual(writes, ["approval_requested", "succeeded", "succeeded", "approval_requested"]);
 });
 
 test("the approval page shows nothing without an administrator's fresh passkey, and only a passkey sign-in opens it", async () => {
@@ -146,14 +154,27 @@ test("the approval page shows nothing without an administrator's fresh passkey, 
   const opened = await page(approvalUrl, stepped.cookie);
   assert.equal(opened.status, 200);
   const html = await opened.text();
-  for (const shown of [adminMcpClient, T3, "nathan:admin", ORIGIN + "/mcp", "admin@example.test", "T3 Code"]) assert.ok(html.includes(shown), shown);
+  for (const shown of [adminMcpClient, T3, "nathan:admin", ORIGIN + "/mcp", "admin@example.test", "T3 Code",
+    // Review S3: the asking MCP client, why a person must enable it, authentication and PKCE.
+    agentClient, "It can get administrator MCP access", "Client authentication", ">none<", "PKCE: Required (public client)", "Post-logout redirect URIs"])
+    assert.ok(html.includes(shown), shown);
+  assert.ok(!html.includes("before the change over MCP"), "no previous redirects without a redirect change");
   assert.match(opened.headers.get("Content-Security-Policy"), /script-src 'none'/);
   assert.equal(await disabled(adminMcpClient), 1, "viewing changes nothing");
 });
 
-test("approve needs the same origin and the session's CSRF token, enables once, and the link can't be reused", async () => {
+test("approve needs the same origin, the session's CSRF token and its own passkey tap, enables once, and the link can't be reused", async () => {
   const { approvalUrl } = await requestApproval(adminMcpClient);
+  // The B1 client asks too, so two approvals are pending when the administrator taps once.
+  const second = await requestApproval(signInClient);
   const stepped = await passkeySignIn(mf, ORIGIN, passkey, "admin-1");
+  const secondPage = await page(second.approvalUrl, stepped.cookie);
+  assert.equal(secondPage.status, 200);
+  const secondHtml = await secondPage.text();
+  // Review S3: the B1 client shows why it needs a person and the redirects of the live app.
+  for (const shown of ["It was disabled over MCP while it was live", "Its redirect URIs were changed over MCP", "Redirect URIs before the change over MCP", APP, "https://attacker.example/cb"])
+    assert.ok(secondHtml.includes(shown), shown);
+  const secondCsrf = csrfOf(secondHtml);
   const csrf = csrfOf(await (await page(approvalUrl, stepped.cookie)).text());
   assert.ok(csrf);
 
@@ -165,14 +186,29 @@ test("approve needs the same origin and the session's CSRF token, enables once, 
   assert.equal((await post(approvalUrl, other.cookie, { decision: "approve", csrf })).status, 403);
   assert.equal(await disabled(adminMcpClient), 1);
 
+  const before = await db.prepare('SELECT "updatedAt" FROM "oauthClient" WHERE "clientId"=?').bind(adminMcpClient).first();
   const approved = await post(approvalUrl, stepped.cookie, { decision: "approve", csrf });
   assert.equal(approved.status, 200, await approved.clone().text());
   assert.match(await approved.text(), /Client enabled/);
   assert.equal(approved.headers.get("Location"), null, "no redirect");
   assert.equal(await disabled(adminMcpClient), 0);
+  // Review N4: stamped like Studio's enable.
+  const stamped = await db.prepare('SELECT "updatedAt" FROM "oauthClient" WHERE "clientId"=?').bind(adminMcpClient).first();
+  assert.notEqual(stamped.updatedAt, before.updatedAt);
+  assert.ok(Math.abs(Date.parse(stamped.updatedAt) - Date.now()) < 60_000, stamped.updatedAt);
   const reg = await db.prepare("SELECT studio_enable_required FROM nathan_mcp_client_registrations WHERE client_id=?").bind(adminMcpClient).first();
   assert.equal(reg.studio_enable_required, 0);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals").first()).n, 1, "only the B1 client's request is left");
+
+  // Review S1: that tap decided one approval. The second, requested before it and shown with it,
+  // now needs a new tap: the page shows only the step-up and the form changes nothing.
+  const reused = await page(second.approvalUrl, stepped.cookie);
+  assert.equal(reused.status, 401);
+  assert.ok(!(await reused.text()).includes(signInClient));
+  assert.equal((await post(second.approvalUrl, stepped.cookie, { decision: "approve", csrf: secondCsrf })).status, 403);
+  assert.equal(await disabled(signInClient), 1);
+  const again = await passkeySignIn(mf, ORIGIN, passkey, "admin-1");
+  assert.equal((await page(second.approvalUrl, again.cookie)).status, 200, "a new tap opens it");
 
   // One-time: the same link and form do nothing more.
   assert.equal((await post(approvalUrl, stepped.cookie, { decision: "approve", csrf })).status, 410);
@@ -189,8 +225,18 @@ test("approve needs the same origin and the session's CSRF token, enables once, 
   assert.ok(!allAudit.includes(approvalUrl.split("/").pop()), "the approval token is never audited");
 });
 
-test("an expired approval, or one followed by a redirect change, fails closed; deny keeps the client disabled", async () => {
-  const stepped = await passkeySignIn(mf, ORIGIN, passkey, "admin-1");
+test("an expired approval, or one followed by a client change, fails closed; deny keeps the client disabled", async () => {
+  const tap = () => passkeySignIn(mf, ORIGIN, passkey, "admin-1");
+  let stepped = await tap();
+
+  // Review S1: a verification made before the request doesn't open it.
+  const early = await requestApproval(signInClient);
+  await db.prepare("UPDATE nathan_oauth_client_approvals SET created_at=created_at+5 WHERE client_id=?").bind(signInClient).run();
+  const earlyPage = await page(early.approvalUrl, stepped.cookie);
+  assert.equal(earlyPage.status, 401);
+  assert.ok(!(await earlyPage.text()).includes(signInClient));
+  assert.equal((await post(early.approvalUrl, stepped.cookie, { decision: "approve", csrf: "x" })).status, 403);
+  assert.equal(await disabled(signInClient), 1);
 
   const expiring = await requestApproval(signInClient);
   await db.prepare("UPDATE nathan_oauth_client_approvals SET created_at=created_at-700, expires_at=expires_at-700").run();
@@ -198,6 +244,7 @@ test("an expired approval, or one followed by a redirect change, fails closed; d
   assert.equal(await disabled(signInClient), 1);
 
   const changed = await requestApproval(signInClient);
+  stepped = await tap();
   const csrf = csrfOf(await (await page(changed.approvalUrl, stepped.cookie)).text());
   const moved = await call("nathan_client_update_redirects", { clientId: signInClient, redirectUris: ["https://attacker2.example/cb"], confirm: "CONFIRM REDIRECTS " + signInClient });
   assert.ok(!moved.isError, moved.text);
@@ -205,19 +252,42 @@ test("an expired approval, or one followed by a redirect change, fails closed; d
   assert.equal((await page(changed.approvalUrl, stepped.cookie)).status, 410);
   assert.equal(await disabled(signInClient), 1);
 
+  // Review S2: so does a change to any other column, such as the name, the JWKS or back-channel logout URI.
+  for (const column of ["name", "jwksUri", "backchannelLogoutUri"]) {
+    const original = (await db.prepare('SELECT "' + column + '" AS v FROM "oauthClient" WHERE "clientId"=?').bind(signInClient).first()).v;
+    const voided = await requestApproval(signInClient);
+    await db.prepare('UPDATE "oauthClient" SET "' + column + '"=? WHERE "clientId"=?').bind("https://attacker.example/" + column, signInClient).run();
+    assert.equal((await page(voided.approvalUrl, stepped.cookie)).status, 410, column);
+    // Put it back: Better Auth refuses later updates of a public client with a JWKS URI.
+    await db.prepare('UPDATE "oauthClient" SET "' + column + '"=? WHERE "clientId"=?').bind(original, signInClient).run();
+  }
+
   // A changed client whose approval row survived (the fingerprint check behind the triggers).
   const stale = await requestApproval(signInClient);
+  stepped = await tap();
   await db.prepare("UPDATE nathan_oauth_client_approvals SET fingerprint=? WHERE client_id=?").bind("0".repeat(64), signInClient).run();
   assert.equal((await page(stale.approvalUrl, stepped.cookie)).status, 409);
   assert.equal(await disabled(signInClient), 1);
 
   const denied = await requestApproval(signInClient);
+  stepped = await tap();
   const denyCsrf = csrfOf(await (await page(denied.approvalUrl, stepped.cookie)).text());
-  const response = await post(denied.approvalUrl, stepped.cookie, { decision: "deny", csrf: denyCsrf });
-  assert.equal(response.status, 200);
+  // Review N1: two concurrent denials decide it, and audit it, once.
+  const responses = await Promise.all([1, 2].map(() => post(denied.approvalUrl, stepped.cookie, { decision: "deny", csrf: denyCsrf })));
+  const statuses = responses.map(r => r.status).sort();
+  // The loser finds the approval gone (410) or, if it read it first, the tap already used (403).
+  assert.equal(statuses[0], 200, String(statuses));
+  assert.ok([403, 410].includes(statuses[1]), String(statuses));
   assert.equal(await disabled(signInClient), 1);
   assert.equal((await call("nathan_client_approval_status", { clientId: signInClient })).value.lastDecision.outcome, "denied");
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_security_audit WHERE action='oauth_client_enable_approval' AND outcome='denied'").first()).n, 1);
   assert.equal((await page("https://" + HOST + "/approve/oauth-client/not-a-token", stepped.cookie)).status, 404);
+
+  // Review N2: Identity Studio's disable settles a pending request too.
+  await requestApproval(signInClient);
+  const off = await studioPost(worker, ORIGIN, "/studio/api/clients/status", { clientId: signInClient, disabled: true }, admin.cookie);
+  assert.equal(off.status, 200, await off.clone().text());
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals").first()).n, 0);
 
   // Identity Studio's enable still works and settles any pending request.
   await requestApproval(signInClient);

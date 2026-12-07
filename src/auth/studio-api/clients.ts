@@ -6,6 +6,7 @@
 import type { AuthEnv } from "../env";
 import { listClients, listApplications, upsertApplication, setApplicationEnabled, createOAuthClient } from "../admin-service";
 import { updateRealmClientStatus } from "../domain-realm";
+import { clearStudioEnableSql } from "../client-approval";
 import type { StudioRoute } from "./router";
 import { studioError } from "./http";
 import { noInput, clientCreateInput, clientStatusInput, applicationUpsertInput, applicationStatusInput } from "./schemas";
@@ -33,9 +34,10 @@ export async function setOAuthClientStatus(auth: any, env: AuthEnv, headers: Hea
     await auth.api.adminUpdateOAuthClient({ headers, body: { client_id: body.clientId, update: { disabled: body.disabled } } });
     await updateRealmClientStatus(env, body.clientId, body.disabled);
     // NATH-57: an administrator enabling it here is the review an MCP-locked client waits for.
-    // NATH-68: and it settles any pending passkey approval for the client.
-    if (!body.disabled) await env.DB.batch([
-      env.DB.prepare("UPDATE nathan_mcp_client_registrations SET studio_enable_required=0 WHERE client_id=?").bind(body.clientId),
+    // NATH-68: enabling or disabling it here settles any pending passkey approval for the client
+    // (review N2: an administrator who disables it has decided against enabling it).
+    await env.DB.batch([
+      ...(body.disabled ? [] : [env.DB.prepare(clearStudioEnableSql + "?").bind(body.clientId)]),
       env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE client_id=?").bind(body.clientId)
     ]);
     await env.DB.prepare("UPDATE nathan_security_audit SET outcome=? WHERE id=?").bind("succeeded", auditId).run();

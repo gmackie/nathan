@@ -3,7 +3,8 @@
  * the hosted AuthLayout like the MCP consent and connections pages.
  *
  * - The step-up page shows nothing about the request. Its one button runs a passkey sign-in through
- *   the `client-approval` island (plain script, same-origin fetch to Better Auth) and reloads.
+ *   the `client-approval` island (plain script, same-origin fetch to Better Auth) and reloads. Each
+ *   decision needs its own tap made after the request (NATH-68 review S1).
  * - The details page runs no script (script-src 'none'): a plain same-origin form posts back to the
  *   same path with the session-bound CSRF token. Every value is React-escaped; the client's name is
  *   quoted and marked as chosen by whoever registered it.
@@ -17,7 +18,12 @@ import { AuthLayout } from "../ui/layouts/AuthLayout.tsx";
 import { NathanIcon } from "../ui/icons.tsx";
 
 export type ClientApprovalView = {
-  clientId: string; name: string; redirectUris: string[]; scopes: string[]; grantTypes: string[]; resources: string[];
+  clientId: string; name: string; redirectUris: string[]; postLogoutRedirectUris: string[]; scopes: string[]; grantTypes: string[]; resources: string[];
+  tokenEndpointAuthMethod: string; pkce: string;
+  /** Why only a person may enable it, as sentences; previousRedirectUris is set when a redirect change is one of the reasons. */
+  reasons: string[]; previousRedirectUris: string[] | null;
+  /** The MCP OAuth client whose token asked; its name is chosen at registration, like the client's. */
+  requesterClientId: string | null; requesterClientName: string | null;
   requestedBy: string; requestedAt: number; expiresAt: number; approverEmail: string;
 };
 
@@ -41,7 +47,7 @@ export function approvalStepUpPage(): Response {
     <AuthLayout title="Confirm it's you">
       <div className="nathan-stack" data-nathan-client-approval="">
         <p className="nathan-text">An agent asked to enable an OAuth client that only a person may enable. Sign in with your administrator passkey to see the request.
-          Verification lasts 15 minutes.</p>
+          Each approval needs its own passkey confirmation, made after the request.</p>
         <noscript>
           <Banner variant="alert" icon={<NathanIcon name="warning" />} description="Passkeys need JavaScript. Turn it on for this site and reload the page." />
         </noscript>
@@ -68,10 +74,22 @@ export function approvalDetailsPage(v: ClientApprovalView, csrf: string, action:
       </p>
       <p className="nathan-text">Client <Code>{v.clientId}</Code></p>
       <p className="nathan-muted">{"Requested by " + v.requestedBy + " at " + time(v.requestedAt) + ". This link expires at " + time(v.expiresAt) + "."}</p>
+      <p className="nathan-text">
+        {"Asked through MCP client "}{v.requesterClientId ? <Code>{v.requesterClientId}</Code> : "(not recorded)"}
+        {v.requesterClientName ? <> {"“" + v.requesterClientName + "”"}</> : null}
+      </p>
+      <h2 className="nathan-subtitle">Why a person must enable it</h2>
+      <ul className="nathan-scope-list">{v.reasons.map(r => <li key={r} className="nathan-text">{r}</li>)}</ul>
       <Values label="Redirect URIs" values={v.redirectUris} />
+      {v.previousRedirectUris
+        ? <Values label="Redirect URIs before the change over MCP" values={v.previousRedirectUris} />
+        : null}
+      <Values label="Post-logout redirect URIs" values={v.postLogoutRedirectUris} />
       <Values label="Scopes" values={v.scopes} />
       <Values label="Resources" values={v.resources} />
       {v.grantTypes.length ? <p className="nathan-muted">Grants: {v.grantTypes.map((g, i) => <Fragment key={g}>{i ? ", " : null}<Code>{g}</Code></Fragment>)}</p> : null}
+      <p className="nathan-muted">Client authentication: <Code>{v.tokenEndpointAuthMethod}</Code></p>
+      <p className="nathan-muted">{"PKCE: " + v.pkce}</p>
       <form className="nathan-form" method="post" action={action}>
         <input type="hidden" name="csrf" value={csrf} />
         <p className="nathan-muted">{"Signed in as " + v.approverEmail + ". Approving enables the client now and is recorded in the security audit."}</p>

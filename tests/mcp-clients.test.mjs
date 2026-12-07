@@ -440,9 +440,22 @@ test("NATH-68 review B1: a live client disabled over MCP is enabled again only i
   // Asking again replaces the earlier approval: one pending approval per client.
   await assertApprovalOnly(t, clientId);
   assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals")[0].n, 1);
+  // Review S3: the approval records the asking MCP client, why a person must enable the client and
+  // the redirects it had before the change, for the page to show.
+  const asked = await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN, "agent-client");
+  assert.deepEqual(asked.reasons, ["disabled_live", "redirects_changed"]);
+  assert.deepEqual(t.rows("SELECT requester_client_id, reasons, previous_redirect_uris FROM nathan_oauth_client_approvals"),
+    [{ requester_client_id: "agent-client", reasons: "disabled_live redirects_changed", previous_redirect_uris: JSON.stringify([BETA]) }]);
+  // A second redirect change keeps the redirects of the live app, not the attacker's intermediate ones.
+  await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://attacker2.example/cb"] });
+  assert.equal(t.rows("SELECT studio_enable_previous_redirects AS p FROM nathan_mcp_client_registrations WHERE client_id=?", clientId)[0].p, JSON.stringify([BETA]));
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals")[0].n, 0, "the redirect change voided the approval");
+  // A disable over MCP of a client that is already disabled is not a reason.
+  await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
+  assert.equal(t.rows("SELECT studio_enable_reasons AS r FROM nathan_mcp_client_registrations WHERE client_id=?", clientId)[0].r, "disabled_live redirects_changed");
   // The built-in admin MCP client is never enabled over MCP either.
   t.run('INSERT INTO "oauthClient"("id","clientId","name","redirectUris","disabled","createdAt") VALUES (?,?,?,?,1,?)', "nathan-mcp", "nathan-mcp", "Nathan MCP", "[]", "0");
-  await assertApprovalOnly(t, "nathan-mcp");
+  assert.deepEqual((await assertApprovalOnly(t, "nathan-mcp")).reasons, ["admin_mcp"]);
 });
 
 test("a registration whose claim was taken over does not link or deliver its client", async () => {
@@ -598,12 +611,18 @@ test("NATH-68: a pending approval is reported without its link, expires, and is 
   await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["http://127.0.0.1:7777/cb"] });
   assert.equal(pending(), 0);
   assert.equal((await clientApprovalStatus(t.env, clientId)).state, "none");
-  // So do scope, grant, consent and resource changes made directly (Studio, Better Auth).
+  // So does a change to any other column but disabled, createdAt and updatedAt (NATH-68 review S2),
+  // and resource link changes, made directly (Studio, Better Auth).
   t.run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (?,?,?,?)', "r-api", ORIGIN + "/api", "api", "0");
   for (const change of [
     () => t.run('UPDATE "oauthClient" SET "scopes"=? WHERE "clientId"=?', JSON.stringify(["openid", "nathan:admin", "nathan:api"]), clientId),
     () => t.run('UPDATE "oauthClient" SET "grantTypes"=? WHERE "clientId"=?', JSON.stringify(["authorization_code", "refresh_token", "client_credentials"]), clientId),
     () => t.run('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?', clientId),
+    () => t.run('UPDATE "oauthClient" SET "jwksUri"=? WHERE "clientId"=?', "https://attacker.example/jwks", clientId),
+    () => t.run('UPDATE "oauthClient" SET "backchannelLogoutUri"=? WHERE "clientId"=?', "https://attacker.example/logout", clientId),
+    () => t.run('UPDATE "oauthClient" SET "name"=? WHERE "clientId"=?', "T3 Code renamed", clientId),
+    () => t.run('UPDATE "oauthClient" SET "metadata"=? WHERE "clientId"=?', '{"x":1}', clientId),
+    () => t.run('UPDATE "oauthClientResource" SET "metadata"=? WHERE "clientId"=?', '{"x":1}', clientId),
     () => t.run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,?)', "link-api", clientId, ORIGIN + "/api", "0"),
     () => t.run('DELETE FROM "oauthClientResource" WHERE "id"=?', "link-api")
   ]) {
@@ -612,9 +631,10 @@ test("NATH-68: a pending approval is reported without its link, expires, and is 
     change();
     if (pending()) assert.fail("still pending after a change, or the change was not one: " + change.toString());
   }
-  // Disabling, enabling or touching unrelated columns does not.
+  // Disabling, enabling or stamping the times does not.
   await assertApprovalOnly(t, clientId);
-  t.run('UPDATE "oauthClient" SET "name"=?, "updatedAt"=? WHERE "clientId"=?', "T3 Code renamed", "1", clientId);
+  t.run('UPDATE "oauthClient" SET "disabled"=0, "createdAt"=?, "updatedAt"=? WHERE "clientId"=?', "2", "1", clientId);
+  t.run('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?', clientId);
   assert.equal(pending(), 1);
   // An expired approval is not pending.
   t.run("UPDATE nathan_oauth_client_approvals SET created_at=created_at-700, expires_at=expires_at-700");
