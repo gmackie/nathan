@@ -12,7 +12,7 @@
  * - enterprise extension (RFC 7643 §4.3): manager, costCenter, department, division, organization,
  *   employeeNumber;
  * - core User: title, userType (stored as employeeType);
- * - Nathan extension urn:nathan:scim:1.0:User: level, isManager.
+ * - Nathan extension urn:nathan:scim:1.0:User: level, isManager, startDate (YYYY-MM-DD; NATH-67).
  * `manager` from SCIM is the manager's SCIM id within the same connection (an object {value} or,
  * as Entra sends in PATCH, a bare string); it is resolved to a Nathan user through the link in D1.
  */
@@ -22,16 +22,16 @@ export const NATHAN_URN = "urn:nathan:scim:1.0:User";
 
 /** Canonical keys, in display order. */
 export const ATTRIBUTE_KEYS = Object.freeze(["manager", "costCenter", "department", "division", "organization",
-  "employeeNumber", "title", "employeeType", "level", "isManager"]);
+  "employeeNumber", "title", "employeeType", "level", "isManager", "startDate"]);
 const KEYS = new Set(ATTRIBUTE_KEYS);
 export const ATTRIBUTE_LABELS = Object.freeze({
   manager: "Manager", costCenter: "Cost center", department: "Department", division: "Division", organization: "Organization",
-  employeeNumber: "Employee number", title: "Title", employeeType: "Employee type", level: "Level", isManager: "Manager or IC"
+  employeeNumber: "Employee number", title: "Title", employeeType: "Employee type", level: "Level", isManager: "Manager or IC", startDate: "Start date"
 });
 /** Sub-attributes per SCIM schema, lowercase → canonical key. */
 const ENTERPRISE_KEYS = { manager: "manager", costcenter: "costCenter", department: "department", division: "division",
   organization: "organization", employeenumber: "employeeNumber" };
-const NATHAN_KEYS = { level: "level", ismanager: "isManager" };
+const NATHAN_KEYS = { level: "level", ismanager: "isManager", startdate: "startDate" };
 const CORE_KEYS = { title: "title", usertype: "employeeType" };
 
 export const MAX_ATTRIBUTE_LENGTH = 128;
@@ -39,6 +39,13 @@ const SCIM_ID = /^[0-9a-f-]{36}$/i;
 const CONTROL = /[\x00-\x1f\x7f]/;
 
 export class AttributeError extends Error {}
+
+/** True for a real calendar date written YYYY-MM-DD (years 1900–2999). @param {unknown} text */
+export function isCalendarDate(text) {
+  if (typeof text !== "string" || !/^(19|2\d)\d\d-\d\d-\d\d$/.test(text)) return false;
+  const date = new Date(text + "T00:00:00Z");
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text;
+}
 
 /** True when `key` is a catalog key. @param {unknown} key */
 export const isAttributeKey = key => typeof key === "string" && KEYS.has(key);
@@ -55,6 +62,13 @@ export function attributeValue(key, value) {
     if (typeof value === "string" && /^(true|false)$/i.test(value)) return value.toLowerCase();
     if (value === "") return null;
     throw new AttributeError("isManager must be a boolean");
+  }
+  if (key === "startDate") {
+    if (value === "") return null;
+    // A calendar date; a full timestamp (some HR systems send one) keeps only its date part.
+    const text = typeof value === "string" ? value.trim().slice(0, 10) : "";
+    if (!isCalendarDate(text)) throw new AttributeError("startDate must be a date (YYYY-MM-DD)");
+    return text;
   }
   if (key === "manager" && value && typeof value === "object" && !Array.isArray(value)) {
     const inner = /** @type {any} */ (value).value;
@@ -198,6 +212,7 @@ export function scimAttributeMembers(attrs) {
   const nathan = {};
   if (attrs.level) nathan.level = attrs.level;
   if (attrs.isManager) nathan.isManager = attrs.isManager === "true";
+  if (attrs.startDate) nathan.startDate = attrs.startDate;
   if (Object.keys(nathan).length) { out[NATHAN_URN] = nathan; schemas.push(NATHAN_URN); }
   return { members: out, schemas };
 }

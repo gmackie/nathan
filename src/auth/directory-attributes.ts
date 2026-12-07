@@ -55,7 +55,7 @@ export async function directoryProfile(env: AuthEnv, userId: unknown) {
       manager: p.manager_user_id ? { id: p.manager_user_id, email: p.manager_email, name: p.manager_name } : null,
       costCenter: p.cost_center, department: p.department, division: p.division, organization: p.organization,
       employeeNumber: p.employee_number, title: p.title, employeeType: p.employee_type,
-      level: p.level, levelRank: p.level_rank,
+      level: p.level, levelRank: p.level_rank, startDate: p.start_date ?? null,
       // An explicit flag wins; otherwise a manager is someone with at least one direct report.
       isManager: p.is_manager_flag === null || p.is_manager_flag === undefined ? Number(p.reports) > 0 : p.is_manager_flag === 1,
       isManagerSource: p.is_manager_flag === null || p.is_manager_flag === undefined ? "reports" : "flag",
