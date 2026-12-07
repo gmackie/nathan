@@ -47,6 +47,10 @@ export function ownerGroupClient(stepUp: () => Promise<boolean>): GroupClient {
     detail: (id, page) => call("/detail" + query({ id, offset: page?.offset, search: page?.search })),
     levels: async () => (await call<{ levels: string[] }>("/levels")).levels,
     preview: body => write("/preview", body),
-    apply: body => write("/apply", body)
+    apply: body => write("/apply", body),
+    approval: {
+      get: (id, requestId) => call("/open-approval" + query({ id, requestId })),
+      command: body => write("/open-approval", body)
+    }
   };
 }

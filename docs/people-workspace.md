@@ -4,6 +4,8 @@ The People directory prototype is the design basis for Nathan's management UI. T
 
 ## Entry points
 
+Configured groups also expose an **Open Approval** tab on both the administrator and owner surfaces. It displays the same durable record from the private approval service, the complete reviewed membership delta, current action capabilities, decision history, and native execution receipt. Approval links pin a group and request; they retain the viewer's existing authorization surface. See [People and Open Approval](open-approval.md) for the implemented workflow and opt-in configuration.
+
 | Route | Experience | Access |
 | --- | --- | --- |
 | `/studio` or `/studio#/people` | Searchable, paginated directory with card and list views | Existing verified administrator and assurance checks |

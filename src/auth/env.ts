@@ -13,6 +13,12 @@ export interface AuthEnv {
     proveInvitation(input: unknown): Promise<ParentProof | null>;
   };
   DB: D1Database;
+  /** Disabled by default. An explicit group allowlist is required on both sides of the private bridge. */
+  NATHAN_OPEN_APPROVAL_ENABLED?: string;
+  NATHAN_OPEN_APPROVAL_TENANT?: string;
+  NATHAN_OPEN_APPROVAL_GROUPS?: string;
+  NATHAN_OPEN_APPROVAL_SECRET?: string;
+  OPEN_APPROVAL?: { fetch(request: Request): Promise<Response> };
   SCIM_DIRECTORY?: DurableObjectNamespace;
   /** NATH-11: SCIM requests per minute per connection (default 600). */
   NATHAN_SCIM_RATE_LIMIT?: string;

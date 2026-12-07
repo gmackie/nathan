@@ -138,6 +138,8 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | POST | `/directory` | directory.apply | `directoryInput` (`op`: `set`, `ladder`, `priority`) | 32 KB | `applyDirectoryOperation` |
 | GET | `/groups?search=&kind=&attention=` | groups.read | `groupsQuery` | | `listGroups` |
 | GET | `/groups/detail?id=&offset=&search=` | groups.detail.read | `groupDetailQuery` | | `groupDetail` |
+| GET | `/groups/open-approval?id=&requestId=` | groups.openApproval.read | `groupApprovalQuery` | One scoped durable request and current capabilities | `groupApprovalState` |
+| POST | `/groups/open-approval` | groups.openApproval.apply | `groupApprovalInput` (`submit`, `approve`, `reject`, `cancel`, `execute`) | 4 KB; forced recent passkey | `applyGroupApproval` |
 | GET | `/groups/generators` | groups.generators.read | — | | `listGenerators` |
 | POST | `/groups/preview` | groups.preview | `groupPreviewInput` | 32 KB | `previewRule` (read-only) |
 | POST | `/groups/generators/preview` | groups.generators.preview | `generatorPreviewInput` | 32 KB | `previewGenerator` (read-only) |

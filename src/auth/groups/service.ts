@@ -18,6 +18,8 @@
  * themselves; only administrators grant roles to them (Roles and access).
  */
 import type { AuthEnv } from "../env";
+import { groupApprovalConfiguration } from "../open-approval-config";
+import { guardedGroupStatements, groupActorAssertion, type GroupAssertion, type GroupStatement } from "./commit-guard";
 import { changeStatement, auditStatement } from "../../shared/rbac-store.mjs";
 import { isGroupId } from "../../shared/policy.mjs";
 import { validateRule, describeRule, ruleUsers, RuleError, freezes } from "../../shared/group-rules.mjs";
@@ -234,6 +236,7 @@ export async function groupDetail(env: AuthEnv, actor: GroupActor, id: unknown, 
       rule, ruleText: rule ? describeRule(rule, Object.fromEntries(Object.entries(refNames).map(([k, v]) => [k, v.name || v.email]))) : null,
       ruleRefs: Object.fromEntries(Object.entries(refNames).map(([k, v]) => [k, v.email])),
       generator },
+    openApproval: { required: groupApprovalConfiguration(env, group.id).required },
     myRole: role,
     can: {
       // Rule groups: any owner; a static group becomes a rule group only by an administrator;
@@ -435,7 +438,16 @@ async function setOwner(env: AuthEnv, actor: GroupActor, body: any) {
   return { group: group.id, owner: user.email, role, changed: true };
 }
 
-async function unfreeze(env: AuthEnv, actor: GroupActor, body: any) {
+export type HeldUnfreezeTransaction = {
+  /** Internal bridge-only receipt/authority assertions; never read from browser JSON. */
+  assertions?: GroupAssertion[];
+  statements?: GroupStatement[];
+  expected?: { evalSeq: number; approvalSeq: number; ruleVersion: number; fingerprint: string; addsJson: string; removesJson: string };
+  deferEvaluation?: boolean;
+};
+
+/** Native execution primitive. Public callers use applyGroupOperation, including its required-approval gate. */
+export async function executeHeldUnfreeze(env: AuthEnv, actor: GroupActor, body: any, transaction: HeldUnfreezeTransaction = {}) {
   const { group } = await authorize(env, actor, body.group, "primary");
   if (group.state !== "frozen") return { group: group.id, changed: false };
   if (group.frozen_reason === "attestation") throw refuse("This group is frozen for a missed attestation; attest to unfreeze it");
@@ -445,15 +457,28 @@ async function unfreeze(env: AuthEnv, actor: GroupActor, body: any) {
   if (!pending || !pending.fingerprint || body.fingerprint !== pending.fingerprint)
     throw refuse("The held change has changed since you reviewed it; review it again before approving");
   const summary = "+" + JSON.parse(pending.adds_json).length + "-" + JSON.parse(pending.removes_json).length;
-  await commit(env, [
+  const expected = transaction.expected ?? { evalSeq: group.eval_seq, approvalSeq: group.approval_seq,
+    ruleVersion: group.rule_version, fingerprint: pending.fingerprint, addsJson: pending.adds_json, removesJson: pending.removes_json };
+  await commit(env, guardedGroupStatements([
+    { sql: `EXISTS(SELECT 1 FROM nathan_groups g JOIN nathan_group_pending p ON p.group_id=g.id
+        WHERE g.id=? AND g.state='frozen' AND g.frozen_reason='change' AND g.eval_seq=? AND g.approval_seq=?
+        AND g.rule_version=? AND p.fingerprint=? AND p.adds_json=? AND p.removes_json=?)`,
+      params: [group.id, expected.evalSeq, expected.approvalSeq, expected.ruleVersion, expected.fingerprint, expected.addsJson, expected.removesJson] },
+    groupActorAssertion(env, actor, group.id),
+    ...(transaction.assertions ?? [])
+  ], [
     statement("UPDATE nathan_groups SET state='active', frozen_reason=NULL, frozen_at=NULL, eval_seq=eval_seq+1, updated_at=unixepoch() WHERE id=? AND state='frozen'", group.id),
     statement("UPDATE nathan_group_pending SET approved_adds_json=adds_json, approved_removes_json=removes_json, approved_by=?, approved_at=unixepoch(), " +
       "adds_json='[]', removes_json='[]', fingerprint=NULL WHERE group_id=? AND fingerprint=?", actor.userId, group.id, pending.fingerprint),
     changeStatement({ kind: "group.unfrozen", principalType: "group", principalId: group.id, detail: { cause: "approved" }, actor: actor.userId }),
-    audit(actor, "group_unfreeze", group.id + ":" + summary)
-  ]);
-  return { group: group.id, changed: true, evaluation: await after(env, group.id) };
+    ...(transaction.deferEvaluation ? [statement("INSERT OR IGNORE INTO nathan_group_eval_queue(group_id) VALUES (?)", group.id)] : []),
+    audit(actor, "group_unfreeze", group.id + ":" + summary),
+    ...(transaction.statements ?? [])
+  ]));
+  return { group: group.id, changed: true, evaluation: transaction.deferEvaluation ? null : await after(env, group.id) };
 }
+
+const unfreeze = (env: AuthEnv, actor: GroupActor, body: any) => executeHeldUnfreeze(env, actor, body);
 
 async function attest(env: AuthEnv, actor: GroupActor, body: any) {
   const { group } = await authorize(env, actor, body.group, "primary");
@@ -606,6 +631,8 @@ export async function applyGroupOperation(env: AuthEnv, actor: GroupActor, body:
   const run = typeof op === "string" ? OPERATIONS[op] : undefined;
   try {
     if (!run) throw refuse("Unknown group operation");
+    if (op === "unfreeze" && groupApprovalConfiguration(env, String(body?.group ?? "")).required)
+      throw refuse("Open Approval is required for this group. Apply its approved request through the Open Approval workflow.");
     return await run(env, actor, body);
   } catch (error) {
     const target = String(body?.group ?? body?.id ?? op ?? "unknown");

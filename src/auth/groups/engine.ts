@@ -39,6 +39,7 @@ export type GroupRow = {
   id: string; name: string; description: string; kind: "static" | "rule" | "generated"; source: string; state: "active" | "frozen";
   frozen_reason: string | null; frozen_at: number | null; rule_json: string | null; rule_version: number; populated: number;
   eval_seq: number; generator_id: string | null; generator_key: string | null; orphaned: number;
+  approval_seq: number;
   attested_at: number | null; attested_by: string | null; evaluated_at: number | null; created_at: number;
 };
 export type EvaluationResult = { group: string; added: number; removed: number; frozen: boolean; held: number; more: boolean };
@@ -153,7 +154,9 @@ export async function evaluateGroup(env: AuthEnv, groupId: string, budget?: Budg
   result.removed += await removeBlockedMembers(env, groupId, 200);
   if (budget) budget.used += 6;
   const diff = await membershipDiff(env, group);
-  let seq = Number((await first<{ seq: number }>(env, "SELECT eval_seq AS seq FROM nathan_groups WHERE id=?", groupId))?.seq ?? group.eval_seq);
+  // The compare-and-set belongs to the state/rule snapshot read above. Adopting a later sequence
+  // after async reads would let a stale evaluation overwrite a concurrent approval or rule edit.
+  let seq = Number(group.eval_seq);
   const pending = await first<Pending>(env, "SELECT * FROM nathan_group_pending WHERE group_id=?", groupId);
   const approvedAdds = new Set<string>(pending?.approved_adds_json ? JSON.parse(pending.approved_adds_json) : []);
   const approvedRemoves = new Set<string>(pending?.approved_removes_json ? JSON.parse(pending.approved_removes_json) : []);

@@ -6,6 +6,8 @@ Nathan is an independent, developer-first open-source blueprint built on [Better
 
 **People is Nathan's management UI.** The authenticated `/studio` workspace opens with the People directory, profiles, reporting relationships, group cards, and directory sources. Identity, access, application, and provider administration remain in the same workspace. The group-owner portal at `/groups` uses the same group experience with its existing restricted permissions. These screens read Nathan's live database; they do not load the prototype's fictional company or browser-local identity edits. See [People workspace](docs/people-workspace.md) for routes, data authority, and verification boundaries.
 
+**Open Approval can govern held group changes.** For explicitly configured groups, People shows the durable approval request and history, requires a distinct primary-owner decision, and applies it through Nathan's guarded native transaction. The integration is disabled by default and uses a private service binding. See [People and Open Approval](docs/open-approval.md) for setup, authority, and recovery semantics.
+
 The static Cloudflare Pages marketing site is in [`site/`](site/README.md). Run `npm run build:site` to generate `dist/site/`, or `npm run verify:site` to check the page, public cost report and selectable cost scenarios. This site build is separate from the authentication Workers.
 
 > [!WARNING]

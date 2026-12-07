@@ -17,7 +17,11 @@ export const studioGroupClient: GroupClient = {
   detail: (id, page) => apiGet("/groups/detail", { id, offset: page?.offset ? String(page.offset) : undefined, search: page?.search || undefined }),
   preview: body => apiPost("/groups/preview", body),
   apply: body => apiPost("/groups", body),
-  levels: async () => ((await apiGet("/directory/settings")) as { levels?: string[] }).levels ?? []
+  levels: async () => ((await apiGet("/directory/settings")) as { levels?: string[] }).levels ?? [],
+  approval: {
+    get: (id, requestId) => apiGet("/groups/open-approval", { id, requestId }),
+    command: body => apiPost("/groups/open-approval", body)
+  }
 };
 
 export function Groups({ selectedId = null }: { selectedId?: string | null }) {
