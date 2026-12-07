@@ -94,6 +94,37 @@ export function validateRedirectUris(value, { issuerOrigin, confidential }) {
 }
 
 /**
+ * NATH-68: what a registration is for. "sign-in" (the default) is an app's OIDC client with no
+ * Nathan API or MCP scopes. "admin-mcp" is a public client of Nathan's own admin MCP server (/mcp),
+ * for an MCP client such as T3 Code.
+ */
+export const ADMIN_MCP_PURPOSE = "admin-mcp";
+export const ADMIN_MCP_CLIENT_SCOPES = Object.freeze(["openid", "offline_access", "nathan:read", "nathan:admin"]);
+export function registrationPurpose(value) {
+  if (value === undefined || value === "sign-in") return "sign-in";
+  if (value === ADMIN_MCP_PURPOSE) return ADMIN_MCP_PURPOSE;
+  throw Error("purpose must be sign-in or admin-mcp");
+}
+
+/**
+ * NATH-68: an admin MCP client's redirect URIs, already through validateRedirectUris. Each one names
+ * a callback path (no bare origin), so a loopback URI accepts only that path. Better Auth matches a
+ * loopback redirect with any port (RFC 8252 section 7.3) but the path and query exactly.
+ */
+export function validateAdminMcpRedirects(uris) {
+  for (const uri of uris) {
+    const url = new URL(uri);
+    if (url.pathname === "/" || url.search) throw Error("Admin MCP redirect URIs need an exact callback path and no query: " + uri);
+  }
+  return uris;
+}
+
+/** Better Auth accepts http loopback redirect URIs only on native clients (which still accept https). */
+export function applicationTypeFor(uris) {
+  return uris.some(uri => new URL(uri).protocol === "http:") ? "native" : "web";
+}
+
+/**
  * The caller's one-time public key. Only an EC P-256 public JWK is accepted; a private key
  * ("d") is refused so that it never travels through a tool call. Returns the key and its RFC 7638
  * thumbprint, which `client deliver` uses to find the matching private key file.

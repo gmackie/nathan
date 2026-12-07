@@ -1,5 +1,17 @@
-/** Stateless MCP 2026-07-28 request validation; no legacy session negotiation. */
+/**
+ * Stateless MCP request validation for Nathan's admin MCP server (/mcp).
+ *
+ * Two dialects share one endpoint, picked by the MCP-Protocol-Version header:
+ * - 2026-07-28 (MCP_VERSION): `server/discover`, Mcp-Method/Mcp-Name headers and per-request _meta.
+ * - NATH-68, standard Streamable HTTP (STANDARD_MCP_VERSIONS) as the official SDKs speak it, e.g.
+ *   T3 Code: `initialize` negotiates a version, then every message carries that version in the
+ *   header. Nathan stays stateless: no Mcp-Session-Id, no SSE stream (GET is 405), and one JSON-RPC
+ *   message per POST (batches were removed in 2025-06-18).
+ */
 export const MCP_VERSION = "2026-07-28";
+/** Newest first. A client asking for anything else in `initialize` is offered the newest. */
+export const STANDARD_MCP_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18"]);
+export const LATEST_STANDARD_MCP_VERSION = STANDARD_MCP_VERSIONS[0];
 export const READ_TOOLS = Object.freeze([
   { name: "nathan_status", title: "Nathan status", description: "Read issuer capabilities and configured providers", inputSchema: { type:"object", properties:{}, additionalProperties:false }, annotations:{readOnlyHint:true} },
   { name: "nathan_clients_list", title: "OIDC clients", description: "List OIDC clients without secrets", inputSchema: {type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
@@ -25,13 +37,14 @@ export const WRITE_TOOLS = Object.freeze([
   { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
   // NATH-57: client registration with sealed secret delivery (src/auth/mcp-clients.ts, docs/mcp.md).
   { name:"nathan_client_register",title:"Register OIDC client",
-    description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\".",
+    description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only in Identity Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
     inputSchema:{type:"object",properties:{
       app:{type:"string",description:"Lowercase app label, e.g. levelforge"},
       stage:{type:"string",description:"Lowercase stage label, e.g. staging or production"},
       name:{type:"string",description:"Display name shown on the consent screen"},
       clientType:{type:"string",enum:["confidential","public"],description:"confidential (default, web app with a secret) or public (PKCE, no secret)"},
       tokenEndpointAuthMethod:{type:"string",enum:["client_secret_basic","client_secret_post","none"]},
+      purpose:{type:"string",enum:["sign-in","admin-mcp"],description:"sign-in (default): an app's OIDC sign-in client. admin-mcp: a public MCP client for this admin MCP server"},
       redirectUris:{type:"array",items:{type:"string"},minItems:1,maxItems:5,description:"Exact redirect URIs: https, no wildcard or fragment"},
       sealTo:{type:"object",description:"Public EC P-256 JWK (kty, crv, x, y). Required for confidential clients"},
       confirm:{type:"string"}},
@@ -78,7 +91,7 @@ export function isWriteTool(name) { return WRITE_TOOLS.some(t=>t.name===name); }
 export function requiredConfirm(name, input) {
   if(name==="nathan_app_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE ":"DISABLE ")+String(input.id);
   if(name==="nathan_client_set_disabled")return "CONFIRM "+(input.disabled?"DISABLE ":"ENABLE ")+String(input.clientId);
-  if(name==="nathan_client_register")return "CONFIRM REGISTER "+String(input.app)+"/"+String(input.stage);
+  if(name==="nathan_client_register")return "CONFIRM REGISTER "+(input.purpose==="admin-mcp"?"ADMIN MCP ":"")+String(input.app)+"/"+String(input.stage);
   if(name==="nathan_client_update_redirects")return "CONFIRM REDIRECTS "+String(input.clientId);
   if(name==="nathan_client_rotate_secret")return "CONFIRM ROTATE "+String(input.clientId);
   if(name==="nathan_client_delete")return "CONFIRM DELETE "+String(input.clientId);
@@ -115,6 +128,43 @@ export function decodeMcpRequest(request, body) {
     throw new Error("Mcp-Name is only supported on tools/call");
   }
   return body;
+}
+/** The version `initialize` answers with: the client's own when Nathan speaks it, otherwise the newest. */
+export function negotiateVersion(requested) {
+  return STANDARD_MCP_VERSIONS.includes(requested) ? requested : LATEST_STANDARD_MCP_VERSION;
+}
+const validId = id => (typeof id === "string" && id.length > 0 && id.length <= 200) || Number.isSafeInteger(id);
+/**
+ * NATH-68: one standard (2025-06-18 / 2025-11-25) JSON-RPC message. Returns
+ * `{ kind: "request" | "notification" | "response", message, version }`; throws on anything else.
+ * `initialize` is the only message without a version header (the client has none yet); every other
+ * message must name a supported version (no header would mean 2025-03-26, which Nathan refuses).
+ */
+export function decodeStandardRequest(request, body) {
+  if (request.method !== "POST") throw new Error("Only POST is supported");
+  if (!request.headers.get("Content-Type")?.startsWith("application/json")) throw new Error("Content-Type must be application/json");
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.jsonrpc !== "2.0") throw new Error("Invalid JSON-RPC message");
+  const hasId = Object.hasOwn(body, "id");
+  if (hasId && !validId(body.id)) throw new Error("Invalid JSON-RPC id");
+  const header = request.headers.get("MCP-Protocol-Version");
+  if (typeof body.method === "string") {
+    if (!body.method || body.method.length > 100) throw new Error("Invalid JSON-RPC method");
+    if (body.params !== undefined && (!body.params || typeof body.params !== "object" || Array.isArray(body.params)))
+      throw new Error("JSON-RPC params must be an object");
+    if (body.method === "initialize") {
+      const requested = body.params?.protocolVersion;
+      if (!hasId || typeof requested !== "string" || requested.length > 32) throw new Error("initialize needs an id and a protocolVersion");
+      return { kind: "request", message: body, version: negotiateVersion(requested) };
+    }
+    if (!STANDARD_MCP_VERSIONS.includes(header)) throw new Error("Unsupported MCP protocol version");
+    return { kind: hasId ? "request" : "notification", message: body, version: header };
+  }
+  // A response to a server-to-client request. Nathan sends none, so it is accepted and dropped.
+  if (hasId && !Object.hasOwn(body, "method") && (Object.hasOwn(body, "result") || Object.hasOwn(body, "error"))) {
+    if (!STANDARD_MCP_VERSIONS.includes(header)) throw new Error("Unsupported MCP protocol version");
+    return { kind: "response", message: body, version: header };
+  }
+  throw new Error("Invalid JSON-RPC message");
 }
 export const mcpResult = (id,result)=>({jsonrpc:"2.0",id,result});
 export const mcpError = (id,code,message)=>({jsonrpc:"2.0",id,error:{code,message}});

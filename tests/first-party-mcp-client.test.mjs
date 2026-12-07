@@ -29,7 +29,7 @@ test("created once as a public PKCE client with consent, linked to /mcp, audited
   assert.equal(await ensureNathanMcpClient(t.env), "unchanged");
   const row = t.one('SELECT "clientSecret","tokenEndpointAuthMethod","requirePKCE","skipConsent","disabled","applicationType","scopes","grantTypes" FROM "oauthClient" WHERE "clientId"=?');
   assert.deepEqual(row, { clientSecret: null, tokenEndpointAuthMethod: "none", requirePKCE: 1, skipConsent: 0, disabled: 0, applicationType: "native",
-    scopes: '["openid","nathan:read","nathan:admin"]', grantTypes: '["authorization_code"]' });
+    scopes: '["openid","nathan:read","nathan:admin","offline_access"]', grantTypes: '["authorization_code"]' });
   assert.equal(t.one('SELECT COUNT(*) AS n FROM "oauthClientResource" WHERE "clientId"=?').n, 1);
   assert.deepEqual(t.audit(), ["created"]);
 });

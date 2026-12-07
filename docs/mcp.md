@@ -15,8 +15,8 @@ Every Nathan has a built-in public client, **`nathan-mcp`**, for its own admin M
 | `client_id` | `nathan-mcp` |
 | Type | Public, PKCE `S256` required, no secret |
 | Redirect URIs | `https://<issuer host>/oauth/agent-callback`, `http://localhost/callback`, `http://127.0.0.1/callback`. For the loopback forms any port is accepted (RFC 8252 section 7.3); the path must be exactly `/callback`. |
-| Resource and scopes | `resource=https://<issuer host>/mcp`, `openid nathan:read nathan:admin`. Authorization code grant only, no refresh tokens: an administrator token lasts 5 minutes, then the agent asks again. |
-| Consent | Always shown. For this client Nathan accepts authorization by GET only, adds `prompt=consent`, refuses `prompt=none` and deletes any stored consent on each new authorization, so no path can reuse a remembered consent. The screen warns that this is administrator access and names where the code will go. |
+| Resource and scopes | `resource=https://<issuer host>/mcp`, `openid nathan:read nathan:admin` (`offline_access` is accepted, because `/mcp` advertises it, but yields nothing). Authorization code grant only, no refresh tokens: an administrator token lasts 5 minutes, then the agent asks again. |
+| Consent | Always shown. For this client (and every client linked to the `/mcp` resource, NATH-68) Nathan accepts authorization by GET only, adds `prompt=consent`, refuses `prompt=none` and deletes any stored consent on each new authorization, so no path can reuse a remembered consent. The screen warns that this is administrator access and names where the code will go. |
 
 The row is created from `NATHAN_ISSUER` on the first authorization request that names `nathan-mcp`, and put back into this shape if it is changed. Each change is audited as `first_party_client` (`created`, `linked`, `reconciled`). Reconciling also clears outbound URLs, keys, an owner, principal kinds and other resource links that someone added to it.
 
@@ -36,15 +36,24 @@ The owner signs in, approves, and lands on a page that asks them to copy the add
 
 **Why not dynamic client registration?** Open registration on the issuer would let anyone create lookalike clients that request `nathan:admin`, and would need its own rate limits, pruning and consent rules. A single fixed first-party client gives every agent the same path with nothing to register. Remote MCP servers for apps keep their own DCR ([remote-mcp.md](remote-mcp.md)).
 
-**MCP host compatibility.** `/mcp` speaks only the stateless MCP 2026-07-28 protocol (below). MCP hosts that start with an `initialize` handshake from an older protocol version cannot use it directly yet; they get a 400. Until then, use the agent sign-in above and call `/mcp` with the 2026-07-28 headers.
+**MCP host compatibility.** Since NATH-68, `/mcp` also speaks standard Streamable HTTP (2025-06-18 and 2025-11-25), so MCP hosts built on the official SDKs can connect directly; see [Protocol](#protocol) and [Adding Nathan to T3 Code](#adding-nathan-to-t3-code-nath-68).
 
 ## Client registration
 
-Use the built-in `nathan-mcp` client above, or from Identity Studio register a **MCP administrator** application with an exact HTTPS redirect URI, such as an agent's OAuth callback. Public clients require PKCE and do not receive a client secret. Ask for the \`resource=https://login.example.com/mcp\` authorization parameter and the \`nathan:read\` scope.
+Use the built-in `nathan-mcp` client above, or from Identity Studio register a **MCP administrator** application with an exact HTTPS redirect URI, such as an agent's OAuth callback. Public clients require PKCE and do not receive a client secret. Ask for the \`resource=https://login.example.com/mcp\` authorization parameter and the \`nathan:read\` scope. Since NATH-68 these clients, like `nathan-mcp`, always get the consent screen. For a loopback callback (a desktop MCP host such as T3 Code), use `nathan_client_register` with `purpose: "admin-mcp"` instead.
 
 In **Access tokens for Gatekeeper and APIs**, set each agent's client to principal kind **agent**. Its tokens then say `principal_kind: agent` even while acting for an administrator. The MCP endpoint still checks the administrator behind the token on every call.
 
-This initial implementation uses Nathan's own strict stateless JSON-RPC adapter with MCP protocol version **2026-07-28**. It supports \`server/discover\`, \`tools/list\`, and \`tools/call\`. The client must send \`MCP-Protocol-Version\`, \`Mcp-Method\`, \`Mcp-Name\` (when invoking tools), and matching \`params._meta\`. Production client-compatibility tests against the official MCP SDK are still required.
+## Protocol
+
+`/mcp` is stateless (no `Mcp-Session-Id`, no SSE stream: `GET` is 405) and answers one JSON-RPC message per `POST`. The `MCP-Protocol-Version` header picks one of two dialects:
+
+- **2026-07-28**: Nathan's strict adapter. It supports `server/discover`, `tools/list` and `tools/call`. The client must send `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` (when invoking tools), and matching `params._meta`.
+- **Standard Streamable HTTP, 2025-06-18 and 2025-11-25 (NATH-68)**, as the official SDKs speak it. `initialize` needs no version header; Nathan answers with the client's `protocolVersion` when it supports it, otherwise 2025-11-25. Every later message must carry a supported `MCP-Protocol-Version` header (no header, or 2025-03-26 and older, is a 400). `notifications/initialized` and other notifications (and responses) get `202` with no body. `ping`, `tools/list` and `tools/call` work as in the spec; an unknown tool is `-32602`, an unknown method `-32601`; batches are refused.
+
+Both dialects run behind the same checks, in this order: the Origin check, the 64 KiB body limit, bearer verification (issuer, `/mcp` audience, no DPoP binding, `nathan:read` or `nathan:admin`), the administrator checks, and the per-administrator rate limit (which counts notifications too). Tools, the write gate, confirm strings and audit are shared. A request without a token gets `401` with `WWW-Authenticate: Bearer resource_metadata="https://<issuer host>/.well-known/oauth-protected-resource", scope="nathan:read nathan:admin offline_access"`.
+
+**Why the challenge names all three scopes.** The SDK picks scopes from the challenge first, then from `scopes_supported` in the protected-resource metadata, and only then from its own configuration (SEP-835). With only `nathan:read` advertised, every SDK client would be read-only and get no refresh token. The consent screen shows what is asked for; `nathan:admin` writes still need everything in [How a caller proves it may write](#how-a-caller-proves-it-may-write), and `offline_access` gives a refresh token only to clients allowed the `refresh_token` grant (not `nathan-mcp`).
 
 ## Read tools
 
@@ -90,13 +99,13 @@ These tools let an agent put an app on a Nathan issuer without anyone clicking t
 
 | Tool | Confirm string | What it does |
 | --- | --- | --- |
-| `nathan_client_register` | `CONFIRM REGISTER <app>/<stage>` | Creates an OIDC client for one app and stage. It starts **disabled**. Confidential web apps (default; `client_secret_basic` or `client_secret_post`) or public PKCE clients (`clientType: "public"`). A retry for the same app and stage returns the existing client with `created: false` and issues nothing. |
+| `nathan_client_register` | `CONFIRM REGISTER <app>/<stage>` | Creates an OIDC client for one app and stage. It starts **disabled**. Confidential web apps (default; `client_secret_basic` or `client_secret_post`) or public PKCE clients (`clientType: "public"`). A retry for the same app and stage returns the existing client with `created: false` and issues nothing. With `purpose: "admin-mcp"` the confirm is `CONFIRM REGISTER ADMIN MCP <app>/<stage>` and it creates a public client for this server instead ([T3 Code](#adding-nathan-to-t3-code-nath-68)). |
 | `nathan_client_update_redirects` | `CONFIRM REDIRECTS <clientId>` | Replaces the redirect URI list. |
 | `nathan_client_rotate_secret` | `CONFIRM ROTATE <clientId>` | Replaces the secret. The old one stops working at once. |
 | `nathan_client_set_disabled` | `CONFIRM ENABLE <clientId>` | Brings the client online once the app is deployed (or `DISABLE`). |
 | `nathan_client_delete` | `CONFIRM DELETE <clientId>` | Deletes the client and its tokens, consents and pending handoffs. |
 
-Update, rotate and delete act only on clients created by `nathan_client_register` that Studio has not since linked to an API resource or principal kind. Studio, realm, gateway and MCP-administrator clients are managed in Identity Studio, so an agent cannot repoint them.
+Update, rotate and delete act only on clients created by `nathan_client_register` that Studio has not since linked to an API resource or principal kind (an admin MCP registration's own `/mcp` link is expected). Studio, realm, gateway and MCP-administrator clients are managed in Identity Studio, so an agent cannot repoint them.
 
 **Live clients need a person.** While a client has never been enabled (onboarding), MCP can change its redirects, rotate its secret and enable it. Once it is live, a redirect change or rotation over MCP disables it, deletes its tokens and consents, and marks it so that only Identity Studio can enable it again. Otherwise a stolen agent token could rotate a running app's secret, point its redirect at another host and receive its users' sign-ins. A redirect change also always deletes the client's consents. New clients are limited to `openid profile email offline_access`.
 
@@ -141,10 +150,57 @@ All of the following, checked on every call: `NATHAN_MCP_WRITE_ENABLED=true` on 
 
 ### Owner approval
 
+Admin MCP clients (`purpose: "admin-mcp"`, NATH-68) are the exception to this section: they are enabled only in Identity Studio, because whoever completes their sign-in gets administrator MCP access.
+
 A client created through MCP starts disabled and does nothing until an explicit, confirmed enable. There is no separate approve-in-Studio step, because the stepped-up administrator session behind the token already is a human approval from the last 15 minutes. Requiring Studio would bring back the manual step this flow removes. The cost is that an agent holding such a token can bring a *new* client online without anyone looking at it in Studio; changing a live one needs Studio (above). The mitigations are exact redirect URIs, an audit row for every attempt (`mcp_client_*`, `mcp_secret_handoff`, visible in `nathan_audit_recent`), the disabled-first flow, and the short token and step-up lifetimes. Deployments that want a human in the loop can leave writes off and use Studio.
 
 ## Safety properties
 
 No unauthenticated public tools, no self-service credential recovery, no untrusted plugin execution in the auth Worker, and no secrets in tool output. Requests are per-admin rate-limited in D1, disallow cross-origin requests, enforce a maximum body size, and reject DPoP-bound tokens because proof verification is not implemented here.
 
-If the user's OAuth client cannot send the 2026-07-28 metadata and headers, do not disable the checks; use the Identity Studio web UI until an official SDK compatibility layer is added.
+If an OAuth client cannot use either dialect, do not disable the checks; use the Identity Studio web UI.
+
+## Adding Nathan to T3 Code (NATH-68)
+
+T3 Code's MCP client is the official TypeScript SDK with a **pre-registered public client**. Nathan has no dynamic client registration (see above), so the owner registers T3 once, by explicit action, and T3 is configured with the client ID.
+
+**1. Register the client (owner).** From an MCP session as the owner (for example an agent signed in through `nathan-mcp`, on a deployment with `NATHAN_MCP_WRITE_ENABLED=true`), call `nathan_client_register` with `purpose: "admin-mcp"`:
+
+```json
+{
+  "app": "t3", "stage": "desktop", "name": "T3 Code", "purpose": "admin-mcp",
+  "redirectUris": ["http://127.0.0.1:3773/oauth/mcp-client/callback",
+                   "https://<relay>.t3coderelay.com/oauth/mcp-client/callback"],
+  "confirm": "CONFIRM REGISTER ADMIN MCP t3/desktop"
+}
+```
+
+List only the redirect URIs T3 really uses: the desktop loopback callback and, if you use the relay, your own relay origin. The result names the new `clientId`. The client is:
+
+| | |
+| --- | --- |
+| Type | Public, `token_endpoint_auth_method: none`, PKCE `S256` required, application type `native`, no secret |
+| Grants | `authorization_code` and `refresh_token` |
+| Scopes and audience | `openid offline_access nathan:read nathan:admin`, linked to the `https://<issuer host>/mcp` resource only (Better Auth issues `/mcp` tokens only to linked clients) |
+| Redirect URIs | Exact. `http` only on `127.0.0.1` or `[::1]` (not `localhost`), every URI with a callback path and no query, no wildcards. Better Auth lets a loopback port vary (RFC 8252 section 7.3), never the host or path. |
+| Consent | Forced at every authorization, like `nathan-mcp`: GET only, `prompt=consent` added, `prompt=none` refused, stored consents dropped. |
+| Enabling | Created **disabled**, and `nathan_client_set_disabled` cannot enable it: an administrator enables it in Identity Studio (**Applications**). A redirect change on a live client disables it again. |
+
+`nathan_client_update_redirects` and `nathan_client_delete` manage it afterwards; `nathan_client_rotate_secret` does not apply (no secret).
+
+**2. Enable it in Identity Studio.** Applications, find the client, enable it.
+
+**3. Add the server in T3 Code.**
+
+```json
+{
+  "url": "https://id.gmac.io/mcp",
+  "auth": { "type": "oauth", "clientId": "<clientId from step 1>", "scopes": ["nathan:read", "nathan:admin", "offline_access"] }
+}
+```
+
+Staging is `https://nathan-stg.gmac.io/mcp`, with its own registration (client IDs are per issuer). The SDK follows the `401` to the protected-resource metadata and Better Auth's authorization-server metadata (`/.well-known/oauth-authorization-server/api/auth`), sends `resource=https://<issuer host>/mcp` on authorize, token and refresh, and opens the browser. Sign in as an allowlisted administrator (with a fresh passkey or TOTP verification for writes) and approve the consent screen.
+
+**What T3 gets.** Access tokens for `/mcp` last 5 minutes with `nathan:admin` (15 with only `nathan:read`). The refresh token rotates on each use and keeps working only while the administrator browser session named by its `sid` is live; when that session ends or loses admin assurance, `/mcp` refuses the tokens and T3 asks you to sign in again. Write tools are listed only when the deployment enables MCP writes and the session is stepped up, and each write still needs its confirm string.
+
+**Note on scopes.** The SDK asks for the scopes in Nathan's `401` challenge (`nathan:read nathan:admin offline_access`) before the ones configured in T3 (see [Protocol](#protocol)), so the `scopes` above are a fallback. To keep T3 read-only, leave MCP writes off on the deployment or do not step up.
