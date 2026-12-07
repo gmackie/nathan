@@ -511,14 +511,14 @@ test("a sign-in public loopback client is native; a sign-in client linked to /mc
   await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId: result.clientId, redirectUris: ["http://127.0.0.1:7777/cb2"] }), /Identity Studio/);
 });
 
-test("migration 0048 lets the seeded admin MCP resource keep offline_access, touching nothing else", async () => {
+test("migration 0049 lets the seeded admin MCP resource keep offline_access, touching nothing else", async () => {
   const { readFileSync } = await import("node:fs");
   const t = setup();
   const OLD = '["nathan:read","nathan:admin"]';
   t.run('UPDATE "oauthResource" SET "allowedScopes"=? WHERE "identifier"=?', OLD, ORIGIN + "/mcp");
   t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r2", "https://api.example.test/mcp", "x", '["nathan:api"]', "0");
   t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r3", "https://api.example.test/other", "x", OLD, "0");
-  t.db.exec(readFileSync("migrations/0048_admin_mcp_offline_access.sql", "utf8"));
+  t.db.exec(readFileSync("migrations/0049_admin_mcp_offline_access.sql", "utf8"));
   assert.deepEqual(t.rows('SELECT "identifier","allowedScopes" FROM "oauthResource" ORDER BY "identifier"'), [
     { identifier: "https://api.example.test/mcp", allowedScopes: '["nathan:api"]' },
     { identifier: "https://api.example.test/other", allowedScopes: OLD },

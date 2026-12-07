@@ -311,7 +311,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         resources: [{
           identifier: issuer.origin + "/mcp",
           // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
-          // /mcp keeps it and rotates (migration 0047 updates deployments seeded before this).
+          // /mcp keeps it and rotates (migration 0049 updates deployments seeded before this).
           allowedScopes: ["nathan:read", "nathan:admin", "offline_access"],
           accessTokenTtl: 300
         }, {
