@@ -406,6 +406,24 @@ test("redirect changes and rotation on a live client disable it, revoke its gran
     ["succeeded", "succeeded_disabled_studio_enable_required", "succeeded_disabled_studio_enable_required"]);
 });
 
+test("NATH-68 review B1: a live client disabled over MCP is enabled again only in Studio, so disable, redirect, enable can't take it over", async () => {
+  const t = setup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-keys-"));
+  const { sealTo } = await makeKey({ keyDir });
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  // Onboarding: never enabled, so MCP may disable and enable it freely.
+  await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
+  await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  // Live now. Disable over MCP, then a redirect change on the disabled client, then enable: refused.
+  await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
+  const moved = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://attacker.example/cb"] });
+  assert.ok(moved);
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN), /Identity Studio/);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  // The built-in admin MCP client is never enabled over MCP either.
+  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, "nathan-mcp", false, ADMIN), /Identity Studio/);
+});
+
 test("a registration whose claim was taken over does not link or deliver its client", async () => {
   const t = setup();
   const { sealTo } = await sealKey();

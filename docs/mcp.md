@@ -107,7 +107,7 @@ These tools let an agent put an app on a Nathan issuer without anyone clicking t
 
 Update, rotate and delete act only on clients created by `nathan_client_register` that Studio has not since linked to an API resource or principal kind (an admin MCP registration's own `/mcp` link is expected). Studio, realm, gateway and MCP-administrator clients are managed in Identity Studio, so an agent cannot repoint them.
 
-**Live clients need a person.** While a client has never been enabled (onboarding), MCP can change its redirects, rotate its secret and enable it. Once it is live, a redirect change or rotation over MCP disables it, deletes its tokens and consents, and marks it so that only Identity Studio can enable it again. Otherwise a stolen agent token could rotate a running app's secret, point its redirect at another host and receive its users' sign-ins. A redirect change also always deletes the client's consents. New clients are limited to `openid profile email offline_access`.
+**Live clients need a person.** While a client has never been enabled (onboarding), MCP can change its redirects, rotate its secret and enable it. Once it is live, a redirect change or rotation over MCP disables it, deletes its tokens and consents, and marks it so that only Identity Studio can enable it again. The same applies to a live client disabled over MCP: it is enabled again only in Studio, so disable, change redirects, enable can't take it over. Otherwise a stolen agent token could rotate a running app's secret, point its redirect at another host and receive its users' sign-ins. A redirect change also always deletes the client's consents. New clients are limited to `openid profile email offline_access`.
 
 **Redirect URIs** must be exact: 1 to 5 absolute URLs in normal form, `https` with a DNS host name, and no wildcard (`*` or `%2a`), fragment, userinfo, backslash or whitespace. `http` is accepted only for `127.0.0.1` and `[::1]` on public clients; `localhost` is refused. The issuer's own host is refused, and hosts inside a verified domain-wide realm go through the realm flow ([domain-wide-sso.md](domain-wide-sso.md)).
 
@@ -182,9 +182,9 @@ List only the redirect URIs T3 really uses: the desktop loopback callback and, i
 | Type | Public, `token_endpoint_auth_method: none`, PKCE `S256` required, application type `native`, no secret |
 | Grants | `authorization_code` and `refresh_token` |
 | Scopes and audience | `openid offline_access nathan:read nathan:admin`, linked to the `https://<issuer host>/mcp` resource only (Better Auth issues `/mcp` tokens only to linked clients) |
-| Redirect URIs | Exact. `http` only on `127.0.0.1` or `[::1]` (not `localhost`), every URI with a callback path and no query, no wildcards. Better Auth lets a loopback port vary (RFC 8252 section 7.3), never the host or path. |
+| Redirect URIs | Exact. `http` only on `127.0.0.1` or `[::1]` (not `localhost`), every URI with a callback path and no query, no wildcards. Better Auth lets a loopback port vary (RFC 8252 section 7.3), never the host or path: the registered port is ignored, so any local process listening on that host and path can receive a code. Use it only on machines you trust. |
 | Consent | Forced at every authorization, like `nathan-mcp`: GET only, `prompt=consent` added, `prompt=none` refused, stored consents dropped. |
-| Enabling | Created **disabled**, and `nathan_client_set_disabled` cannot enable it: an administrator enables it in Identity Studio (**Applications**). A redirect change on a live client disables it again. |
+| Enabling | Created **disabled**, and `nathan_client_set_disabled` never enables it, at any point in its life: an administrator enables it in Identity Studio (**Applications**). A redirect change on a live client disables it again. The same holds for every client linked to `/mcp`, including `nathan-mcp`. |
 
 `nathan_client_update_redirects` and `nathan_client_delete` manage it afterwards; `nathan_client_rotate_secret` does not apply (no secret).
 

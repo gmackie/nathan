@@ -180,6 +180,19 @@ test("the owner registers T3 as an admin MCP client; it starts disabled and only
   // That change hit a live client, so it is disabled again and Studio enables it again.
   const again = await studioPost({ fetch: (u, i) => mf.dispatchFetch(u, i) }, ORIGIN, "/studio/api/clients/status", { clientId: t3ClientId, disabled: false }, admin.cookie);
   assert.equal(again.status, 200);
+  // Review B1: once enabled, MCP alone can't disable it, point it at another redirect and enable it again.
+  const off = await standardCall("nathan_client_set_disabled", { clientId: t3ClientId, disabled: true, confirm: "CONFIRM DISABLE " + t3ClientId });
+  assert.ok(!off.isError, off.text);
+  const moved = await standardCall("nathan_client_update_redirects", { clientId: t3ClientId, redirectUris: ["http://127.0.0.1:4999/attacker/cb"], confirm: "CONFIRM REDIRECTS " + t3ClientId });
+  assert.ok(!moved.isError, moved.text);
+  const back = await standardCall("nathan_client_set_disabled", { clientId: t3ClientId, disabled: false, confirm: "CONFIRM ENABLE " + t3ClientId });
+  assert.ok(back.isError && /Identity Studio/.test(back.text), "MCP cannot re-enable an admin MCP client");
+  assert.equal((await db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').bind(t3ClientId).first()).disabled, 1);
+  // Restore it for the sign-in test (Studio, a person).
+  const restore = await standardCall("nathan_client_update_redirects", { clientId: t3ClientId, redirectUris: [T3_DESKTOP, T3_RELAY], confirm: "CONFIRM REDIRECTS " + t3ClientId });
+  assert.ok(!restore.isError, restore.text);
+  const reenabled = await studioPost({ fetch: (u, i) => mf.dispatchFetch(u, i) }, ORIGIN, "/studio/api/clients/status", { clientId: t3ClientId, disabled: false }, admin.cookie);
+  assert.equal(reenabled.status, 200);
 });
 
 test("the MCP SDK signs in with the pre-registered client, sends the resource, and lists and calls tools", async () => {
