@@ -1,0 +1,15 @@
+{
+  "kit": "nathan-child/v1",
+  "app": "packasino",
+  "stage": "beta",
+  "hostname": "id.beta.rip.gmac.io",
+  "issuer": "https://id.beta.rip.gmac.io/api/auth",
+  "appHost": "beta.rip.gmac.io",
+  "parentIssuer": "https://id.gmac.io/api/auth",
+  "accountId": "c07a7e704db1808e1fff91bed2b1cd49",
+  "instanceName": "Packasino beta",
+  "workerName": "nathan-packasino-beta-auth",
+  "databaseName": "nathan-packasino-beta-auth",
+  "databaseId": "a40f69db-6fa3-4ccb-8c38-96ca56666750",
+  "zoneId": "c404eb1b5e46e44a6f6babeef49de5c1"
+}
