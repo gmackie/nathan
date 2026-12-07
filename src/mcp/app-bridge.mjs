@@ -2,6 +2,7 @@
 export const APP_READ_TOOLS = Object.freeze(["nathan_people_list", "nathan_person_get", "nathan_org_get", "nathan_approval_get", "nathan_approval_review"]);
 const object = v => v !== null && typeof v === "object" && !Array.isArray(v);
 export class NathanAppBridge {
+  /** @param {string | null} reviewOrigin Server-pinned origin for human-review links. */
   constructor(target, onEvent, timeoutMs = 15000, reviewOrigin = null) {
     this.target = target; this.onEvent = onEvent; this.timeoutMs = timeoutMs;
     this.pending = new Map(); this.nextId = 0; this.ready = false; this.closed = false; this.hostOrigin = null; this.hostCapabilities = {};

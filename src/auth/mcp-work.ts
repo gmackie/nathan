@@ -54,6 +54,11 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   if (!parsed.success) throw new McpWorkError("Invalid parameters for MCP work");
   return parsed.data;
 }
+function skippedHistory(row: unknown): boolean {
+  if (row === null || typeof row !== "object" || Array.isArray(row) || !("skipped" in row) ||
+      (row.skipped !== 0 && row.skipped !== 1)) throw new McpWorkError("Invalid event history result", -32603);
+  return row.skipped === 1;
+}
 function json(value: unknown): string {
   const encoded = JSON.stringify(value);
   if (encoder.encode(encoded).byteLength > WORK_LIMITS.resultBytes) throw new McpWorkError("MCP work data exceeds the bounded result size");
@@ -253,7 +258,7 @@ async function pollEvents(env: AuthEnv, context: McpContext, input: unknown) {
   const headRow = batch[0].results[0] as { head: number; pruned_through: number };
   const head = headRow.head;
   if (sequence > head) throw new McpWorkError("Invalid event cursor position");
-  const truncated = sequence < headRow.pruned_through || Number(batch[1].results[0]?.skipped) > 0;
+  const truncated = sequence < headRow.pruned_through || skippedHistory(batch[1].results[0]);
   const rows = batch[2].results as EventRow[];
   const hasMore = rows.length > limit, events = rows.slice(0, limit);
   return response(events, hasMore ? events.at(-1)!.seq : head, truncated, hasMore);
@@ -355,7 +360,7 @@ async function pollDirectoryEvents(env: AuthEnv, context: McpContext, params: Po
   const rows = batch[2].results as Change[], page = rows.slice(0, limit), hasMore = rows.length > limit;
   return response(page.map(change => ({ eventId: "nathan_directory_" + change.seq, name: DIRECTORY_EVENT_NAME, timestamp: iso(change.created_at * 1000),
     data: { kind: change.kind, applicationId: change.app_id, principalType: change.principal_type, principalId: change.principal_id } })),
-    hasMore ? page.at(-1)!.seq : row.head, sequence < row.pruned_through || Number(batch[1].results[0]?.skipped) > 0, hasMore);
+    hasMore ? page.at(-1)!.seq : row.head, sequence < row.pruned_through || skippedHistory(batch[1].results[0]), hasMore);
 }
 
 /** Called after current authentication, rate limiting, protocol and Mcp-Name validation. */
