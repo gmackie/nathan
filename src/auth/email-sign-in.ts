@@ -6,10 +6,10 @@ import { normalizeEmail } from "./admission-policy.mjs";
 import { readBoundedText } from "./bounded-body.mjs";
 import { createAuth } from "./instance";
 import { sendSignInEmail, type EmailClient } from "./email";
-import { EMAIL_ATTEMPTS, EMAIL_TTL, emailTarget, reserveEmailDelivery, publishEmailDelivery, type EmailDelivery, type EmailFlow } from "./email-sign-in-policy";
+import { EMAIL_ATTEMPTS, EMAIL_TTL, awaitPublication, emailTarget, reserveEmailDelivery, publishEmailDelivery, type EmailDelivery, type EmailFlow } from "./email-sign-in-policy";
 import { consumeAddressLimit, reserveProofAttempt, releaseProofAttempt, auditRefusedProof } from "./email-otp-policy.mjs";
 import { allowRequests } from "./request-limit";
-import { checkReviewCode } from "./review-login";
+import { checkReviewCode, reviewCodeMatches } from "./review-login";
 import { REVIEW_CODE } from "../shared/review-login.mjs";
 import type { AuthEnv } from "./env";
 
@@ -83,6 +83,12 @@ async function verify(request: Request, env: AuthEnv, body: Input, authorize?: A
   if (!browser || !HANDLE.test(browser) || typeof body.flowId !== "string" || !HANDLE.test(body.flowId) || typeof digits !== "string" ||
       !(DIGITS.test(digits) || (!isFactor && REVIEW_CODE.test(digits)))) return invalid();
   const id = await sha256(browser + "." + body.flowId);
+  // A review code is known before its mail is sent, so it can arrive while the request's
+  // waitUntil is still resolving the account and publishing this flow.
+  if (!isFactor && REVIEW_CODE.test(digits)) await awaitPublication(env.DB, id, async (email, query) => {
+    const client = query ? await oauthClient(env, query) : null;
+    return client !== null && await reviewCodeMatches(env, client.clientId, email, digits);
+  });
   const flow = await env.DB.prepare("UPDATE nathan_email_sign_ins SET attempts=attempts+1 " +
     "WHERE id=? AND expires_at>unixepoch() AND attempts<? RETURNING id,generation,subject_id,email,invitation_id,oauth_query,second_factor")
     .bind(id, EMAIL_ATTEMPTS).first<EmailFlow>();

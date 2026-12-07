@@ -26,7 +26,13 @@ export async function reserveEmailDelivery(db: D1Database, flow: EmailFlow) {
     // A pending resend leaves the previously delivered challenge usable until publication.
     db.prepare("INSERT INTO nathan_email_sign_ins(id,generation,email,oauth_query,expires_at) " +
       "SELECT ?,?,email,?,expires_at FROM nathan_email_delivery_order WHERE email=? ON CONFLICT(email) DO NOTHING")
-      .bind(flow.id, flow.generation, flow.oauth_query, flow.email)
+      .bind(flow.id, flow.generation, flow.oauth_query, flow.email),
+    // Unlike the reservation above (skipped on conflict, or dropped by the 0021 trigger while an
+    // older generation is published), always on record, so verify can tell a matching review code
+    // before publication (see awaitPublication).
+    db.prepare("INSERT INTO nathan_email_flow_requests(id,email,oauth_query,expires_at) VALUES (?,?,?,unixepoch()+?) " +
+      "ON CONFLICT(id) DO UPDATE SET email=excluded.email,oauth_query=excluded.oauth_query,expires_at=excluded.expires_at")
+      .bind(flow.id, flow.email, flow.oauth_query, EMAIL_TTL)
   ]);
   const delivery = order.results[0] as EmailDelivery | undefined;
   if (!delivery) throw Error("Could not reserve email delivery");
@@ -46,6 +52,33 @@ export async function publishEmailDelivery(db: D1Database, flow: EmailFlow, deli
       "expires_at=excluded.expires_at,attempts=0,second_factor=NULL")
       .bind(flow.id, flow.generation, flow.subject_id, flow.email, flow.invitation_id, flow.oauth_query, delivery.expires_at)
   ]);
+}
+
+/**
+ * For a submitted App Review code: wait (bounded) until this browser's flow is the published
+ * delivery for its address. Before publication the row is a reservation without a subject, or a
+ * previous generation's row, so the code would be refused or miss the flow.
+ *
+ * Publication time depends on the account (an eligible address waits for the mail provider), so
+ * publication state is read only after `codeMatches` confirms the code is a live review code for the
+ * request's signed client and address; that caller already knows the account. Every other
+ * submission does the same reads whether or not the flow is published, then continues at once.
+ * Gives up silently after `waitMs`; the caller then refuses as it would have. Returns whether it saw
+ * the flow published.
+ */
+export async function awaitPublication(db: D1Database, id: string,
+  codeMatches: (email: string, oauthQuery: string | null) => Promise<boolean>, waitMs = 8000, pollMs = 250) {
+  const pending = await db.prepare("SELECT email,oauth_query FROM nathan_email_flow_requests WHERE id=? AND expires_at>unixepoch()")
+    .bind(id).first<{ email: string; oauth_query: string | null }>();
+  if (!pending || !await codeMatches(pending.email, pending.oauth_query)) return false;
+  const published = db.prepare("SELECT 1 FROM nathan_email_sign_ins f JOIN nathan_email_delivery_order o " +
+    "ON o.email=f.email AND o.delivered_generation=f.generation WHERE f.id=?").bind(id);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    if (await published.first()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, pollMs));
+  }
 }
 
 /** A verified account, an active provisioned account, or this particular open invitation.
