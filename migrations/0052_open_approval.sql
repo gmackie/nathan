@@ -1,5 +1,5 @@
 -- Narrow Open Approval bridge. Nathan retains execution and one-time receipt authority.
--- Follows 0050_admin_mcp_offline_access. Re-sequence on rebase if parallel migrations land first.
+-- Follows 0051_admin_mcp_offline_access.
 
 -- Membership and ownership can change without an evaluator pass. Fence those facts separately
 -- from eval_seq, including direct writes and deprovision removals.

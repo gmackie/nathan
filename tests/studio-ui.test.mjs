@@ -96,6 +96,20 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
   assert.match(html, /People &amp; identity/);
 });
 
+test("member surfaces use the public issuer when Studio is on a separate management host", async () => {
+  const managementOrigin = "https://admin.example.com";
+  const issuerOrigin = "https://id.example.com";
+  const html = await ui.studioPage("admin@example.com", issuerOrigin).text();
+  const hrefs = tags(html).filter(t => t.name === "a").map(t => t.attrs.href);
+  for (const path of ["/people", "/groups"]) {
+    const href = hrefs.find(value => value === issuerOrigin + path);
+    assert.ok(href, "public member surface: " + path);
+    assert.equal(new URL(href, managementOrigin).origin, issuerOrigin);
+    assert.ok(!hrefs.includes(path), "does not navigate to the management-only host");
+  }
+  assert.ok(hrefs.includes("/studio/users"), "account administration remains on the management host");
+});
+
 test("the administrator's email is escaped in the markup and in the island props", async () => {
   const hostile = "a\"<script>alert(1)</script>@example.com";
   const html = await ui.studioPage(hostile, "https://id.example.com").text();

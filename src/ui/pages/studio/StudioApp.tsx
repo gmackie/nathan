@@ -46,10 +46,10 @@ import { Admission, Audit, DirectorySettings } from "./panels/People.tsx";
 import { Groups } from "./panels/Groups.tsx";
 import { DirectorySources } from "./panels/DirectorySources.tsx";
 import { PeopleDirectory } from "./people/PeopleDirectory.tsx";
+import { PeopleDirectory as PeopleDirectorySettings } from "./panels/PeopleDirectory.tsx";
 import { Organization } from "./people/Organization.tsx";
 import { WorkspaceSearch } from "./WorkspaceSearch.tsx";
 import { workspaceRoute, type WorkspaceRoute } from "./routing.ts";
-import { PeopleDirectory as MemberDirectorySettings } from "./panels/PeopleDirectory.tsx";
 import { Providers } from "./panels/Providers.tsx";
 import { Roles } from "./panels/Roles.tsx";
 import { Scim } from "./panels/Scim.tsx";
@@ -76,8 +76,7 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
     { id: "org", label: "Organization", icon: ic(TreeStructure), render: p => <Organization focusId={p.recordId} /> },
     { id: "groups", label: "Groups", icon: ic(UsersThree), render: p => <Groups selectedId={p.recordId} /> },
     { id: "sources", label: "Directory sources", icon: ic(Plug), render: () => <DirectorySources /> },
-    { id: "admission", label: "Admission and invitations", icon: ic(Envelope), render: p => <Admission onNoticeChange={p.refreshNotice} /> },
-    { id: "people-directory", label: "Member directory settings", icon: ic(AddressBook), render: () => <MemberDirectorySettings /> }
+    { id: "admission", label: "Admission and invitations", icon: ic(Envelope), render: p => <Admission onNoticeChange={p.refreshNotice} /> }
   ] },
   { group: "Instance", panels: [
     { id: "overview", label: "Overview", icon: ic(House), render: p => <Overview email={p.email} origin={p.issuerOrigin} /> },
@@ -85,6 +84,7 @@ export const STUDIO_NAV: { group: string; panels: PanelDef[] }[] = [
     { id: "fleet", label: "Fleet enrollment", icon: ic(Buildings), render: () => <Fleet /> },
     { id: "admins", label: "Administrators", icon: ic(ShieldStar), render: p => <Admins classCheck={p.classCheck} /> },
     { id: "directory-settings", label: "Directory settings", icon: ic(IdentificationCard), render: () => <DirectorySettings /> },
+    { id: "people-directory", label: "Employee directory settings", icon: ic(AddressBook), render: () => <PeopleDirectorySettings /> },
     { id: "audit", label: "Audit log", icon: ic(ClipboardText), render: () => <Audit /> }
   ] },
   { group: "Applications", panels: [
@@ -175,7 +175,8 @@ function WorkspaceLayout({ email, issuerOrigin, fleet = false, fleetChild = fals
           <Sidebar.Footer>
             <span className="nathan-workspace-account"><strong>Administrator workspace</strong><small>{email}</small></span>
             <LinkButton href="/studio/users" variant="secondary" size="sm">Account administration</LinkButton>
-            <LinkButton href="/groups" variant="ghost" size="sm">Groups I own</LinkButton>
+            <LinkButton href={issuerOrigin + "/groups"} variant="ghost" size="sm">Groups I own</LinkButton>
+            <LinkButton href={issuerOrigin + "/people"} variant="ghost" size="sm">Employee directory</LinkButton>
             <LinkButton href="/security" variant="ghost" size="sm">My security</LinkButton>
             <LinkButton href="/sign-in" variant="ghost" size="sm">Switch identity</LinkButton>
           </Sidebar.Footer>

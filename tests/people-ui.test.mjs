@@ -43,10 +43,13 @@ test("every /people view renders under renderPage with one island and same-origi
   }
 });
 
-test("Studio keeps its People browser and member directory settings, whose confirmation sends the service's phrase", () => {
+test("Studio keeps the administrator directory and employee settings with the service's confirmation", () => {
   const people = ui.STUDIO_NAV.find(g => g.group === "People");
   assert.ok(people.panels.some(p => p.id === "people" && p.label === "People directory"));
-  assert.ok(people.panels.some(p => p.id === "people-directory" && p.label === "Member directory settings"));
+  const instance = ui.STUDIO_NAV.find(g => g.group === "Instance");
+  assert.ok(instance.panels.some(p => p.id === "people-directory" && p.label === "Employee directory settings"));
+  const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
+  assert.equal(new Set(ids).size, ids.length, "merged navigation has no ambiguous panel IDs");
   const c = ui.confirmations.peopleDirectory.settings(true, "everyone", ["email"]);
   assert.equal(c.phrase, "CONFIRM PEOPLE SETTINGS");
   assert.equal(c.destructive, true, "widening to everyone or showing email is flagged");

@@ -33,9 +33,9 @@ The implemented profile is `nathan-recent-passkey-v1`. It proves a recently veri
 
 ## Configuration
 
-Deploy the companion private bridge first, with matching issuer, tenant, groups, and a shared random secret. Apply migration `0051_open_approval.sql` through the installation's normal D1 migration process before running the updated Nathan Worker, including when the bridge feature is disabled. This migration adds the approval request/receipt tables and transactional guards, including monotonic membership and ownership change counters. Standard native group operations also use those guards.
+Deploy the companion private bridge first, with matching issuer, tenant, groups, and a shared random secret. Apply migration `0052_open_approval.sql` through the installation's normal D1 migration process before running the updated Nathan Worker, including when the bridge feature is disabled. This migration adds the approval request/receipt tables and transactional guards, including monotonic membership and ownership change counters. Standard native group operations also use those guards.
 
-This integration follows the email flow and admin MCP migrations through `0050_admin_mcp_offline_access.sql`. Other unmerged feature branches also allocate subsequent migration numbers; whichever change lands later must be rebased and re-sequenced before merging. Preserve the repository's consecutive migration inventory and run its packaging/schema tests after combining those branches.
+This integration follows the email flow and admin MCP migrations through `0051_admin_mcp_offline_access.sql`. Other unmerged feature branches also allocate subsequent migration numbers; whichever change lands later must be rebased and re-sequenced before merging. Preserve the repository's consecutive migration inventory and run its packaging/schema tests after combining those branches.
 
 Merge these bindings and variables into the existing Nathan Worker configuration; retain all existing bindings and variables:
 

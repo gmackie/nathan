@@ -109,7 +109,7 @@ before(async () => {
     await run(definition[0]);
   }
   await run("INSERT INTO nathan_rbac_feed_state(id,pruned_through) VALUES ('primary',0)");
-  await migrate(db, "migrations/0052_mcp_work.sql");
+  await migrate(db, "migrations/0053_mcp_work.sql");
 });
 after(() => mf?.dispose());
 

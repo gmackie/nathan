@@ -536,7 +536,7 @@ test("migration 0050 lets the seeded admin MCP resource keep offline_access, tou
   t.run('UPDATE "oauthResource" SET "allowedScopes"=? WHERE "identifier"=?', OLD, ORIGIN + "/mcp");
   t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r2", "https://api.example.test/mcp", "x", '["nathan:api"]', "0");
   t.run('INSERT INTO "oauthResource"("id","identifier","name","allowedScopes","createdAt") VALUES (?,?,?,?,?)', "r3", "https://api.example.test/other", "x", OLD, "0");
-  t.db.exec(readFileSync("migrations/0050_admin_mcp_offline_access.sql", "utf8"));
+  t.db.exec(readFileSync("migrations/0051_admin_mcp_offline_access.sql", "utf8"));
   assert.deepEqual(t.rows('SELECT "identifier","allowedScopes" FROM "oauthResource" ORDER BY "identifier"'), [
     { identifier: "https://api.example.test/mcp", allowedScopes: '["nathan:api"]' },
     { identifier: "https://api.example.test/other", allowedScopes: OLD },

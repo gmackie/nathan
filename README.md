@@ -8,6 +8,8 @@ Nathan is an independent, developer-first open-source blueprint built on [Better
 
 **Open Approval can govern held group changes.** For explicitly configured groups, People shows the durable approval request and history, requires a distinct primary-owner decision, and applies it through Nathan's guarded native transaction. The integration is disabled by default and uses a private service binding. See [People and Open Approval](docs/open-approval.md) for setup, authority, and recovery semantics.
 
+Employees use [`/people`](docs/people.md) for the member directory, profiles, organization, availability and celebrations. Administrators configure that directory from **Instance → Employee directory settings** in Studio. Downstream applications can read a separately reviewed, explicitly published profile through the [Published People API](docs/enterprise-people-api.md); this API does not expose private HR fields or grant application access. The [People integration notes](docs/people-integration.md) explain how these surfaces preserve the existing feature work and their distinct permissions.
+
 The static Cloudflare Pages marketing site is in [`site/`](site/README.md). Run `npm run build:site` to generate `dist/site/`, or `npm run verify:site` to check the page, public cost report and selectable cost scenarios. This site build is separate from the authentication Workers.
 
 > [!WARNING]
