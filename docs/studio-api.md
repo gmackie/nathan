@@ -2,9 +2,10 @@
 
 `/studio/api/v1/*` is the typed management API behind Identity Studio (NATH-24). The Kumo Studio SPA
 (NATH-26), Cloudflare Access admin mode (NATH-25) and parent-to-child fleet management (NATH-27) all
-build on it. It adds no new capability: every route calls the same service function as the legacy
-`/studio/api/*` route it mirrors, so behaviour and audit records are unchanged. The legacy routes
-and the server-rendered Studio keep working.
+build on it. Legacy management routes call the same service functions as their `/studio/api/*`
+counterparts. The People workspace also uses bounded directory read projections described below;
+these retain the same administrator and assurance boundary. The legacy routes and server-rendered
+account administration keep working.
 
 Code: `src/auth/studio-api/` (router, `authorizeStudioRequest`, one module per area).
 Schemas: `src/auth/studio-api/schemas.ts` (imports only zod, shared with the SPA).
@@ -50,11 +51,10 @@ The order is: route, then authorization, then body byte limit (`payload_too_larg
 (`invalid_json`), then schema and service.
 
 The schema is the contract, and the service stays the authority. A write that fails the schema
-still goes to the service, so refused attempts are audited exactly as before: RBAC, admission,
-providers, SCIM, directory clients and the SAML IdP audit refused input. The response is then
-`400 validation_failed` with the schema issues. If a service ever accepts input the schema refused,
-the API returns the result as the legacy route would and logs `studio_api_schema_drift <action>`
-(no input). Nothing reaches a service before authorization succeeds.
+never reaches the service. The router audits the refused write with the route action and
+`refused_schema`, then returns `400 validation_failed` with issues that omit input values.
+Services repeat their current-state checks and audit accepted operations and service-level refusals.
+Nothing reaches a service before authorization succeeds.
 
 ## Error codes
 
@@ -131,6 +131,9 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/rbac/group?id=` | rbac.group.read | `rbacGroupQuery` | | `groupMembers` |
 | POST | `/rbac` | rbac.apply | `rbacInput` (`op`) | 64 KB | `applyRbacOperation` |
 | GET | `/directory/user?id=` | directory.user.read | `directoryUserQuery` | | `directoryProfile` |
+| GET | `/directory/people` | directory.people.read | Bounded search, department, employee type, state and page query | Default 24, maximum 100 rows | People directory projection |
+| GET | `/directory/person?id=` | directory.person.read | `directoryUserQuery` | One person with bounded group/report previews | Person projection |
+| GET | `/directory/org?id=` | directory.org.read | Optional focus ID and bounded page query | Default 24, maximum 100 rows | Reporting branch projection |
 | GET | `/directory/settings` | directory.settings.read | — | | `directorySettings` |
 | POST | `/directory` | directory.apply | `directoryInput` (`op`: `set`, `ladder`, `priority`) | 32 KB | `applyDirectoryOperation` |
 | GET | `/groups?search=&kind=&attention=` | groups.read | `groupsQuery` | | `listGroups` |

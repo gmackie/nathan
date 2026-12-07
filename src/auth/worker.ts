@@ -3,6 +3,7 @@ import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
 import { groupsPage } from "../ui/pages/groups/GroupsPage.tsx";
 import { handlePeopleApi, type PeopleSession } from "./people/api";
+import { handlePublishedPeopleApi } from "./people/published-api";
 import { peoplePage } from "../ui/pages/people/PeoplePage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -123,6 +124,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
   if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
+  if (url.pathname.startsWith("/people/v1/")) return handlePublishedPeopleApi(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
   const samlIdp = await handleSamlIdp(request, env, auth, url);
   if (samlIdp) return samlIdp;
