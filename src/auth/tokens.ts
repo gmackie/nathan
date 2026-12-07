@@ -263,6 +263,56 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
 }
 
 /**
+ * NATH-71 (fleet refresh policy, NATH-56): an OIDC grant ends 90 days after consent, however often it
+ * refreshes. Better Auth 1.7.14 has no option for that: every rotation restarts the 30-day refresh
+ * lifetime, so a client that refreshes at least monthly would keep its grant forever. Nathan's MCP
+ * grants already stop at MCP_GRANT_MAX_SECONDS; this is the same cap for oauthProvider.
+ */
+export const OIDC_GRANT_MAX_SECONDS = 90 * 24 * 3600;
+
+/**
+ * NATH-71: Better Auth `hooks.before` check on /oauth2/token that enforces OIDC_GRANT_MAX_SECONDS.
+ *
+ * A grant is the chain of refresh tokens that one authorization code started. Each rotation copies
+ * `authorizationCodeId` to the new row, and a rotated row is only marked revoked, never deleted, so
+ * the chain's earliest row is when the code was exchanged, which is when consent took effect.
+ * `authTime` is not used: it is when the browser session signed in, which can be long before consent.
+ *
+ * It runs before guardRefreshReplay and Better Auth's reuse grace, and it matches rotated tokens too,
+ * so a replay inside the 60-second window can't carry a grant past 90 days. Past the cap it deletes
+ * the chain's access and refresh tokens and answers invalid_grant, as for any other dead refresh
+ * token, so the client sends the user through sign-in again. A token it can't find is left to Better
+ * Auth to refuse.
+ */
+export async function guardRefreshGrantAge(env: AuthEnv, ctx: any): Promise<void> {
+  // As in guardRefreshReplay: hooks see the raw body, so any request carrying a refresh token is checked.
+  if (ctx?.path !== "/oauth2/token" || ctx.body?.refresh_token === undefined) return;
+  const token = ctx.body.refresh_token;
+  if (typeof token !== "string" || !token || token.length > 4096) return;
+  const presented = await env.DB.prepare('SELECT "clientId","userId","authorizationCodeId","createdAt" FROM "oauthRefreshToken" WHERE "token"=? LIMIT 1')
+    .bind(await storedRefreshToken(token))
+    .first<{ clientId: string; userId: string; authorizationCodeId: string | null; createdAt: unknown }>();
+  if (!presented) return;
+  // Every grant Nathan's provider issues comes from an authorization code. A row without one is taken
+  // to belong to the client's whole family for this user, as Better Auth does when it detects reuse.
+  const [chain, ...params] = presented.authorizationCodeId
+    ? ['"authorizationCodeId"=?', presented.authorizationCodeId]
+    : ['"authorizationCodeId" IS NULL AND "clientId"=? AND "userId"=?', presented.clientId, presented.userId];
+  const rows = (await env.DB.prepare('SELECT "createdAt" FROM "oauthRefreshToken" WHERE ' + chain).bind(...params).all<{ createdAt: unknown }>()).results ?? [];
+  // Dates may be ISO strings or epoch numbers, so the earliest is found here rather than by ORDER BY.
+  // An unreadable date counts as the start of time: past the cap, never inside it.
+  const startedAt = Math.min(...[presented, ...rows].map(row => storedTime(row.createdAt)).map(t => Number.isNaN(t) ? 0 : t));
+  if (Date.now() < startedAt + OIDC_GRANT_MAX_SECONDS * 1000) return;
+  await env.DB.batch([
+    // Access tokens reference refresh tokens, so they go first.
+    env.DB.prepare('DELETE FROM "oauthAccessToken" WHERE ' + chain).bind(...params),
+    env.DB.prepare('DELETE FROM "oauthRefreshToken" WHERE ' + chain).bind(...params)
+  ]);
+  await audit(env, presented.userId, "oauth_grant_max_age", presented.clientId, "refused");
+  throw new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "grant reached its maximum lifetime" });
+}
+
+/**
  * NATH-56: scheduled cleanup of Better Auth's cached refresh-rotation replays once their interval
  * has passed. Each holds the rotation's tokens (encrypted with the auth secret), so none is kept
  * longer than the replay needs it. Better Auth stores these dates as ISO strings.
