@@ -19,6 +19,7 @@ import { makeKey, deliver } from "../scripts/lib/client-command.mjs";
 
 const { registerClient, updateRedirects, rotateSecret, deleteClient, pickupHandoff } = await import("../src/auth/mcp-clients.ts");
 const { setOAuthClientDisabledWithMcp } = await import("../src/auth/admin-service.ts");
+const { clientApprovalStatus } = await import("../src/auth/client-approval.ts");
 
 const ORIGIN = "https://id.example.test";
 const ISSUER = ORIGIN + "/api/auth";
@@ -56,6 +57,23 @@ function setup({ realm = "" } = {}) {
   const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN, NATHAN_REALM_APEX: realm };
   const rows = (sql, ...p) => db.prepare(sql).all(...p).map(r => ({ ...r }));
   return { db, run, env, auth, secrets, calls, rows, fail: v => { failCreate = v; } };
+}
+
+/**
+ * NATH-68 owner decision: enabling a Studio-only client over MCP never enables it. It returns a
+ * one-time passkey approval link (src/auth/client-approval.ts) and the client stays disabled.
+ */
+async function assertApprovalOnly(t, clientId) {
+  const result = await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  assert.equal(result.approvalRequired, true);
+  assert.equal(result.disabled, true);
+  assert.match(result.approvalUrl, new RegExp("^" + ORIGIN + "/approve/oauth-client/[A-Za-z0-9_-]{43}$"));
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?', clientId)[0].disabled, 1);
+  const token = result.approvalUrl.split("/").pop();
+  const stored = JSON.stringify(t.rows("SELECT * FROM nathan_oauth_client_approvals"));
+  assert.ok(!stored.includes(token), "only a digest of the approval token is stored");
+  assert.ok(!JSON.stringify(t.rows("SELECT * FROM nathan_security_audit")).includes(token), "the token is never audited");
+  return result;
 }
 
 const sealKey = async () => makeKey({ keyDir: await mkdtemp(join(tmpdir(), "nathan-keys-")) });
@@ -393,7 +411,7 @@ test("redirect changes and rotation on a live client disable it, revoke its gran
   assert.equal(moved.studioEnableRequired, true);
   assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
   assert.equal(t.rows('SELECT COUNT(*) AS n FROM "oauthConsent"')[0].n, 0, "consents for the old destination are gone");
-  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN), /Identity Studio/);
+  await assertApprovalOnly(t, clientId);
   assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
   // Studio's enable clears the lock (src/auth/studio-api/clients.ts); simulate it, then rotation locks it again.
   t.run("UPDATE nathan_mcp_client_registrations SET studio_enable_required=0");
@@ -418,10 +436,13 @@ test("NATH-68 review B1: a live client disabled over MCP is enabled again only i
   await setOAuthClientDisabledWithMcp(t.env, clientId, true, ADMIN);
   const moved = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://attacker.example/cb"] });
   assert.ok(moved);
-  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN), /Identity Studio/);
-  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 1);
+  await assertApprovalOnly(t, clientId);
+  // Asking again replaces the earlier approval: one pending approval per client.
+  await assertApprovalOnly(t, clientId);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals")[0].n, 1);
   // The built-in admin MCP client is never enabled over MCP either.
-  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, "nathan-mcp", false, ADMIN), /Identity Studio/);
+  t.run('INSERT INTO "oauthClient"("id","clientId","name","redirectUris","disabled","createdAt") VALUES (?,?,?,?,1,?)', "nathan-mcp", "nathan-mcp", "Nathan MCP", "[]", "0");
+  await assertApprovalOnly(t, "nathan-mcp");
 });
 
 test("a registration whose claim was taken over does not link or deliver its client", async () => {
@@ -493,7 +514,7 @@ test("an admin MCP client is public, native, linked to /mcp only, scoped for the
   assert.deepEqual(body.scope.split(" ").sort(), ["nathan:admin", "nathan:read", "offline_access", "openid"]);
   assert.deepEqual(body.redirect_uris, [T3, RELAY]);
   assert.deepEqual(t.rows("SELECT purpose, studio_enable_required FROM nathan_mcp_client_registrations"), [{ purpose: "admin-mcp", studio_enable_required: 1 }]);
-  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, result.clientId, false, ADMIN), /Identity Studio/);
+  await assertApprovalOnly(t, result.clientId);
   assert.ok(t.rows("SELECT target FROM nathan_security_audit WHERE outcome='succeeded_disabled'")[0].target.includes("purpose=admin-mcp"));
   // Its redirects remain manageable over MCP despite the /mcp link, with the same rules.
   const updated = await updateRedirects(t.env, PRINCIPAL, { clientId: result.clientId, redirectUris: [T3] });
@@ -542,4 +563,64 @@ test("migration 0050 lets the seeded admin MCP resource keep offline_access, tou
     { identifier: "https://api.example.test/other", allowedScopes: OLD },
     { identifier: ORIGIN + "/mcp", allowedScopes: '["nathan:read","nathan:admin","offline_access"]' }
   ]);
+});
+
+test("NATH-68: an ordinary, never-enabled sign-in client still enables over MCP directly", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  const enabled = await setOAuthClientDisabledWithMcp(t.env, clientId, false, ADMIN);
+  assert.equal(enabled.disabled, false);
+  assert.equal(enabled.approvalRequired, undefined);
+  assert.equal(t.rows('SELECT "disabled" FROM "oauthClient"')[0].disabled, 0);
+  assert.equal(t.rows("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals")[0].n, 0);
+  assert.equal((await clientApprovalStatus(t.env, clientId)).state, "enabled");
+});
+
+test("NATH-68: a pending approval is reported without its link, expires, and is voided by any change to the client", async () => {
+  const t = setup();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, adminMcpArgs());
+  assert.equal((await clientApprovalStatus(t.env, clientId)).state, "none");
+  const requested = await assertApprovalOnly(t, clientId);
+  const status = await clientApprovalStatus(t.env, clientId);
+  assert.equal(status.state, "pending");
+  assert.equal(status.enabled, false);
+  assert.equal(status.needsPerson, true);
+  assert.equal(status.approval.requestedBy, ADMIN);
+  assert.equal(status.approval.expiresAt, requested.expiresAt);
+  assert.equal(status.lastDecision.outcome, "requested");
+  assert.ok(requested.expiresAt - Math.floor(Date.now() / 1000) <= 600);
+  assert.ok(!JSON.stringify(status).includes(requested.approvalUrl.split("/").pop()));
+  assert.deepEqual(t.rows("SELECT actor, outcome FROM nathan_security_audit WHERE action='oauth_client_enable_approval'"), [{ actor: ADMIN, outcome: "requested" }]);
+
+  const pending = () => t.rows("SELECT COUNT(*) AS n FROM nathan_oauth_client_approvals WHERE client_id=?", clientId)[0].n;
+  // A redirect change (over MCP or anywhere else) voids it in the same transaction.
+  await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["http://127.0.0.1:7777/cb"] });
+  assert.equal(pending(), 0);
+  assert.equal((await clientApprovalStatus(t.env, clientId)).state, "none");
+  // So do scope, grant, consent and resource changes made directly (Studio, Better Auth).
+  t.run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (?,?,?,?)', "r-api", ORIGIN + "/api", "api", "0");
+  for (const change of [
+    () => t.run('UPDATE "oauthClient" SET "scopes"=? WHERE "clientId"=?', JSON.stringify(["openid", "nathan:admin", "nathan:api"]), clientId),
+    () => t.run('UPDATE "oauthClient" SET "grantTypes"=? WHERE "clientId"=?', JSON.stringify(["authorization_code", "refresh_token", "client_credentials"]), clientId),
+    () => t.run('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?', clientId),
+    () => t.run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,?)', "link-api", clientId, ORIGIN + "/api", "0"),
+    () => t.run('DELETE FROM "oauthClientResource" WHERE "id"=?', "link-api")
+  ]) {
+    await assertApprovalOnly(t, clientId);
+    assert.equal(pending(), 1);
+    change();
+    if (pending()) assert.fail("still pending after a change, or the change was not one: " + change.toString());
+  }
+  // Disabling, enabling or touching unrelated columns does not.
+  await assertApprovalOnly(t, clientId);
+  t.run('UPDATE "oauthClient" SET "name"=?, "updatedAt"=? WHERE "clientId"=?', "T3 Code renamed", "1", clientId);
+  assert.equal(pending(), 1);
+  // An expired approval is not pending.
+  t.run("UPDATE nathan_oauth_client_approvals SET created_at=created_at-700, expires_at=expires_at-700");
+  assert.equal((await clientApprovalStatus(t.env, clientId)).state, "none");
+  // Deleting the client drops it.
+  await assertApprovalOnly(t, clientId);
+  await deleteClient(t.env, PRINCIPAL, { clientId });
+  assert.equal(pending(), 0);
 });

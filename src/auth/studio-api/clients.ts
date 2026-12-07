@@ -33,7 +33,11 @@ export async function setOAuthClientStatus(auth: any, env: AuthEnv, headers: Hea
     await auth.api.adminUpdateOAuthClient({ headers, body: { client_id: body.clientId, update: { disabled: body.disabled } } });
     await updateRealmClientStatus(env, body.clientId, body.disabled);
     // NATH-57: an administrator enabling it here is the review an MCP-locked client waits for.
-    if (!body.disabled) await env.DB.prepare("UPDATE nathan_mcp_client_registrations SET studio_enable_required=0 WHERE client_id=?").bind(body.clientId).run();
+    // NATH-68: and it settles any pending passkey approval for the client.
+    if (!body.disabled) await env.DB.batch([
+      env.DB.prepare("UPDATE nathan_mcp_client_registrations SET studio_enable_required=0 WHERE client_id=?").bind(body.clientId),
+      env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE client_id=?").bind(body.clientId)
+    ]);
     await env.DB.prepare("UPDATE nathan_security_audit SET outcome=? WHERE id=?").bind("succeeded", auditId).run();
     return { updated: true, clientId: body.clientId as string, disabled: body.disabled as boolean };
   } catch {

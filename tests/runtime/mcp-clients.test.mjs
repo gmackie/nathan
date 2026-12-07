@@ -131,15 +131,17 @@ test("register, deliver, enable, rotate and delete through MCP without the secre
   assert.equal(await clientAuthenticates(clientId, secret), true, "Better Auth accepts the delivered secret");
   assert.equal(await clientAuthenticates(clientId, secret + "x"), false);
 
-  // Rotating a live client disables it; MCP cannot bring it back, Identity Studio can.
+  // Rotating a live client disables it; MCP cannot bring it back, a person can (Studio here).
   const second = await makeKey({ keyDir });
   const rotated = await call("nathan_client_rotate_secret", { clientId, sealTo: second.sealTo, confirm: "CONFIRM ROTATE " + clientId });
   assert.ok(!rotated.isError, rotated.text);
   const next = (await pickup(rotated.value.handoff.id, second.keyThumbprint)).client_secret;
   assert.ok(!rotated.raw.includes(next));
   const reenable = await call("nathan_client_set_disabled", { clientId, disabled: false, confirm: "CONFIRM ENABLE " + clientId });
-  assert.ok(reenable.isError);
-  assert.match(reenable.text, /Identity Studio/);
+  // NATH-68: MCP only gets a passkey approval link; the client stays disabled.
+  assert.ok(!reenable.isError, reenable.text);
+  assert.equal(reenable.value.approvalRequired, true);
+  assert.equal((await db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first()).disabled, 1);
   const studio = await studioPost(worker, ORIGIN, "/studio/api/clients/status", { clientId, disabled: false }, admin.cookie);
   assert.equal(studio.status, 200, await studio.clone().text());
   assert.equal(await clientAuthenticates(clientId, next), true, "Better Auth accepts the rotated secret");

@@ -11,6 +11,7 @@ import { callMcpReadTool, readCatalog, readMcpResource, getMcpPrompt, completeMc
 import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWorkNegotiation } from "./mcp-work";
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
 import { registerClient, updateRedirects, rotateSecret, deleteClient } from "./mcp-clients";
+import { clientApprovalStatus } from "./client-approval";
 import { applyGroupOperation, groupDetail, listGenerators, listGroups, previewRule } from "./groups/service";
 import { MCP_VERSION, STANDARD_MCP_VERSIONS, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, decodeStandardRequest, McpProtocolError, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
@@ -71,6 +72,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
   if(name==="nathan_sso_list")return {providers:await listSso(env)};
   if(name==="nathan_scim_list")return {connections:await listScimConnections(env)};
   if(name==="nathan_audit_recent")return {events:await recentAudit(env)};
+  if(name==="nathan_client_approval_status")return clientApprovalStatus(env,args.clientId);
   // NATH-65: the MCP principal is a stepped-up Nathan administrator (authenticatedPrincipal).
   const admin={userId:principal.actor,admin:true};
   if(name==="nathan_groups_list")return listGroups(env,admin,{search:args.search,kind:args.kind,attention:args.attention===true});
