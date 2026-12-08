@@ -71,7 +71,7 @@ export interface ResourceListProps<T> {
   pageSize?: number;
   /** Server-side paging. */
   paging?: ResourcePaging;
-  /** Opens the row's record: the first cell becomes a link. */
+  /** Opens the row's record: the first cell becomes a link. Usually `routeHref({ area, page, id })`. */
   rowHref?: (row: T) => string | null | undefined;
   /** Or runs something: the first cell becomes a button. */
   onRowClick?: (row: T) => void;
@@ -121,7 +121,8 @@ export function ResourceList<T>(props: ResourceListProps<T>) {
   const open = (row: T, event: MouseEvent) => {
     if ((event.target as Element).closest(INTERACTIVE)) return;
     const href = rowHref?.(row);
-    if (href) location.hash = href;
+    if (href?.startsWith("#")) location.hash = href;
+    else if (href) location.assign(href);
     else onRowClick?.(row);
   };
   const clickable = Boolean(rowHref || onRowClick);

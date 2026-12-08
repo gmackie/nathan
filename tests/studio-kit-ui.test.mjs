@@ -156,7 +156,10 @@ test("the pickers and the palette read only routes that exist today", () => {
   const routes = new Set();
   for (const file of readdirSync("src/auth/studio-api").filter(f => f.endsWith(".ts")))
     for (const [, path] of readFileSync("src/auth/studio-api/" + file, "utf8").matchAll(/method: "GET", path: "([^"]+)"/g)) routes.add(path);
-  for (const file of ["src/ui/pages/studio/kit/pickers.tsx", "src/ui/pages/studio/CommandPalette.tsx", "src/ui/pages/studio/areas/home/HomePage.tsx"]) {
+  // The palette itself reads nothing: each area's file declares how its records are found.
+  assert.doesNotMatch(readFileSync("src/ui/pages/studio/CommandPalette.tsx", "utf8"), /apiGet|apiPost|["'`]\/(apps|clients|mcp|groups|directory)/);
+  for (const file of ["src/ui/pages/studio/kit/pickers.tsx", "src/ui/pages/studio/areas/home/HomePage.tsx", "src/ui/pages/studio/areas/people.tsx",
+    "src/ui/pages/studio/areas/applications.tsx", "src/ui/pages/studio/areas/mcp.tsx"]) {
     const text = readFileSync(file, "utf8");
     const reads = [...text.matchAll(/(?:apiGet(?:<[^(]*>)?|read<[^(]*>)\("([^"]+)"/g)].map(m => m[1]);
     assert.ok(reads.length, file + " reads something");

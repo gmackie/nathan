@@ -15,6 +15,11 @@
  *
  * `#/<area>/servers/<id>` and `#/<area>/servers/<id>/<tab>` now render `record`, with `ctx.id`
  * already decoded. Build links with `routeHref` (../routing.ts) so the ID is encoded once.
+ *
+ * To make the page's records findable from the command palette, add `find`:
+ *
+ *   find: { label: "MCP servers", load: async () => (await apiGet("/mcp")).resources.map(r => ({
+ *     id: r.identifier, title: r.name, detail: r.identifier, href: routeHref({ area: "mcp", page: "servers", id: r.identifier }) })) }
  */
 import type { ComponentType, ReactElement } from "react";
 import type { LegacyRoute } from "../routing.ts";
@@ -47,6 +52,28 @@ export interface RecordContext extends StudioContext {
   tab: string | null;
 }
 
+/** One record the command palette can open. */
+export interface FoundRecord {
+  id: string;
+  title: string;
+  /** Matched with the title; not shown. An email address, a hostname, the ID. */
+  detail?: string;
+  href: string;
+}
+
+/** How the command palette finds a page's records, through a Studio API read that exists. */
+export interface RecordFinder {
+  /** The group heading in the palette: "People", "MCP servers". */
+  label: string;
+  /**
+   * False or omitted: `load("")` is called once when the palette opens and the palette matches the
+   * rows itself (a list of at most a few hundred). True: `load(query)` is called as the
+   * administrator types, from two characters, and returns the best few matches.
+   */
+  remote?: boolean;
+  load: (query: string) => Promise<FoundRecord[]>;
+}
+
 export interface AreaPage {
   /** Second route segment: lowercase letters, digits and "-". Unique in the area. */
   id: string;
@@ -58,6 +85,8 @@ export interface AreaPage {
   render: (ctx: StudioContext) => ReactElement;
   /** Renders `#/area/page/<id>[/<tab>]`. Without it the page has no record routes. */
   record?: (ctx: RecordContext) => ReactElement;
+  /** Lets the command palette find this page's records. */
+  find?: RecordFinder;
   /** Records worth a sidebar and palette entry of their own (Nathan's own MCP server). */
   pinned?: readonly { id: string; label: string; icon?: AreaIcon; keywords?: string }[];
   /** Hides the page (sidebar, palette and route) unless it returns true. */

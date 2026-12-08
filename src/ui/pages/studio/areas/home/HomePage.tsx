@@ -87,7 +87,7 @@ export function HomePage({ email, notice, openPalette }: { email: string; notice
         <Row>
           <Button variant="secondary" size="sm" onClick={openPalette} icon={<MagnifyingGlass size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />}>
             Search or jump anywhere</Button>
-          <span className="nathan-text nathan-studio-muted"><kbd>⌘ K</kbd> or <kbd>Ctrl K</kbd> from any page.</span>
+          <span className="nathan-text nathan-studio-muted">⌘ K or Ctrl K from any page.</span>
         </Row>
       </Section>
 

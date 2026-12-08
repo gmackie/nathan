@@ -5,7 +5,7 @@
 export { studioPage } from "../../src/ui/pages/studio/StudioPage.tsx";
 export { StudioApp, STUDIO_AREAS, studioRoute, canonicalHash, accountLinks } from "../../src/ui/pages/studio/StudioApp.tsx";
 export { visiblePages } from "../../src/ui/pages/studio/areas/index.ts";
-export { pageItems, matchesQuery } from "../../src/ui/pages/studio/CommandPalette.tsx";
+export { pageItems, matchesQuery, recordFinders } from "../../src/ui/pages/studio/CommandPalette.tsx";
 export { attentionItems } from "../../src/ui/pages/studio/areas/home/attention.ts";
 export { START_HERE } from "../../src/ui/pages/studio/areas/home/HomePage.tsx";
 export { adminRows } from "../../src/ui/pages/studio/areas/settings/Administrators.tsx";

@@ -2,17 +2,16 @@
  * The command palette (⌘K / Ctrl K): jump to any page, or find a person, a group, an application,
  * an OIDC client or an MCP server and open it.
  *
- * Pages come from the area files, so a page added to an area is reachable here by name with no
- * change to this file. Records come from the same authorized reads the pages use (no new route):
- * people and groups are searched on the server as you type; applications, clients and MCP servers
- * are short lists, read once when the palette opens and matched in the browser. Results live only
- * while the palette is open; nothing is stored.
+ * Nothing here knows about a particular area. Pages come from the area files, so a page added to
+ * an area is reachable by name. Records come from the `find` each page declares, which uses the
+ * same authorized reads the pages use (no new route): people and groups are searched on the
+ * server as you type; applications, clients and MCP servers are short lists, read once when the
+ * palette opens and matched here. Results live only while the palette is open; nothing is stored.
  *
  * Keyboard: type, the arrow keys move, Enter opens, Escape closes. Each result is a real link.
  */
 import { useEffect, useMemo, useState } from "react";
 import { CommandPalette as Palette } from "@cloudflare/kumo/components/command-palette";
-import { apiGet } from "./api.ts";
 import { visiblePages, type AreaIcon, type StudioArea, type StudioContext } from "./areas/index.ts";
 import { routeHref } from "./routing.ts";
 
@@ -39,35 +38,29 @@ export function matchesQuery(words: string, query: string): boolean {
   return terms.every(term => words.includes(term));
 }
 
-const record = (kind: string, id: string, title: string, trail: string, href: string, extra = ""): PaletteItem =>
-  ({ id: kind + ":" + id, title, trail: [trail], href, words: [title, id, extra].join(" ").toLowerCase() });
+interface Finder { key: string; label: string; remote: boolean; load: (query: string) => Promise<PaletteItem[]> }
 
-/** Applications, OIDC clients and MCP servers: short lists, read once per opening. A list that cannot be read is left out. */
-async function loadCatalog(): Promise<PaletteGroup[]> {
-  const read = async <T,>(path: string): Promise<T | null> => { try { return await apiGet<T>(path); } catch { return null; } };
-  const [apps, clients, mcp] = await Promise.all([
-    read<{ applications: any[] }>("/apps"), read<{ clients: any[] }>("/clients"), read<{ resources: any[] }>("/mcp")]);
-  return [
-    { id: "applications", label: "Applications", items: (apps?.applications ?? []).map(a =>
-      record("application", String(a.id), String(a.id), "Applications", routeHref({ area: "applications", page: "protected" }), String(a.hostname ?? ""))) },
-    { id: "clients", label: "OIDC clients", items: (clients?.clients ?? []).map(c =>
-      record("client", String(c.id), String(c.name || c.id), "OIDC clients", routeHref({ area: "applications", page: "clients" }), (c.redirectUris ?? []).join(" "))) },
-    { id: "mcp", label: "MCP servers", items: (mcp?.resources ?? []).map(r =>
-      record("mcp", String(r.identifier), String(r.name || r.identifier), "MCP servers", routeHref({ area: "mcp", page: "servers" }), String(r.app ?? ""))) }
-  ];
+/** The record finders the areas declare (`find` on a page), in sidebar order. */
+export function recordFinders(areas: readonly StudioArea[], flags: Pick<StudioContext, "fleet" | "fleetChild">): Finder[] {
+  const finders: Finder[] = [];
+  for (const area of areas) for (const page of visiblePages(area, flags)) {
+    const find = page.find;
+    if (!find) continue;
+    const key = area.id + "/" + page.id;
+    finders.push({ key, label: find.label, remote: Boolean(find.remote), load: async query => (await find.load(query)).map(r => ({
+      id: key + ":" + r.id, title: r.title, trail: [find.label], href: r.href, words: [r.title, r.detail ?? "", r.id].join(" ").toLowerCase() })) });
+  }
+  return finders;
 }
 
-async function searchDirectory(q: string): Promise<PaletteGroup[]> {
-  const [people, groups] = await Promise.all([
-    apiGet<{ people: { id: string; name: string; email: string; title: string | null }[] }>("/directory/people", { q, limit: 6 }),
-    apiGet<{ groups: { id: string; name: string; members: number }[] }>("/groups", { search: q.slice(0, 100) })
-  ]);
-  return [
-    { id: "people", label: "People", items: people.people.map(p =>
-      record("person", p.id, p.name || p.email, "People", routeHref({ area: "people", page: "directory", id: p.id }), [p.email, p.title ?? ""].join(" "))) },
-    { id: "groups", label: "Groups", items: groups.groups.slice(0, 6).map(g =>
-      record("group", g.id, g.name, "Groups", routeHref({ area: "people", page: "groups", id: g.id }), g.members + " members")) }
-  ];
+/** Runs finders together. One that fails is left out and reported, so the rest still answer. */
+async function run(finders: readonly Finder[], query: string): Promise<{ groups: PaletteGroup[]; failed: string[] }> {
+  const failed: string[] = [];
+  const groups = await Promise.all(finders.map(async finder => {
+    try { return { id: finder.key, label: finder.label, items: await finder.load(query) }; }
+    catch { failed.push(finder.label); return { id: finder.key, label: finder.label, items: [] }; }
+  }));
+  return { groups, failed };
 }
 
 export function CommandPalette({ open, onClose, areas, flags }: {
@@ -77,30 +70,39 @@ export function CommandPalette({ open, onClose, areas, flags }: {
   const [catalog, setCatalog] = useState<PaletteGroup[]>([]);
   const [found, setFound] = useState<PaletteGroup[]>([]);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<{ lists: string[]; searches: string[] }>({ lists: [], searches: [] });
   const pages = useMemo(() => pageItems(areas, flags), [areas, flags.fleet, flags.fleetChild]);
+  const finders = useMemo(() => recordFinders(areas, flags), [areas, flags.fleet, flags.fleetChild]);
 
+  // Short lists: read once per opening.
   useEffect(() => {
-    if (!open) { setQuery(""); setCatalog([]); setFound([]); setFailed(false); return; }
+    if (!open) { setQuery(""); setCatalog([]); setFound([]); setFailed({ lists: [], searches: [] }); return; }
     let current = true;
-    void loadCatalog().then(groups => { if (current) setCatalog(groups); });
+    void run(finders.filter(f => !f.remote), "").then(result => {
+      if (current) { setCatalog(result.groups); setFailed(f => ({ ...f, lists: result.failed })); }
+    });
     return () => { current = false; };
-  }, [open]);
+  }, [open, finders]);
 
+  // Server searches: as the administrator types, from two characters.
   const q = query.trim();
   useEffect(() => {
     setFound([]);
-    setFailed(false);
+    setFailed(f => f.searches.length ? { ...f, searches: [] } : f);
     if (!open || q.length < 2) { setBusy(false); return; }
     let current = true;
     setBusy(true);
     const timer = setTimeout(() => {
-      searchDirectory(q).then(groups => { if (current) setFound(groups); })
-        .catch(() => { if (current) setFailed(true); })
-        .finally(() => { if (current) setBusy(false); });
+      void run(finders.filter(f => f.remote), q).then(result => {
+        if (!current) return;
+        setFound(result.groups);
+        setFailed(f => ({ ...f, searches: result.failed }));
+        setBusy(false);
+      });
     }, 200);
     return () => { current = false; clearTimeout(timer); };
-  }, [q, open]);
+  }, [q, open, finders]);
+  const unavailable = [...failed.searches, ...failed.lists];
 
   const groups = useMemo(() => {
     const match = (items: PaletteItem[], limit: number) => (q ? items.filter(i => matchesQuery(i.words, q)) : items).slice(0, limit);
@@ -139,7 +141,7 @@ export function CommandPalette({ open, onClose, areas, flags }: {
         <Palette.Empty>{busy ? "Searching…" : "Nothing matches. Try a name, an email address or a page."}</Palette.Empty>
       </Palette.List>
       <Palette.Footer>
-        <span>{failed ? "People and groups could not be searched. Pages and applications still work."
+        <span>{unavailable.length ? unavailable.join(", ") + " could not be searched. Everything else still works."
           : q.length === 1 ? "Type one more letter to search people and groups." : "↑ ↓ to move · Enter to open · Esc to close"}</span>
       </Palette.Footer>
     </Palette.Root>

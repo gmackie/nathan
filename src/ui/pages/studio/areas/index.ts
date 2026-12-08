@@ -21,4 +21,4 @@ export function visiblePages(area: StudioArea, flags: Pick<StudioContext, "fleet
   return area.pages.filter(page => !page.visible || page.visible(flags));
 }
 
-export type { AreaIcon, AreaPage, RecordContext, StudioArea, StudioContext } from "./types.ts";
+export type { AreaIcon, AreaPage, FoundRecord, RecordContext, RecordFinder, StudioArea, StudioContext } from "./types.ts";

@@ -241,7 +241,7 @@ export function when(value: unknown): string {
 export type Outcome =
   | { kind: "idle" }
   | { kind: "busy" }
-  | { kind: "ok"; message: string; data?: unknown; secret?: boolean; details?: ReactNode }
+  | { kind: "ok"; message: string; data?: unknown; secret?: boolean; details?: ReactNode; /** A toast already said `message`. */ quiet?: boolean }
   | { kind: "error"; error: ApiError | Error };
 
 /**
@@ -311,7 +311,7 @@ export function OutcomeView({ outcome, onClear }: { outcome: Outcome; onClear?: 
   // reading is rendered by the caller (`details`), and the rest is the message alone.
   return (
     <div className="nathan-stack" role="status">
-      <Banner variant="default" icon={icon(CheckCircle)} title={outcome.message} />
+      {outcome.quiet ? null : <Banner variant="default" icon={icon(CheckCircle)} title={outcome.message} />}
       {outcome.secret ? <SecretOnce value={outcome.data} onDone={() => onClear?.()} /> : outcome.details ?? null}
     </div>
   );
@@ -415,11 +415,10 @@ export function useAction() {
       // Any result carrying a secret is shown once, whatever the caller said.
       const secret = (typeof opts.secret === "function" ? opts.secret(result) : Boolean(opts.secret)) || carriesSecret(result);
       const details = secret ? undefined : opts.details?.(result);
-      if (toasts && !secret && !details) { toast.success(message); setOutcome({ kind: "idle" }); }
-      else {
-        if (toasts) toast.success(message);
-        setOutcome({ kind: "ok", message, data: secret ? result : undefined, secret, details });
-      }
+      if (toasts) toast.success(message);
+      // Under a toast host only what must stay on the page stays: the secret, or the details.
+      if (toasts && !secret && !details) setOutcome({ kind: "idle" });
+      else setOutcome({ kind: "ok", message, data: secret ? result : undefined, secret, details, quiet: toasts });
       await opts.after?.(result);
     } catch (error) {
       setOutcome({ kind: "error", error: error instanceof Error ? error : new Error("Request failed") });

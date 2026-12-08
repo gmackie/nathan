@@ -256,6 +256,13 @@ test("every page of every area can be reached by name from the command palette",
   assert.ok(find("overview").includes("#/settings/instance"));
   assert.ok(find("applications").includes("#/applications/clients"));
   assert.deepEqual(find("zzzz"), []);
+  // Records: people, groups, applications, OIDC clients and MCP servers, each found the way its own area says.
+  const finders = ui.recordFinders(ui.STUDIO_AREAS, { fleet: false, fleetChild: false });
+  assert.deepEqual(finders.map(f => [f.key, f.label, f.remote]), [
+    ["people/directory", "People", true], ["people/groups", "Groups", true],
+    ["applications/clients", "OIDC clients", false], ["applications/protected", "Applications", false],
+    ["mcp/servers", "MCP servers", false]
+  ]);
 });
 
 test("Home lists what needs attention from reads Studio already makes, and nothing when all is well", () => {

@@ -13,21 +13,26 @@
 import { Plug } from "@phosphor-icons/react/dist/ssr/Plug";
 import { PlugsConnected } from "@phosphor-icons/react/dist/ssr/PlugsConnected";
 import { LinkButton } from "@cloudflare/kumo/components/button";
+import { apiGet } from "../api.ts";
 import { EmptyState } from "../kit.tsx";
 import { Mcp } from "../panels/Mcp.tsx";
 import { McpServer } from "../panels/McpServer.tsx";
 import { routeHref } from "../routing.ts";
 import { areaIcon } from "./icon.tsx";
-import type { StudioArea } from "./types.ts";
+import type { FoundRecord, StudioArea } from "./types.ts";
 
 /** The record ID of Nathan's own MCP server. */
 export const NATHAN_MCP_SERVER = "nathan";
+
+// A remote server has no page of its own yet, so a result opens the list.
+const findServers = async (): Promise<FoundRecord[]> => (await apiGet<{ resources: any[] }>("/mcp")).resources
+  .map(r => ({ id: String(r.identifier), title: String(r.name || r.identifier), detail: [r.identifier, r.app ?? ""].join(" "), href: routeHref({ area: "mcp", page: "servers" }) }));
 
 export const mcpArea: StudioArea = {
   id: "mcp", label: "MCP", icon: areaIcon(Plug),
   pages: [
     { id: "servers", label: "Remote MCP servers", icon: areaIcon(PlugsConnected), keywords: "mcp servers scopes connections consent",
-      render: () => <Mcp />,
+      render: () => <Mcp />, find: { label: "MCP servers", load: findServers },
       record: ctx => ctx.id === NATHAN_MCP_SERVER ? <McpServer tabId={ctx.tab} /> : (
         <EmptyState title="This server has no page yet" description="Remote MCP servers are managed from the list for now."
           action={<LinkButton variant="primary" href={routeHref({ area: "mcp", page: "servers" })}>Open remote MCP servers</LinkButton>} />
