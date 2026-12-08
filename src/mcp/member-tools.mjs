@@ -6,9 +6,10 @@
  * non-administrator through the services behind the /people and /groups pages:
  * - people and org reads return only what the employee directory shows a member (its enable switch,
  *   population rule and visible-field settings apply);
- * - group reads cover groups the caller owns or belongs to;
- * - the two writes add and remove a member in a group the caller owns, with an exact confirmation
- *   string and a recent passkey verification, exactly as on the /groups page.
+ * - group reads cover groups the caller owns (what the /groups page shows an owner, less directory
+ *   attributes) or belongs to (the group's name and the caller's own membership);
+ * - the two writes add and remove a member in a group the caller owns through the /groups page's
+ *   own operations, with the page's passkey requirement and an exact confirmation string.
  *
  * Each definition carries `effect` ("read" or "write") and `scope`, its default scope. Scope and
  * tool-switch enforcement belong to the transport; nothing here grants access.
@@ -19,7 +20,7 @@ export const MEMBER_SCOPES = Object.freeze([
   Object.freeze({ scope: "people:read", label: "Read the employee directory", sensitive: false,
     description: "Search people, read profiles and the organization chart, limited to what the employee directory shows you." }),
   Object.freeze({ scope: "groups:read", label: "Read your groups", sensitive: false,
-    description: "List the groups you own or belong to, and read the groups you own." }),
+    description: "List the groups you own or belong to. Read a group you own (owners, members, overrides) or the name of one you belong to." }),
   Object.freeze({ scope: "groups:manage", label: "Change members of groups you own", sensitive: true,
     description: "Add and remove members in groups you own. Each change needs an exact confirmation and a recent passkey verification." })
 ]);
@@ -123,9 +124,9 @@ export const MEMBER_READ_TOOLS = Object.freeze([
     }, ["groups", ...PAGE_REQUIRED, "truncated"]),
     annotations: { readOnlyHint: true } },
   { name: "nathan_my_group", title: "Read one of my groups", effect: "read", scope: "groups:read",
-    description: "Read a group you own or belong to. As an owner you get what the /groups page shows: the rule in words, owners, one page of members (at most 100, 50 by default), " +
-      "overrides, the size of a change held by a freeze, attestation status and the roles the group is granted. As a member only, you get the group's name, description and your own membership. " +
-      "Any other group is reported as unknown." + DATA_NOTE,
+    description: "Read a group you own or belong to. As an owner you get, from what the /groups page shows you: the rule in words, owners and one page of members with their names and emails " +
+      "(at most 100 members, 50 by default), overrides, the size of a change held by a freeze, attestation status and the roles the group is granted. " +
+      "As a member only, you get the group's name, description and your own membership. Any other group is reported as unknown." + DATA_NOTE,
     inputSchema: object({ group: GROUP_ID, offset: integer(0, MEMBER_LIMITS.membersOffset), limit: integer(1, MEMBER_LIMITS.membersPage),
       search: { type: "string", maxLength: 100, pattern: NO_CONTROL } }, ["group"]),
     outputSchema: object({
