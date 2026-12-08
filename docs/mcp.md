@@ -65,6 +65,7 @@ Both dialects enforce the same Origin, bearer, current-client, administrator/ses
 - \`nathan_sso_list\`
 - \`nathan_audit_recent\`
 - App access: \`nathan_app_access_get\` (one application's permissions, roles and grants), \`nathan_mcp_resources_list\` (remote MCP servers, their catalogs and live connections).
+- \`nathan_client_approval_status\` (NATH-68): whether a client is enabled, and whether a passkey approval asked for with \`nathan_client_set_disabled\` is \`pending\`, void or decided (\`lastDecision\`: \`requested\`, \`approved\`, \`denied\`, \`expired\`, \`voided_changed\`). It never returns the approval link.
 - Groups (NATH-65, see [groups.md](groups.md)): \`nathan_groups_list\` (\`attention: true\` for groups that need action), \`nathan_group_get\`, \`nathan_group_preview\` (who a rule matches and whether a change would freeze), \`nathan_group_generators_list\`.
 
 ## Write tools
@@ -120,12 +121,34 @@ These tools let an agent put an app on a Nathan issuer without anyone clicking t
 | `nathan_client_register` | `CONFIRM REGISTER <app>/<stage>` | Creates an OIDC client for one app and stage. It starts **disabled**. Confidential web apps (default; `client_secret_basic` or `client_secret_post`) or public PKCE clients (`clientType: "public"`). A retry for the same app and stage returns the existing client with `created: false` and issues nothing. With `purpose: "admin-mcp"` the confirm is `CONFIRM REGISTER ADMIN MCP <app>/<stage>` and it creates a public client for this server instead ([T3 Code](#adding-nathan-to-t3-code-nath-68)). |
 | `nathan_client_update_redirects` | `CONFIRM REDIRECTS <clientId>` | Replaces the redirect URI list. |
 | `nathan_client_rotate_secret` | `CONFIRM ROTATE <clientId>` | Replaces the secret. The old one stops working at once. |
-| `nathan_client_set_disabled` | `CONFIRM ENABLE <clientId>` | Brings the client online once the app is deployed (or `DISABLE`). |
+| `nathan_client_set_disabled` | `CONFIRM ENABLE <clientId>` | Brings the client online once the app is deployed (or `DISABLE`). For a client only a person may enable (below), returns a passkey approval link instead. |
 | `nathan_client_delete` | `CONFIRM DELETE <clientId>` | Deletes the client and its tokens, consents and pending handoffs. |
 
 Update, rotate and delete act only on clients created by `nathan_client_register` that Studio has not since linked to an API resource or principal kind (an admin MCP registration's own `/mcp` link is expected). Studio, realm, gateway and MCP-administrator clients are managed in Identity Studio, so an agent cannot repoint them.
 
-**Live clients need a person.** While a client has never been enabled (onboarding), MCP can change its redirects, rotate its secret and enable it. Once it is live, a redirect change or rotation over MCP disables it, deletes its tokens and consents, and marks it so that only Identity Studio can enable it again. The same applies to a live client disabled over MCP: it is enabled again only in Studio, so disable, change redirects, enable can't take it over. Otherwise a stolen agent token could rotate a running app's secret, point its redirect at another host and receive its users' sign-ins. A redirect change also always deletes the client's consents. New clients are limited to `openid profile email offline_access`.
+**Live clients need a person.** While a client has never been enabled (onboarding), MCP can change its redirects, rotate its secret and enable it. Once it is live, a redirect change or rotation over MCP disables it, deletes its tokens and consents, and marks it (`studio_enable_required`) so that only a person can enable it again. The same applies to a live client disabled over MCP, so disable, change redirects, enable can't take it over. Otherwise a stolen agent token could rotate a running app's secret, point its redirect at another host and receive its users' sign-ins. A redirect change also always deletes the client's consents. New clients are limited to `openid profile email offline_access`.
+
+The same holds, at every point in their life, for clients that can get administrator MCP tokens: `purpose: "admin-mcp"` registrations, any client linked to the `/mcp` resource, and the built-in `nathan-mcp`.
+
+**How a person enables one (owner decision, 2026-12-07).** `nathan_client_set_disabled {disabled: false}` on such a client does not enable it and is not an error. It returns
+
+```json
+{ "clientId": "…", "disabled": true, "approvalRequired": true,
+  "approvalUrl": "https://<issuer host>/approve/oauth-client/<token>", "expiresAt": 1765100000,
+  "reasons": ["disabled_live", "redirects_changed"], "note": "…" }
+```
+
+The agent hands `approvalUrl` to an administrator, then polls `nathan_client_approval_status` until `state` is `enabled` (or `lastDecision` says `denied`, `expired` or `voided_changed`). The approval:
+
+- is one-time and expires after 10 minutes; a new request for the client replaces the old one. Nathan stores only the SHA-256 of the 256-bit token, and the token is never audited;
+- is bound to the client and a fingerprint of every `oauthClient` column except `disabled`, `createdAt` and `updatedAt` (redirect and post-logout URIs, scopes, grants, client authentication and secret, JWKS, back-channel logout, consent and PKCE settings, name, metadata and the rest) and of its resource links. Any change voids it: database triggers (migration `0055` for updates, `0054` for deletes and resource links) delete it in the same transaction as the change, and the page recomputes the fingerprint before showing or applying it. `tests/client-approval-coverage.test.mjs` fails when the table gains a column the trigger doesn't compare;
+- records who asked (`oauth_client_enable_approval` / `requested`, with the token's administrator as actor), the MCP OAuth client whose token asked, and why the client needs a person (`reasons`: `admin_mcp` for administrator MCP access; `redirects_changed`, `secret_rotated` or `disabled_live` for a change or disable over MCP after it was live; `changed_or_disabled_live` for marks made before migration `0055`). After a redirect change it also records the redirect URIs the client had before the first such change.
+
+The `mcp_write` audit row for a `nathan_client_set_disabled` call that only asked for approval has the outcome `approval_requested`, not `succeeded`.
+
+`/approve/oauth-client/<token>` shows nothing about the request until the visitor is a signed-in, allowlisted administrator who meets the admin assurance policy **and** verified a passkey on this session **after the approval was requested**, in the last 15 minutes, with a verification that has not yet decided another approval. Without that it offers only "Use your passkey", a passkey sign-in through Better Auth that records the evidence, then reloads. So every approval or denial takes its own passkey tap: the decision records the verification it used (`nathan_oauth_client_approval_evidence_uses`, migration `0055`) in its own transaction, and a used verification only gets the step-up again. Studio's own step-up evidence is not touched. The page then shows the client's name (as registered, not verified), client ID, the MCP client that asked, why the client needs a person, exact redirect URIs (and, after a redirect change, the ones before it), post-logout redirect URIs, scopes, resources, grants, client authentication method, whether PKCE is required, and who asked. **Approve and enable** and **Deny** post a same-origin form with a CSRF token bound to the session and the approval. Approve re-checks the fingerprint, then enables the client (stamping `updatedAt`, as Studio's enable does; Better Auth 1.7 keeps no client cache), clears `studio_enable_required`, deletes the approval and writes `oauth_client_enable` / `succeeded_passkey_approval` and `oauth_client_enable_approval` / `approved` in one transaction guarded by the approval row and the passkey verification's use, so an expired, reused, replaced or voided link, or a reused verification, changes nothing. Deny's audit row is guarded the same way. The page never redirects. A stolen admin MCP token can ask, but can't approve: that needs the administrator's passkey.
+
+Enabling or disabling the client in Identity Studio (**Applications**) still works as before, and settles any pending approval.
 
 **Redirect URIs** must be exact: 1 to 5 absolute URLs in normal form, `https` with a DNS host name, and no wildcard (`*` or `%2a`), fragment, userinfo, backslash or whitespace. `http` is accepted only for `127.0.0.1` and `[::1]` on public clients; `localhost` is refused. The issuer's own host is refused, and hosts inside a verified domain-wide realm go through the realm flow ([domain-wide-sso.md](domain-wide-sso.md)).
 
@@ -168,7 +191,7 @@ All of the following, checked on every call: `NATHAN_MCP_WRITE_ENABLED=true` on 
 
 ### Owner approval
 
-Admin MCP clients (`purpose: "admin-mcp"`, NATH-68) are the exception to this section: they are enabled only in Identity Studio, because whoever completes their sign-in gets administrator MCP access.
+Admin MCP clients (`purpose: "admin-mcp"`, NATH-68) are the exception to this section: an agent can only ask to enable them, and an administrator approves with a passkey (or enables them in Identity Studio), because whoever completes their sign-in gets administrator MCP access. See [Live clients need a person](#write-tools).
 
 A client created through MCP starts disabled and does nothing until an explicit, confirmed enable. There is no separate approve-in-Studio step, because the stepped-up administrator session behind the token already is a human approval from the last 15 minutes. Requiring Studio would bring back the manual step this flow removes. The cost is that an agent holding such a token can bring a *new* client online without anyone looking at it in Studio; changing a live one needs Studio (above). The mitigations are exact redirect URIs, an audit row for every attempt (`mcp_client_*`, `mcp_secret_handoff`, visible in `nathan_audit_recent`), the disabled-first flow, and the short token and step-up lifetimes. Deployments that want a human in the loop can leave writes off and use Studio.
 
@@ -202,11 +225,11 @@ List only the redirect URIs T3 really uses: the desktop loopback callback and, i
 | Scopes and audience | `openid offline_access nathan:read nathan:admin`, linked to the `https://<issuer host>/mcp` resource only (Better Auth issues `/mcp` tokens only to linked clients) |
 | Redirect URIs | Exact. `http` only on `127.0.0.1` or `[::1]` (not `localhost`), every URI with a callback path and no query, no wildcards. Better Auth lets a loopback port vary (RFC 8252 section 7.3), never the host or path: the registered port is ignored, so any local process listening on that host and path can receive a code. Use it only on machines you trust. |
 | Consent | Forced at every authorization, like `nathan-mcp`: GET only, `prompt=consent` added, `prompt=none` refused, stored consents dropped. |
-| Enabling | Created **disabled**, and `nathan_client_set_disabled` never enables it, at any point in its life: an administrator enables it in Identity Studio (**Applications**). A redirect change on a live client disables it again. The same holds for every client linked to `/mcp`, including `nathan-mcp`. |
+| Enabling | Created **disabled**, and `nathan_client_set_disabled` never enables it, at any point in its life: it returns a one-time `approvalUrl` that an administrator approves with a fresh passkey (or the administrator enables it in Identity Studio, **Applications**). A redirect change on a live client disables it again and voids a pending approval. The same holds for every client linked to `/mcp`, including `nathan-mcp`. |
 
 `nathan_client_update_redirects` and `nathan_client_delete` manage it afterwards; `nathan_client_rotate_secret` does not apply (no secret).
 
-**2. Enable it in Identity Studio.** Applications, find the client, enable it.
+**2. Approve it with your passkey.** Have the agent call `nathan_client_set_disabled` with `{"clientId": "<clientId>", "disabled": false, "confirm": "CONFIRM ENABLE <clientId>"}`. The result has `approvalRequired: true` and an `approvalUrl`. Open it within 10 minutes as an allowlisted administrator, choose **Use your passkey** (each approval needs its own tap, after the request), check that the client ID, the asking MCP client and the redirect URIs are exactly the ones you registered, and choose **Approve and enable**. The agent sees `state: "enabled"` in `nathan_client_approval_status`. If the link expired or the client changed, ask for a new one. (Enabling it in Identity Studio, **Applications**, also works.)
 
 **3. Add the server in T3 Code.**
 

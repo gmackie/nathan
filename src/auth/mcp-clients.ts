@@ -20,6 +20,7 @@ import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
 import { loadVerifiedRealm } from "./domain-realm";
 import { applyTokenOperation } from "./tokens";
+import { markStudioEnableReason } from "./client-approval";
 import {
   registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
   newClientSecret, newHandoffId, validHandoffId, hashClientSecret, HANDOFF_TTL_SECONDS,
@@ -96,8 +97,9 @@ async function managedClient(env: AuthEnv, clientId: string): Promise<Managed> {
 /**
  * A redirect change or rotation on a client that is live (enabled) could hand a running app's
  * sign-in to whoever holds the token. So it disables the client, revokes its tokens and consents,
- * and requires Identity Studio (a person) to enable it again. Disabled, never-enabled clients
- * (onboarding) stay under MCP control.
+ * and requires a person to enable it again (Identity Studio, or the NATH-68 passkey approval link).
+ * Why is recorded with markStudioEnableReason. Disabled, never-enabled clients (onboarding) stay
+ * under MCP control.
  */
 function liveClientLockdown(env: AuthEnv, client: Managed) {
   if (client.disabled === 1) return [];
@@ -274,10 +276,13 @@ export async function updateRedirects(env: AuthEnv, principal: McpPrincipal, arg
       // Consents were given for the old destinations.
       env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(clientId),
       ...lockdown,
+      // NATH-68 review S3: a marked client's approval page shows this change and the redirects before it.
+      markStudioEnableReason(env, clientId, "redirects_changed", client.redirectUris),
       auditRow(env, principal.actor, "mcp_client_redirects", clientId + " " + redirectUris.join(" "), lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
     ]);
     return { clientId, redirectUris, previous: JSON.parse(client.redirectUris), disabled: true,
-      ...(lockdown.length ? { studioEnableRequired: true, note: "The client was live, so it was disabled and its tokens revoked. Enable it again in Identity Studio." } : {}) };
+      ...(lockdown.length ? { studioEnableRequired: true, note: "The client was live, so it was disabled and its tokens revoked. Only a person may enable it again: " +
+        "in Identity Studio, or with the passkey approval link nathan_client_set_disabled {disabled:false} returns for an administrator." } : {}) };
   });
 }
 
@@ -296,12 +301,14 @@ export async function rotateSecret(env: AuthEnv, principal: McpPrincipal, args: 
       env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=? WHERE "clientId"=? AND "tokenEndpointAuthMethod"<>\'none\'').bind(stored, clientId),
       ...handoff.statements,
       ...lockdown,
+      markStudioEnableReason(env, clientId, "secret_rotated"),
       auditRow(env, principal.actor, "mcp_client_rotate", clientId, lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
     ]);
     return { clientId, rotated: true, registration: client.registration_key, handoff: handoff.handoff,
       deliver: deliverCommand(env, handoff.handoff.id, client.registration_key),
       note: lockdown.length
-        ? "The client was live, so it was disabled and its tokens revoked. Deliver the new secret, redeploy, then enable it in Identity Studio."
+        ? "The client was live, so it was disabled and its tokens revoked. Deliver the new secret and redeploy. Only a person may enable it again: " +
+          "in Identity Studio, or with the passkey approval link nathan_client_set_disabled {disabled:false} returns for an administrator."
         : "The previous secret no longer works. Deliver the new one and redeploy the app." };
   });
 }
