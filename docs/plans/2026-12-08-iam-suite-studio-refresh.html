@@ -115,11 +115,12 @@
 <header class="hero">
   <div class="hero-inner">
     <div class="kicker">Implementation plan</div>
-    <h1>Nathan IAM suite: Studio refresh and MCP server management <span class="badge draft">Draft</span></h1>
+    <h1>Nathan IAM suite: Studio refresh and MCP server management <span class="badge done">Approved, building</span></h1>
     <p class="meta">
       <span>2026-12-08</span>
       <span>repo: <code>nathan</code> @ <code>main</code></span>
       <span>author: Claude</span>
+      <span>revised 2026-12-08 with the owner's decisions</span>
     </p>
   </div>
 </header>
@@ -127,22 +128,22 @@
 
   <div class="stats">
     <div class="stat"><b>23 → 7</b><span>Top-level sidebar entries</span></div>
-    <div class="stat"><b>6</b><span>Phases</span></div>
+    <div class="stat"><b>7</b><span>Phases</span></div>
     <div class="stat"><b>34</b><span>Admin MCP tools, none manageable in Studio today</span></div>
     <div class="stat"><b>15+</b><span>Fields that ask for a typed record ID</span></div>
   </div>
-  <div class="progress" aria-label="Phase progress"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <div class="progress" aria-label="Phase progress"><i class="active"></i><i class="active"></i><i class="active"></i><i class="active"></i><i></i><i></i><i></i></div>
 
   <h2>Overview</h2>
   <p>Nathan's backend already covers most of an identity and access suite: an OIDC provider, a SAML identity provider, inbound SAML and SCIM, per-application roles, token audiences, and an OAuth authorization server for remote MCP servers with per-scope consent. Identity Studio has not kept up. It is 23 flat panels of stacked forms, several core tasks cannot be done in it at all, and MCP management is one form with a JSON text area plus a read-only inventory.</p>
   <p>This plan does three things, in order:</p>
   <ul>
     <li><strong>Rebuilds Studio's structure</strong> around the jobs an administrator does most: connect an application, decide who gets in, manage a person, add an MCP server, connect a directory, and see what happened.</li>
-    <li><strong>Makes MCP servers a managed resource</strong>: a page per server with its scopes, tools, clients and connections, a structured scope editor, and a tool catalog with switches that the server SDK enforces.</li>
+    <li><strong>Makes MCP servers a managed resource</strong>: a page per server showing its address, a catalog of scopes and tools that Studio owns, tool to scope mappings, and a gate in front of each app's <code>/mcp</code> that enforces them.</li>
     <li><strong>Closes the backend gaps the new screens expose</strong>: editing and deleting OAuth clients, rotating secrets, sessions and consents per person, and a searchable audit log.</li>
   </ul>
   <div class="callout calm">
-    <p><strong>Reading of "MCP server management".</strong> This plan reads it as managing the MCP servers that use Nathan for sign-in and consent, plus Nathan's own admin MCP server. It does not make Nathan a gateway that proxies tool calls to third-party MCP servers. The existing docs give that role to Gatekeeper. If a gateway is what you meant, see Open Question 1 before anything is built.</p>
+    <p><strong>What "MCP server management" means here.</strong> Each application Nathan is in front of has its MCP server at its own root, <code>&lt;app root&gt;/mcp</code>, and Nathan acts as a gate for it. Studio shows the server's address and lets an administrator create, edit and delete scopes and tools and map tools to scopes. Nathan does not proxy third-party MCP servers.</p>
   </div>
 
   <h2>Where Nathan is today</h2>
@@ -191,7 +192,7 @@
     <thead><tr><th>New area</th><th>Pages inside it</th><th>Replaces these panels</th></tr></thead>
     <tbody>
       <tr><td><strong>Home</strong></td><td>What needs attention, setup checklist, the five most common starting points</td><td>Overview (status parts)</td></tr>
-      <tr><td><strong>People</strong></td><td>Directory, Organization, Groups, Invitations</td><td>People directory, Organization, Groups, Admission and invitations, the account administration page</td></tr>
+      <tr><td><strong>People</strong></td><td>Directory, Organization, Groups, Invitations, and later Workspaces</td><td>People directory, Organization, Groups, Admission and invitations, the account administration page</td></tr>
       <tr><td><strong>Applications</strong></td><td>List, then one page per application: Sign-in, Access, API, MCP, SAML, Branding, Activity</td><td>Applications, Roles and access, Protected apps and domains, Access tokens, SAML applications</td></tr>
       <tr><td><strong>MCP</strong></td><td>Servers (yours and Nathan's own), then one page per server: Overview, Scopes, Tools, Clients, Connections, Activity</td><td>MCP workspace, Remote MCP servers</td></tr>
       <tr><td><strong>Sign-in</strong></td><td>Methods, Enterprise connections, Directory sync, Domains</td><td>Social providers, Enterprise SSO (OIDC), Enterprise SAML, SCIM directories, Directory sources, domain-wide SSO</td></tr>
@@ -308,32 +309,46 @@
   </figure>
 
   <h2>MCP server management</h2>
-  <p>The MCP area lists two kinds of server on one screen.</p>
+  <p>Every application Nathan protects can have one MCP server at <code>&lt;app root&gt;/mcp</code>. Nathan is that server's authorization server and the gate in front of its tools. Studio holds the catalog: the scopes, the tools, and which scopes each tool needs. This section was revised on 2026-12-08 after the owner described the model; it replaces the earlier "declared in code, Studio only tightens" design.</p>
+
+  <h3>Where each MCP server lives</h3>
   <div class="scroll">
   <table>
-    <thead><tr><th></th><th>Your MCP servers</th><th>Nathan's admin MCP server</th></tr></thead>
+    <thead><tr><th>Install shape</th><th>Example</th><th><code>/mcp</code> serves</th><th>Admin MCP</th></tr></thead>
     <tbody>
-      <tr><td><strong>What it is</strong></td><td>A Worker that uses Nathan as its OAuth authorization server</td><td>Nathan's own endpoint for administering the instance</td></tr>
-      <tr><td><strong>Scopes</strong></td><td>The application's permissions, with consent metadata. Edited in a table: label, description, group, requires, sensitive, admin-only, aliases, Full access</td><td>Fixed: read and admin</td></tr>
-      <tr><td><strong>Tools</strong></td><td>New. A catalog the server declares; Studio can require more scopes for a tool or switch it off</td><td>The 34 built-in tools; Studio can switch each one off</td></tr>
-      <tr><td><strong>Clients</strong></td><td>New. The dynamically registered clients, with their connection counts and a Remove action</td><td>The built-in client and registered admin clients: enable, disable, register</td></tr>
-      <tr><td><strong>Connections</strong></td><td>Grants for this server, searchable, with Revoke on the row and "revoke all for this client"</td><td>Not applicable: tokens are bound to a live administrator session</td></tr>
-      <tr><td><strong>What Studio cannot do</strong></td><td>Run tools, or proxy calls</td><td>Turn on writes, tasks or events. Those stay deployment variables and are shown as read-only facts</td></tr>
+      <tr><td><strong>Shared identity provider</strong> for many sites</td><td><code>login.example.com/mcp</code></td><td>Nathan's own tools, by the caller's role: people and group tools for members, administration tools for administrators</td><td>The same address</td></tr>
+      <tr><td><strong>App secured by a shared identity provider</strong></td><td><code>app.example.com/mcp</code></td><td>The app's own tools, at the app's root, behind Nathan's gate inside the app's Worker</td><td>On the identity provider</td></tr>
+      <tr><td><strong>Nathan mounted inside the app</strong></td><td><code>school.example.org/mcp</code></td><td>The app's tools and Nathan's people and group tools on one endpoint: the site's MCP</td><td><code>/admin/mcp</code>, or an optional separate <code>id.</code> host for the admin UI and admin MCP</td></tr>
     </tbody>
   </table>
   </div>
 
-  <h3>The tool catalog</h3>
-  <p>Nathan knows a server's scopes today but nothing about its tools, so an administrator cannot see what a scope lets a client do, and cannot stop one tool without removing a permission from everyone. The catalog fixes both.</p>
+  <h3>What Studio manages for each server</h3>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Thing</th><th>What an administrator can do</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Address</strong></td><td>See the exact endpoint URL, the application it belongs to, the metadata URL the app serves and the authorization server. Copy each</td></tr>
+      <tr><td><strong>Scopes</strong></td><td>Create, edit and delete. A scope is an application permission with consent text: label, description, group, requires, sensitive, admin-only. Aliases and the Full access marker are edited beside them</td></tr>
+      <tr><td><strong>Tools</strong></td><td>Create, edit and delete: name, title, description, effect (read, write, destructive), and an on/off switch</td></tr>
+      <tr><td><strong>Tool to scope mapping</strong></td><td>Choose the scopes each tool needs. A tool with no scope, or with a scope that no longer exists, cannot be called and is flagged</td></tr>
+      <tr><td><strong>Enforcement</strong></td><td>One switch per server. Off for every existing server, so nothing deployed changes. Once on, a tool that is not in the catalog is denied</td></tr>
+      <tr><td><strong>Suggestions</strong></td><td>Tools the gate has seen the app serve that are not in the catalog yet, each with an Add action, so the catalog can be filled without typing names</td></tr>
+      <tr><td><strong>Clients and connections</strong></td><td>See the registered clients and the live connections; remove a client; revoke one connection or all of a client's</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>The gate</h3>
   <ul>
-    <li><strong>The server declares its tools.</strong> Each has a name, a title and the scope it needs. The declaration lives next to the server's code and is pushed with <code>nathan mcp sync</code>, the same way <code>nathan rbac sync</code> pushes permissions and roles.</li>
-    <li><strong>Studio sets policy on top, and only tightens.</strong> An administrator can require additional scopes for a tool or switch it off. They cannot remove a scope the code requires.</li>
-    <li><strong>The SDK enforces it.</strong> The grant check that the SDK already makes for every token returns the tools allowed for that token now: the tool is on, and the token's effective scopes cover everything the tool requires. A new <code>user.canCall(name)</code> answers from it. A Studio change reaches the Worker within the existing 60 seconds.</li>
-    <li><strong>Studio says whether it is enforced.</strong> A server that has never synced a catalog shows "Tools unknown, scopes only". A server on an older SDK shows that its tool switches are not enforced.</li>
+    <li><strong>It is Nathan's SDK inside the app's Worker.</strong> The app wraps its MCP handler in it. Nathan is not in the network path and does not proxy third-party servers.</li>
+    <li><strong>It enforces the mapping at the protocol level.</strong> A call to a tool the token may not use is refused before the app's code runs. Tool listings are filtered to the allowed tools. Everything else passes through.</li>
+    <li><strong>It asks Nathan on every token</strong>, through the grant check that already exists, and caches the answer for at most 30 seconds. A change in Studio takes effect within 60 seconds with no redeploy.</li>
+    <li><strong>The catalog in Nathan is the source of truth.</strong> Teams that keep tools in their repository can import them with <code>nathan mcp sync</code>; an import adds and updates, and never loosens a mapping an administrator set.</li>
   </ul>
 
   <figure class="diagram">
-    <svg id="plan-mcp" viewBox="0 0 860 450" width="860" height="450" role="img" aria-label="Sequence: tool catalog sync, Studio policy, consent, grant check with allowed tools">
+    <svg id="plan-mcp" viewBox="0 0 860 450" width="860" height="450" role="img" aria-label="Sequence: Studio edits the catalog, the client connects, the gate in the app asks Nathan which tools are allowed">
       <defs><marker id="plan-mcp-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d1c1a"/></marker></defs>
       <g font-family="Avenir Next, Futura, Segoe UI, sans-serif" font-size="12">
         <g stroke="#b9b2a3" stroke-dasharray="4 4"><path d="M70 50V436"/><path d="M240 50V436"/><path d="M430 50V436"/><path d="M620 50V436"/><path d="M790 50V436"/></g>
@@ -344,7 +359,7 @@
         </g>
         <g fill="#1d1c1a" font-weight="700" text-anchor="middle">
           <text x="70" y="35">Developer or CI</text><text x="240" y="35">Studio admin</text><text x="430" y="35">Nathan</text>
-          <text x="620" y="28">MCP server</text><text x="620" y="43" font-weight="400" font-size="10.5">Worker with the SDK</text><text x="790" y="35">MCP client</text>
+          <text x="620" y="28">App at /mcp</text><text x="620" y="43" font-weight="400" font-size="10.5">Nathan gate inside</text><text x="790" y="35">MCP client</text>
         </g>
         <g stroke="#1d1c1a" stroke-width="1.4" fill="none" marker-end="url(#plan-mcp-ah)">
           <path d="M70 92H428"/><path d="M240 132H428"/><path d="M790 172H432"/>
@@ -352,22 +367,22 @@
           <path d="M430 332H618" stroke-dasharray="6 4"/><path d="M620 372H788" stroke-dasharray="6 4"/>
         </g>
         <g fill="#1d1c1a" paint-order="stroke" stroke="#fffdf8" stroke-width="4" stroke-linejoin="round">
-          <text x="78" y="85">1. nathan mcp sync</text>
-          <text x="248" y="85">tool names and scopes</text>
-          <text x="248" y="125">2. Tighten, or switch a tool off</text>
+          <text x="78" y="85">1. Optional import</text>
+          <text x="248" y="85">tools from the repository</text>
+          <text x="248" y="125">2. Edit tools and mappings</text>
           <text x="438" y="165">3. Authorize and consent</text>
           <text x="438" y="205">4. Access token (300 s)</text>
           <text x="628" y="205">effective scopes</text>
           <text x="628" y="245">5. tools/list, tools/call</text>
           <text x="438" y="285">6. Grant check (token, resource)</text>
           <text x="438" y="325">7. Scopes and allowed tools</text>
-          <text x="628" y="365">8. Only allowed tools</text>
+          <text x="628" y="365">8. Allowed tools only</text>
         </g>
         <rect x="395" y="394" width="260" height="32" rx="6" fill="#fbefd0" stroke="#8a5a00"/>
         <text x="525" y="414" text-anchor="middle" fill="#5c3d00">A Studio change arrives within 60 s</text>
       </g>
     </svg>
-    <figcaption>The catalog comes from the server's code, policy from Studio, and enforcement from the SDK's existing grant check.</figcaption>
+    <figcaption>Studio owns the catalog. The gate inside the app asks Nathan what each token may call and refuses the rest.</figcaption>
   </figure>
   <details class="mermaid-source">
     <summary>Diagram source (mermaid)</summary>
@@ -376,17 +391,17 @@
   participant Dev as Developer or CI
   participant Adm as Studio administrator
   participant N as Nathan
-  participant W as MCP server Worker (SDK)
+  participant W as App at /mcp (Nathan gate inside)
   participant C as MCP client
-  Dev->>N: nathan mcp sync (tool catalog: name, declared scope)
-  Adm->>N: Tighten: add a required scope, switch a tool off
+  Dev->>N: Optional import of tools from the repository (nathan mcp sync)
+  Adm->>N: Create, edit and delete tools and scopes, map tools to scopes
   C->>N: Authorize and consent (scopes)
   N-->>C: Access token (300 s, effective scopes)
   C->>W: tools/list, tools/call
   W->>N: Grant check (token, resource)
   N-->>W: Active, effective scopes, allowed tools
-  W-->>C: Only allowed tools are listed and callable
-  Note over N,W: A Studio change reaches the Worker within 60 s (30 s cache)</code></pre>
+  W-->>C: Allowed tools only, other calls refused before the app runs
+  Note over N,W: A Studio change reaches the gate within 60 s (30 s cache)</code></pre>
   </details>
 
   <figure class="wire">
@@ -394,27 +409,44 @@
       <div class="side"><b>Nathan</b><span>Home</span><span>People</span><span>Applications</span><span class="on">MCP</span><span>Sign-in</span><span>Activity</span><span>Settings</span></div>
       <div class="body">
         <div class="crumb">MCP / Notes</div>
-        <div class="wtitle">Notes <span class="badge have">Enabled</span> <span class="badge info">Tool switches enforced</span></div>
+        <div class="wtitle">Notes <span class="badge have">Enabled</span> <span class="badge info">Tool rules enforced</span></div>
+        <div class="wnote"><code>https://notes.example.com/mcp</code> <span class="btn">Copy</span></div>
         <div class="tabs"><span>Overview</span><span>Scopes</span><span class="on">Tools</span><span>Clients</span><span>Connections</span><span>Activity</span></div>
         <div class="wrow head"><span>Tool</span><span>Needs</span><span>State</span><span></span></div>
         <div class="wrow"><span><code>notes_list</code></span><span>notes:read</span><span>On</span><span class="btn">⋯</span></div>
         <div class="wrow"><span><code>notes_write</code></span><span>notes:write</span><span>On</span><span class="btn">⋯</span></div>
         <div class="wrow"><span><code>notes_export</code></span><span>notes:export <span class="badge risk">Sensitive</span></span><span>Off</span><span class="btn">⋯</span></div>
-        <span class="wnote">Catalog synced 2 hours ago from the server's code. 3 tools, 1 switched off.</span>
+        <div class="wrow"><span><code>notes_archive</code></span><span class="wnote">Served by the app, not in the catalog</span><span>Denied</span><span class="btn">Add</span></div>
+        <span class="btn pri">Add tool</span> <span class="btn">Import from repository</span>
       </div>
     </div>
-    <figcaption>Wireframe 3. An MCP server's Tools tab. The row menu holds "Require another scope" and "Switch off".</figcaption>
+    <figcaption>Wireframe 3. An MCP server's Tools tab: the address, each tool's scopes and switch, and a tool the app serves that nobody has mapped yet.</figcaption>
   </figure>
 
-  <details>
-    <summary>Why push the catalog instead of having Nathan read it from the server</summary>
-    <p>Reading <code>tools/list</code> from a running server would need a token that carries every scope and belongs to no user, and older SDK versions would treat it as an ordinary all-powerful token. It also makes the identity provider fetch an administrator-supplied URL. A push from the server's own repository needs neither, matches how permissions already reach Nathan, and gives a reviewable diff. A signed, pull-based refresh can be added later if it is wanted (Open Question 3).</p>
-  </details>
+  <h3>Nathan's own tools, by role</h3>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Caller</th><th>Tools</th></tr></thead>
+    <tbody>
+      <tr><td>Signed-in member</td><td>Search people, read a profile, read the org chart, list their own groups. Only the fields the employee directory already shows members</td></tr>
+      <tr><td>Group owner</td><td>The same, plus add and remove members in groups they own, under the same rules as the groups page</td></tr>
+      <tr><td>Administrator</td><td>The member tools, plus every administration tool with today's checks: registered clients only, consent every time, a live verified session, and exact confirmation for writes</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Where the administration tools are served depends on the install:</p>
+  <ul>
+    <li><strong>Shared identity provider:</strong> one address, <code>/mcp</code>, for everyone. It keeps today's rule that only registered clients may connect, so a member uses the built-in client or one an administrator registered. Members get member tools; administrators also get the administration tools.</li>
+    <li><strong>Nathan mounted inside the app:</strong> <code>/mcp</code> is the site's MCP and any MCP client can register itself there, which is what lets ordinary clients reach the app's tools. Administration tools are not offered on an endpoint with open registration, because a lookalike client could ask an administrator to approve administrator access. They are served at <code>/admin/mcp</code> with today's checks.</li>
+  </ul>
+  <p><strong>Rollout.</strong> Both changes are per-deployment switches, off by default. Opening a shared identity provider's <code>/mcp</code> to members, and turning a mounted install's <code>/mcp</code> into the site MCP, each happen only when that deployment turns them on. <code>/admin/mcp</code> is added everywhere as a second address for the admin MCP, so admin clients can move before the switch.</p>
+
   <details>
     <summary>Limits to state plainly in the UI and the docs</summary>
     <ul>
-      <li>Nathan authorizes; it does not sit in the request path. A server that ignores <code>canCall</code> ignores the switch. The scope cap on the token still holds, because that is enforced when the token is issued and checked.</li>
-      <li>Tool titles come from the application's code. They are shown in Studio. Showing them on the consent page is a separate, reviewed step (Phase 2, last task).</li>
+      <li>The gate is the SDK inside the app. Tools an app serves outside it are outside the gate. The scopes in the token remain the hard limit, because Nathan enforces those when it issues and checks the token.</li>
+      <li>Studio shows, per server, whether a gate has checked in recently: "tool rules enforced", "not enforced (older SDK)" or "enforcement off".</li>
+      <li>Tool titles are shown in Studio. Showing them on the consent page is a separate, reviewed step.</li>
       <li>Conditions and approvals on a tool call stay with Gatekeeper.</li>
     </ul>
   </details>
@@ -435,7 +467,7 @@
     <div class="card">
       <h3>Non-goals</h3>
       <ul>
-        <li>Nathan as an MCP gateway or proxy for third-party servers.</li>
+        <li>Proxying third-party MCP servers. The gate fronts only an app's own tools.</li>
         <li>Running a tool from Studio.</li>
         <li>Policy conditions, approvals or a flow designer. Those remain with Gatekeeper.</li>
         <li>Theming Studio or adding Nathan colours.</li>
@@ -449,16 +481,17 @@
 
   <h2>Milestones</h2>
   <ul class="timeline">
-    <li><b>Phase 1. Studio foundations</b> (medium)<br>New shell, routing, shared list and detail components, in-place step-up, command palette. Existing panels move into the new areas unchanged.</li>
-    <li><b>Phase 2. MCP server management</b> (large)<br>The headline feature, and the smallest area to prove the new patterns on: two panels become one managed resource.</li>
-    <li><b>Phase 3. Applications</b> (large)<br>One page per application, client editing, the create wizard.</li>
-    <li><b>Phase 4. People, sessions and audit</b> (medium)<br>Account tab on a person, searchable audit log, retire the separate account administration page.</li>
-    <li><b>Phase 5. Sign-in and connections</b> (medium)<br>Providers, enterprise OIDC and SAML, SCIM and domains rebuilt as list and detail.</li>
-    <li><b>Phase 6. OAuth suite depth</b> (each item needs its own plan)<br>Scope catalogs for ordinary APIs, custom claims, personal access tokens, webhooks, more grant types.</li>
+    <li class="active"><b>Phase 1. Studio foundations</b> (medium, building)<br>New shell, routing, shared list and detail components, in-place step-up, command palette. Existing panels move into the new areas unchanged.</li>
+    <li class="active"><b>Phase 2. MCP server management</b> (large, building)<br>A catalog of scopes and tools that Studio owns, a gate in front of each app's <code>/mcp</code>, member-level Nathan tools, and the split between the site MCP and the admin MCP.</li>
+    <li class="active"><b>Phase 3. Applications</b> (large, backend building)<br>One page per application, client editing, the create wizard.</li>
+    <li class="active"><b>Phase 4. People, sessions and audit</b> (medium, backend building)<br>Account tab on a person, searchable audit log, retire the separate account administration page.</li>
+    <li><b>Phase 5. Sign-in and connections</b> (medium)<br>Providers, enterprise OIDC and SAML, SCIM and domains rebuilt as list and detail. Starts when the foundations land.</li>
+    <li><b>Phase 6. Workspaces</b> (large, design proposed)<br>Tenants inside one Nathan, with their own members and roles. Waiting on three decisions.</li>
+    <li><b>Phase 7. OAuth suite depth</b> (each item needs its own plan)<br>Scope catalogs for ordinary APIs, custom claims, personal access tokens, webhooks, more grant types.</li>
   </ul>
-  <p>Each phase ships as draft pull requests, one vertical slice each, per the repository's release policy.</p>
+  <p>The phases are built as parallel streams with fixed file ownership and merged into one integration branch. Everything ships as draft pull requests, per the repository's release policy.</p>
 
-  <h2>Phase 1 — Studio foundations <span class="badge todo">Todo</span></h2>
+  <h2>Phase 1 — Studio foundations <span class="badge info">Building</span></h2>
   <p>Changes structure and interaction only. No authentication, policy or API behavior changes.</p>
   <div class="scroll">
   <table>
@@ -475,29 +508,31 @@
   </table>
   </div>
 
-  <h2>Phase 2 — MCP server management <span class="badge todo">Todo</span></h2>
-  <p>Turns the two MCP panels into one area with a page per server, then adds the tool catalog.</p>
+  <h2>Phase 2 — MCP server management <span class="badge info">Building</span></h2>
+  <p>One MCP area with a page per server, a catalog of scopes and tools that Studio owns, a gate that enforces it, and the split between the site MCP and the admin MCP.</p>
   <div class="scroll">
   <table>
     <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
     <tbody>
-      <tr><td>Server list and server page (Overview, Scopes, Tools, Clients, Connections, Activity). Split the single overview read into a list and a per-server read</td><td><code>src/ui/pages/studio/panels/Mcp.tsx</code> (to a folder), <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/studio-api/mcp.ts</code>, <code>schemas.ts</code></td><td><code>tests/studio-api.test.mjs</code>; reads bounded and paged</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Scope editor: a table with one row per scope, an alias editor and the Full access marker. Adding a scope creates the application permission and its metadata in one batch. Validation stays in <code>validateResourceConfig</code></td><td><code>src/shared/mcp-scopes.mjs</code>, <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/rbac.ts</code></td><td><code>tests/mcp-scopes.test.mjs</code>: sensitive scopes still never implied by an alias, Full access or requires</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Consent preview: show the consent page for the draft catalog, built from the same view model the real page uses</td><td><code>src/auth/mcp-oauth.ts</code> (<code>consentView</code>), <code>src/auth/mcp-pages.tsx</code></td><td>Preview and real page render from one function; preview issues no ticket</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Clients tab: registered clients with first-use date and connection count; Remove ends the client's connections</td><td><code>src/auth/mcp-oauth.ts</code>, <code>confirmations.ts</code></td><td>Runtime: a removed client's tokens fail the grant check; audit row written</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Connections tab: search by person or client, paging, Revoke on the row, "revoke all for this client"</td><td><code>src/auth/mcp-oauth.ts</code></td><td><code>tests/runtime/remote-mcp.test.mjs</code>: revoked within the cache window</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Add-server wizard: choose or create the application, enter the endpoint, pick scopes, then show the SDK and Wrangler snippet filled in</td><td><code>panels/Mcp</code>, <code>docs/remote-mcp.md</code></td><td>The snippet runs unmodified against the runtime fixture server</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Admin server page: the current inventory moves under MCP. Each tool gets a switch that can only turn it off. Deployment settings are shown read-only</td><td>New migration (tool settings), <code>src/auth/mcp.ts</code> (<code>listTools</code>, <code>callTool</code>, <code>mcpServerInventory</code>), <code>src/auth/studio-api/mcp-server.ts</code>, <code>panels/McpServer.tsx</code></td><td><code>tests/mcp.test.mjs</code>: a switched-off tool is not listed and refuses calls; a write tool stays unavailable when the deployment has writes off, whatever Studio says</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Admin clients: list the clients linked to the admin endpoint, enable and disable them, register a public PKCE client with exact redirect URIs</td><td><code>src/auth/mcp-clients.ts</code>, <code>src/mcp/client-registration.mjs</code>, <code>src/auth/studio-api/clients.ts</code></td><td><code>tests/mcp-clients.test.mjs</code>: forced consent and Studio-only enabling unchanged</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Tool catalog storage and validation (pure module, like the scope catalog): names, titles, declared scope, Studio's added scopes, on or off</td><td>New migration (tools), new <code>src/shared/mcp-tools.mjs</code></td><td>New <code>tests/mcp-tools.test.mjs</code>: Studio policy can only add requirements; unknown scopes refused; bounds on count and length</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td><code>nathan mcp plan</code> and <code>nathan mcp sync</code>, audited "attempted" first like the RBAC sync</td><td><code>scripts/nathan.mjs</code>, <code>scripts/lib/</code></td><td>CLI test in the style of <code>tests/rbac-cli.test.mjs</code>: plan shows the diff, sync is idempotent</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Grant check returns allowed tools; SDK gains <code>user.canCall(name)</code>; Studio Tools tab with the row actions</td><td><code>src/auth/mcp-oauth.ts</code> (<code>mcpGrantStatus</code>), <code>src/sdk/mcp.mjs</code>, <code>docs/remote-mcp.md</code></td><td><code>tests/mcp-sdk.test.mjs</code> and runtime: switching a tool off hides it and blocks its call within the cache window, on both the service binding and HTTPS paths</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Optional: list the tools a scope unlocks on the consent page (names only, same character rules as client names)</td><td><code>src/auth/mcp-pages.tsx</code></td><td>Security review of the credential page change; page still script-free</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Server list and per-server reads: address, counts, catalog and enforcement state; paged clients and connections</td><td><code>src/auth/mcp-oauth.ts</code>, <code>src/auth/studio-api/mcp.ts</code>, new <code>schemas-mcp.ts</code></td><td><code>tests/studio-api.test.mjs</code>; reads bounded and paged</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Scope create, edit and delete, one at a time; aliases and the Full access marker. Creating a scope creates the application permission and its consent text in one batch</td><td><code>src/shared/mcp-scopes.mjs</code>, <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/rbac.ts</code></td><td><code>tests/mcp-scopes.test.mjs</code>: sensitive scopes still never implied; deleting a scope never leaves a tool callable without it</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Tool catalog owned by Nathan: create, edit, delete, map to scopes, switch on or off; per-server enforcement switch; suggestions from what the gate sees</td><td>Migration 0054, new <code>src/shared/mcp-tools.mjs</code></td><td>New <code>tests/mcp-tools.test.mjs</code>: unmapped, switched-off and unknown tools are denied; bounds; unsafe characters refused</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>The gate: the SDK refuses disallowed tool calls before the app runs and filters tool listings; the grant check returns the allowed tools on both the service-binding and HTTPS paths</td><td><code>src/sdk/mcp.mjs</code>, <code>src/auth/mcp-oauth.ts</code> (<code>mcpGrantStatus</code>)</td><td>workerd: every denial case on both paths; a Studio change lands within the cache window; enforcement off behaves exactly as before</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Consent preview for a draft catalog, from the same view model as the real page</td><td><code>src/auth/mcp-oauth.ts</code> (<code>consentView</code>), <code>src/auth/mcp-pages.tsx</code></td><td>Preview and real page render from one function; preview issues no ticket</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Clients and connections: remove a client, revoke one connection or all of a client's</td><td><code>src/auth/mcp-oauth.ts</code></td><td>Runtime: a removed client's tokens fail the grant check; audit row written</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Repository import: <code>nathan mcp plan</code> and <code>nathan mcp sync</code>, audited "attempted" first. Adds and updates; never loosens a mapping set in Studio</td><td><code>scripts/nathan.mjs</code>, new <code>scripts/lib/mcp-sync.mjs</code></td><td>CLI test in the style of <code>tests/rbac-cli.test.mjs</code></td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Admin MCP tool switches (off only). Deployment settings stay the ceiling</td><td>Migration 0055, <code>src/auth/mcp.ts</code>, <code>src/auth/studio-api/mcp-server.ts</code></td><td><code>tests/mcp.test.mjs</code>: a switched-off tool is neither listed nor callable; writes stay off when the deployment has them off</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Member-level Nathan tools: people search, profile, org chart, own groups; group owners add and remove members. Member-facing data only</td><td>New <code>src/auth/member-mcp-tools.ts</code>, new <code>src/mcp/member-tools.mjs</code></td><td>workerd: a hidden field never appears; non-owners refused; an administrator gets the member view; a blocked caller gets nothing</td><td><span class="badge info">Building</span></td></tr>
+      <tr><td>Admin MCP also at <code>/admin/mcp</code> on every install, with today's checks unchanged; existing admin clients keep working at <code>/mcp</code></td><td><code>src/auth/mcp.ts</code>, <code>src/auth/worker.ts</code>, <code>src/auth/first-party-mcp-client.ts</code>, migration for client links</td><td><code>tests/mcp-clients.test.mjs</code>, runtime: forced consent and Studio-only enabling unchanged at the new address</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Shared identity provider, per-deployment switch: <code>/mcp</code> serves tools by role. Members get the member tools; administrators also get the administration tools. Registered clients only, as today</td><td><code>src/auth/mcp.ts</code>, <code>src/auth/mcp-context.ts</code>, <code>src/auth/worker.ts</code></td><td>workerd: a member token lists and calls member tools only; every administration tool refuses a member; with the switch off a member is refused as today</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Nathan mounted in the app, per-deployment switch: <code>/mcp</code> becomes the site's MCP, serving the app's tools and Nathan's member tools through one catalog and gate. Administration tools only at <code>/admin/mcp</code></td><td><code>src/auth/embedded.ts</code>, <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/mcp.ts</code></td><td>workerd: app and Nathan tools listed together; no administration tool at <code>/mcp</code> for any token; with the switch off nothing changes</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Studio screens: server list; server page with Overview (address), Scopes, Tools and mapping, Clients, Connections, Activity; add-server wizard ending in the gate snippet; admin MCP page</td><td><code>src/ui/pages/studio/</code> MCP area</td><td>UI tests; the wizard's snippet runs unmodified against the runtime fixture server</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Optional: list the tools a scope unlocks on the consent page (names only)</td><td><code>src/auth/mcp-pages.tsx</code></td><td>Security review of the credential page change; page still script-free</td><td><span class="badge todo">Todo</span></td></tr>
     </tbody>
   </table>
   </div>
 
-  <h2>Phase 3 — Applications <span class="badge todo">Todo</span></h2>
+  <h2>Phase 3 — Applications <span class="badge info">Backend building</span></h2>
   <p>One list and one page per application, and the client operations Studio lacks.</p>
   <div class="scroll">
   <table>
@@ -514,7 +549,7 @@
   </table>
   </div>
 
-  <h2>Phase 4 — People, sessions and audit <span class="badge todo">Todo</span></h2>
+  <h2>Phase 4 — People, sessions and audit <span class="badge info">Backend building</span></h2>
   <p>Gives a person's page the account controls an administrator expects, and makes the audit log usable.</p>
   <div class="scroll">
   <table>
@@ -543,14 +578,43 @@
   </table>
   </div>
 
-  <h2>Phase 6 — OAuth suite depth <span class="badge todo">Todo</span></h2>
+  <h2>Phase 6 — Workspaces (tenants) <span class="badge risk">Design proposed</span></h2>
+  <p>The owner decided on 2026-12-08 that a workspace is a tenant inside one Nathan, with its own members and roles. Nathan has no such record today. The Better Auth organizations plugin is installed and unused, and SCIM connections and enterprise sign-in providers already carry an optional organization ID. This phase is a proposal: the three questions under Open Questions decide its shape, and nothing here is being built yet.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Part</th><th>Proposed for the first version</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Record</strong></td><td>A workspace has an ID, a name and a state (active or suspended), stored in the organization tables the plugin already created</td></tr>
+      <tr><td><strong>Membership</strong></td><td>A person can belong to several workspaces, with one workspace role in each: owner, admin or member</td></tr>
+      <tr><td><strong>Management</strong></td><td>Only through Nathan: Studio, the Studio API and MCP tools. The plugin's own HTTP routes are blocked, like the other raw management routes</td></tr>
+      <tr><td><strong>Delegated administration</strong></td><td>Workspace owners and admins add and remove their own members without being instance administrators, the way group owners manage groups today</td></tr>
+      <tr><td><strong>Connections</strong></td><td>An enterprise sign-in connection or a SCIM directory can be attached to a workspace, so people it brings in join that workspace</td></tr>
+      <tr><td><strong>Access</strong></td><td>An application role can be granted to a workspace, meaning all of its members. Applications read the caller's workspaces and workspace roles through the directory API and the SDK</td></tr>
+      <tr><td><strong>MCP tools</strong></td><td>Administrators: create, rename, suspend, manage members. Members: list their workspaces and fellow members. Workspace admins: add and remove members</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Confirm the model (Open Questions 1 to 3), then write the data and authorization design</td><td>This plan</td><td>Owner sign-off</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Workspace service and Studio API: create, rename, suspend, members, roles; audit; plugin routes blocked</td><td>New <code>src/auth/workspaces/</code>, <code>src/auth/management-boundary.mjs</code></td><td>workerd: every write audited; raw routes refused</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Workspace as a grant target in the one evaluator, and workspaces in the directory API and SDK</td><td><code>src/shared/policy.mjs</code>, <code>src/shared/rbac-store.mjs</code>, <code>src/sdk/nathan.mjs</code></td><td>Evaluator table tests; no existing decision changes</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Studio: Workspaces under People; a workspace page with Members, Access and Connections; a person's workspaces on their page</td><td><code>src/ui/pages/studio/</code> People area</td><td>UI tests</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Workspace tools on the site MCP and the admin MCP</td><td><code>src/auth/member-mcp-tools.ts</code>, <code>src/auth/mcp.ts</code></td><td>workerd: a member of one workspace cannot read another</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 7 — OAuth suite depth <span class="badge todo">Todo</span></h2>
   <p>Candidates only. Each changes token or protocol behavior and needs its own plan and security review. Order them once Phases 1 to 5 show what is missed most.</p>
   <div class="scroll">
   <table>
     <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
     <tbody>
       <tr><td>API resources with their own scope catalogs for ordinary (non-MCP) APIs, and a scope allowlist per client. Likely a generalisation of the MCP grant layer, since Better Auth's scope list is static</td><td><code>src/auth/mcp-oauth.ts</code>, <code>src/auth/tokens.ts</code>, <code>src/auth/instance.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
-      <tr><td>Custom claims mapped from directory attributes, from an allowlist</td><td><code>src/shared/token-claims.mjs</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Custom claims mapped from directory attributes, from an allowlist. Workspace claims would land here</td><td><code>src/shared/token-claims.mjs</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
       <tr><td>Personal access tokens or API keys</td><td>New</td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
       <tr><td>Signed webhooks built on the existing change feeds</td><td><code>src/auth/logout-queue.ts</code> (delivery pattern)</td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
       <tr><td>MCP registration policy (allowed redirect origins) and Client ID Metadata Documents</td><td><code>src/auth/mcp-oauth.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
@@ -589,6 +653,9 @@
       <tr><td>Application-supplied tool titles mislead on the consent page</td><td><span class="badge risk">Medium</span></td><td>Titles appear in Studio only at first. The consent-page task is optional, names only, and reviewed separately</td></tr>
       <tr><td>The aggregate application read and audit filters are slow on D1</td><td><span class="badge risk">Low</span></td><td>Bounded pages, cursor paging, indexes added with the feature</td></tr>
       <tr><td>Unblocking an account undoes a directory deprovisioning</td><td><span class="badge blocked">High</span></td><td>One service for bans, reusing the SCIM override rules and their tests</td></tr>
+      <tr><td>Changing what <code>/mcp</code> means breaks an install's existing admin clients</td><td><span class="badge risk">Medium</span></td><td>Both changes are per-deployment switches, off by default. <code>/admin/mcp</code> is added first so clients can move before the switch</td></tr>
+      <tr><td>Member-level tools show a member something the employee directory hides from them</td><td><span class="badge blocked">High</span></td><td>The tools read through the member-facing service only, never the administrator projection, with a test per hidden field and per refusal</td></tr>
+      <tr><td>An administration tool becomes callable by a member once <code>/mcp</code> admits non-administrators</td><td><span class="badge blocked">High</span></td><td>Each administration tool keeps its own administrator and live-session check; a test calls every one of them with a member token</td></tr>
       <tr><td>Scope grows until nothing ships</td><td><span class="badge risk">Medium</span></td><td>Phase 1 changes no behavior. Each later task is one draft pull request. Phase 6 items are not started without their own plan</td></tr>
     </tbody>
   </table>
@@ -603,27 +670,42 @@
     <li><strong>Before any phase is called ready:</strong> the release policy's staging OIDC flows, self-hosted installation and gateway bypass tests, and an independent security review.</li>
   </ul>
 
+  <h2>Decisions</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Question</th><th>Decision</th><th>Source</th></tr></thead>
+    <tbody>
+      <tr><td>What does MCP server management cover?</td><td>The MCP server of each application Nathan is in front of, at <code>&lt;app root&gt;/mcp</code>, with Nathan as a gate. Studio shows its address and lets an administrator create, edit and delete scopes and tools and map tools to scopes</td><td>Owner, 2026-12-08</td></tr>
+      <tr><td>What is <code>/mcp</code> where Nathan is mounted inside the app?</td><td>The site's MCP: app tools plus Nathan's member-level tools. The admin MCP moves to <code>/admin/mcp</code></td><td>Owner, 2026-12-08</td></tr>
+      <tr><td>Which Nathan tools may ordinary signed-in people call?</td><td>Read-only directory tools limited to the member view, plus group owners adding and removing members in groups they own</td><td>Owner, 2026-12-08</td></tr>
+      <tr><td>May non-administrators connect to a shared identity provider's <code>/mcp</code>?</td><td>Yes. One address for everyone, tools by role: members get the member tools, administrators also get the administration tools</td><td>Owner, 2026-12-08</td></tr>
+      <tr><td>What is a workspace?</td><td>A tenant inside one Nathan, with its own members and roles</td><td>Owner, 2026-12-08</td></tr>
+      <tr><td>Which comes first after the foundations?</td><td>The backends for MCP, applications and people are being built in parallel with the foundations</td><td>Owner asked for speed</td></tr>
+      <tr><td>May Studio turn admin MCP writes on?</td><td>No. Studio switches tools off only; the deployment variable stays the ceiling</td><td>Plan default, not yet confirmed</td></tr>
+      <tr><td>What is the landing page?</td><td>A new Home showing what needs attention</td><td>Plan default, not yet confirmed</td></tr>
+      <tr><td>Blocking accounts and resetting sign-in methods</td><td>Block and unblock are being built. Resetting sign-in methods waits for its own security design</td><td>Plan default, not yet confirmed</td></tr>
+    </tbody>
+  </table>
+  </div>
+
   <h2>Open Questions</h2>
   <div class="callout">
-    <p><strong>1. What does "MCP server management" cover?</strong> Recommended: the servers that use Nathan for authorization, plus Nathan's admin server, as planned here. The alternative is an MCP gateway where administrators add third-party servers and Nathan proxies their tools. That is a different product with Nathan in the request path, and the current docs assign it to Gatekeeper. The tool catalog in Phase 2 would be reusable either way.</p>
+    <p><strong>1. Do application roles become workspace-specific?</strong> Recommended for the first version: no. A role can be granted to a whole workspace, and an application learns the caller's workspaces and decides what each may see. The alternative, holding a role "in workspace X", changes the evaluator, the tokens and every application that reads roles.</p>
   </div>
   <div class="callout">
-    <p><strong>2. Which comes first after the foundations: MCP or Applications?</strong> Recommended: MCP. You named it, and it is the smallest area on which to prove the new patterns. Applications first is better if connecting ordinary apps is the more frequent pain.</p>
+    <p><strong>2. Can workspace owners manage their own members?</strong> Recommended: yes, on a page like the group owners' page and through member-level MCP tools, so instance administrators are not needed for day-to-day membership.</p>
   </div>
   <div class="callout">
-    <p><strong>3. Where does the tool catalog come from?</strong> Recommended: the server's code, pushed with <code>nathan mcp sync</code>, with Studio tightening on top. Alternatives: Studio-authored only (simplest, drifts from the code), or a signed pull from the running server (most automatic, makes the identity provider fetch a URL and needs SDK support first).</p>
+    <p><strong>3. Do groups, applications or MCP servers belong to a workspace?</strong> Recommended for the first version: no. They stay instance-wide and are shared with workspaces through grants. Owning them per workspace is full multi-tenancy and a much larger change.</p>
   </div>
   <div class="callout">
-    <p><strong>4. May Studio turn admin MCP writes on?</strong> Recommended: no. Studio switches tools off only; the deployment variable stays the ceiling.</p>
+    <p><strong>4. On a shared identity provider, may any MCP client register itself at <code>/mcp</code>?</strong> Recommended: no. Keeping registered clients only is what lets administration tools stay on the same address, so members connect with the built-in client or one an administrator registered. If self-registration is wanted there, administration tools move to <code>/admin/mcp</code> on that install too.</p>
   </div>
   <div class="callout">
-    <p><strong>5. What is the landing page?</strong> Recommended: a new Home showing what needs attention, with People one click away. Studio opens on the People directory today.</p>
+    <p><strong>5. Are the two <code>/mcp</code> changes switched on per deployment, or everywhere at once?</strong> Recommended: per deployment, off by default, so an upgrade changes nothing until that install is ready.</p>
   </div>
   <div class="callout">
-    <p><strong>6. Are blocking an account and resetting sign-in methods in scope?</strong> Recommended: block and unblock in Phase 4; resetting sign-in methods only after its own security design.</p>
-  </div>
-  <div class="callout">
-    <p><strong>7. Should the consent page list the tools a scope unlocks?</strong> Recommended: later, after the catalog has been in use and the change to a credential page has been reviewed.</p>
+    <p><strong>6. Should the consent page list the tools a scope unlocks?</strong> Recommended: later, after the catalog has been in use and the change to a credential page has been reviewed.</p>
   </div>
 </main>
 </body>
