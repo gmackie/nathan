@@ -347,6 +347,14 @@ test("redirect URIs are 1 to 5 exact URLs under the rules of the client's kind",
   assert.equal((await change("mcp-public", ["https://app.example.test/cb2"])).status, 200);
   assert.equal(t.row("mcp-public").applicationType, "web");
 
+  // A refusal names the rule, never the URI that was submitted.
+  for (const [clientId, uri] of [["mcp-public", "https://app.example.test/submitted-PATH/../x"], ["admin-mcp", "https://agent.example.test/cb?submitted=VALUE"]]) {
+    const echoed = await change(clientId, [uri]);
+    assert.equal(echoed.status, 409, uri);
+    assert.ok(!/submitted/.test(echoed.text), "the refused URI is not echoed: " + echoed.text);
+    assert.match(echoed.error.message, /normal form$|no query$/);
+  }
+
   // Admin MCP clients: an exact callback path and no query, on top of those rules.
   for (const bad of ["https://agent.example.test/", "https://agent.example.test/cb?x=1", "http://localhost:3773/cb", ISSUER + "/cb"]) await refused("admin-mcp", [bad]);
   await refused("admin-mcp-confidential", ["http://127.0.0.1:3773/cb"], /public/);
@@ -483,6 +491,16 @@ test("rotation returns the new secret once, stores it hashed, and the old one is
   // Not in any later read, error or audit row.
   const again = await t.api("/clients/rotate", { clientId: "web", confirm: "wrong" });
   await assertNoSecret(t, secrets, again.text);
+});
+
+test("a client with a secret and no stored auth method is confidential: it rotates", async () => {
+  const t = await setup();
+  // A row written by a deploy script or an older Nathan: a secret, and no token endpoint auth method.
+  await t.client("legacy", { authMethod: null });
+  assert.equal((await t.api("/clients/detail?id=legacy")).data.capabilities.rotate.allowed, true);
+  const rotated = await t.api("/clients/rotate", { clientId: "legacy", confirm: "CONFIRM ROTATE legacy" });
+  assert.equal(rotated.status, 200, rotated.text);
+  assert.equal(t.row("legacy").clientSecret, await hashClientSecret(rotated.data.client_secret));
 });
 
 test("a client that lost its secret between the check and the write is not given one", async () => {

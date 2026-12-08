@@ -74,8 +74,14 @@ export const CLIENT_CHANGE_REFUSAL = "Client change rejected";
  */
 const lifecycleRefusal = (error: unknown) =>
   error instanceof UnknownClient ? studioError(404, "not_found", "Unknown client")
-    : error instanceof ClientRefusal ? studioError(409, "operation_rejected", error.message)
+    : error instanceof ClientRefusal ? studioError(409, "operation_rejected", withoutInput(error.message))
       : studioError(409, "operation_rejected", CLIENT_CHANGE_REFUSAL);
+/**
+ * Two validators shared with the MCP tools end their message with the URI they refused. Studio
+ * messages never echo submitted values (docs/studio-api.md), so that part is dropped here.
+ */
+const withoutInput = (message: string) =>
+  message.replace(/^(Redirect URI must be an absolute URL in normal form|Admin MCP redirect URIs need an exact callback path and no query): [\s\S]*$/, "$1");
 const number = (value: unknown) => typeof value === "string" ? Number(value) : undefined;
 
 export const routes: StudioRoute[] = [

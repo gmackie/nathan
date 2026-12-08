@@ -19,11 +19,12 @@
  * - An operation is one D1 batch whose first statement is its own success audit row, written only if
  *   the client is still in the state that was checked. Otherwise the batch rolls back.
  * - A redirect change ends the client's consents, its refresh and stored access tokens and any
- *   unredeemed authorization code. JWT access tokens already issued expire within 15 minutes.
+ *   unredeemed authorization code. A JWT access token already issued still verifies at a resource
+ *   server until it expires, within 15 minutes.
  * - An application link is never created from a hostname, a suffix or a redirect URI.
  */
 import type { AuthEnv } from "./env";
-import { studioRedirectList, applicationLinkStatements, GATEWAY_CALLBACK, GATEWAY_BACKCHANNEL } from "./admin-service.ts";
+import { audit, studioRedirectList, applicationLinkStatements, GATEWAY_CALLBACK, GATEWAY_BACKCHANNEL } from "./admin-service.ts";
 import { loadVerifiedRealm } from "./domain-realm.ts";
 import { NATHAN_MCP_CLIENT_ID, firstPartyMcpClientEnabled } from "./first-party-mcp-client.ts";
 import { validateCallbackPath } from "../shared/realm.mjs";
@@ -262,6 +263,8 @@ export function clientCapabilities(facts: ClientFacts) {
 
 type Statement = D1PreparedStatement;
 const now = () => new Date().toISOString();
+/** SQL on an oauthClient row: it still is what `confidential` means in ClientFacts. */
+const HAS_SECRET = '"clientSecret" IS NOT NULL AND COALESCE("tokenEndpointAuthMethod",\'client_secret_basic\')<>\'none\'';
 
 /** SQL: is the date column in the future? Better Auth writes ISO strings to D1; epoch milliseconds are tolerated. */
 const future = (column: string) =>
@@ -272,7 +275,8 @@ const future = (column: string) =>
 /**
  * Ends everything a client was granted: consents, refresh tokens, stored (opaque) access tokens and
  * authorization codes not yet redeemed (Better Auth keeps those in `verification`, with the
- * authorization query in `value`). JWT access tokens are not stored and expire by themselves.
+ * authorization query in `value`). A JWT access token already issued still verifies at a resource
+ * server that checks it locally, until it expires (at most 15 minutes).
  */
 export function grantRevocation(env: AuthEnv, clientId: string): Statement[] {
   return [
@@ -363,8 +367,8 @@ export async function secretRotation(env: AuthEnv, clientId: string): Promise<{ 
   const secret: string = newClientSecret();
   const stored: string = await hashClientSecret(secret);
   return { secret, statements: [
-    env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=?, "updatedAt"=? WHERE "clientId"=? AND "tokenEndpointAuthMethod"<>\'none\' AND "clientSecret" IS NOT NULL')
-      .bind(stored, now(), clientId),
+    // COALESCE: a row with a secret and no stored method authenticates with it (Better Auth's default is client_secret_basic).
+    env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=?, "updatedAt"=? WHERE "clientId"=? AND ' + HAS_SECRET).bind(stored, now(), clientId),
     env.DB.prepare("DELETE FROM nathan_mcp_secret_handoffs WHERE client_id=?").bind(clientId)
   ] };
 }
@@ -439,7 +443,7 @@ export async function clientImpact(env: AuthEnv, clientId: unknown) {
   return {
     clientId: id, ...counts,
     confirm: { redirects: CLIENT_CONFIRMATIONS.redirects(id), rotate: CLIENT_CONFIRMATIONS.rotate(id), delete: CLIENT_CONFIRMATIONS.delete(id) },
-    note: "Signed JWT access tokens already issued are not stored and stay valid until they expire (at most 15 minutes)."
+    note: "JWT access tokens already issued still verify at a resource server until they expire (at most 15 minutes)."
   };
 }
 
@@ -513,9 +517,6 @@ export async function listAdminMcpClients(env: AuthEnv) {
 // ---- Identity Studio operations -----------------------------------------------------------------
 
 const auditInsert = "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) ";
-async function audit(env: AuthEnv, actor: string, action: string, target: string, outcome: string) {
-  await env.DB.prepare(auditInsert + "VALUES (?,?,?,?,?)").bind(crypto.randomUUID(), actor, action, target, outcome).run();
-}
 /**
  * The success audit row of a change, as the first statement of its batch. `still` is a condition on
  * the oauthClient row (alias c): if the client is gone or no longer in the checked state, the
@@ -626,7 +627,7 @@ export async function rotateClientSecret(env: AuthEnv, body: any, actor: string)
     confirmed(body, CLIENT_CONFIRMATIONS.rotate(id));
     const { secret, statements } = await secretRotation(env, id);
     await commit(env, [
-      guardedSuccess(env, actor, "client_rotate", id, id, 'c."clientSecret" IS NOT NULL AND c."tokenEndpointAuthMethod"<>\'none\''),
+      guardedSuccess(env, actor, "client_rotate", id, id, HAS_SECRET),
       ...statements
     ]);
     return { client_id: id, client_secret: secret, client_secret_expires_at: 0, rotated: true, disabled: facts.disabled,
@@ -737,20 +738,22 @@ export async function registerAdminMcpClient(auth: any, env: AuthEnv, headers: H
   const target = "admin-mcp:" + new URL(redirectUris[0]).origin + (redirectUris.length > 1 ? " +" + (redirectUris.length - 1) : "");
   const registration = crypto.randomUUID();
   await audit(env, actor, "admin_mcp_client_register", target, "attempted");
-  await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
-    .bind(registration, actor, redirectUris.length === 1 ? redirectUris[0] : JSON.stringify(redirectUris)).run();
   let clientId: string | undefined;
   try {
+    // The reservation makes the inserted client disabled in the same statement (0037, 0056).
+    await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
+      .bind(registration, actor, redirectUris.length === 1 ? redirectUris[0] : JSON.stringify(redirectUris)).run();
     const created: any = await auth.api.adminCreateOAuthClient({ headers,
       body: adminMcpClientBody(env, name, redirectUris, { nathan_client_registration: registration }) });
     clientId = typeof created?.client_id === "string" && CLIENT_ID.test(created.client_id) ? created.client_id as string : undefined;
     if (!clientId) throw Error("Client creation failed");
+    // Whatever the insert did, the client is disabled before anything is returned.
     const [disabled, linked] = await env.DB.batch([
       env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=? RETURNING "clientId"').bind(clientId),
-      env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL RETURNING client_id").bind(clientId, registration),
-      env.DB.prepare(auditInsert + "VALUES (?,?,?,?,?)").bind(crypto.randomUUID(), actor, "admin_mcp_client_register", target + " client=" + clientId, "succeeded_disabled")
+      env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL RETURNING client_id").bind(clientId, registration)
     ]);
     if (!disabled.results?.length || !linked.results?.length) throw Error("Client was not created disabled");
+    await audit(env, actor, "admin_mcp_client_register", target + " client=" + clientId, "succeeded_disabled");
     return {
       created: true, clientId, name, disabled: true, redirectUris, tokenEndpointAuthMethod: "none",
       resource: adminMcpResource(env), scopes: [...ADMIN_MCP_CLIENT_SCOPES],

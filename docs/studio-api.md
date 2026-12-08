@@ -232,7 +232,7 @@ Each write is its own route and action. The service audits `attempted`, then `su
 - Domain-wide SSO clients: exactly one callback, on the registered hostname, with a literal path. The realm registration is updated with it. Another hostname is another registration.
 - No client may gain a host inside the verified realm that it does not already use. That host registers through domain-wide SSO.
 
-A redirect change deletes the client's consents, its refresh tokens, its stored access tokens and any authorization code not yet redeemed. JWT access tokens already issued are not stored and expire within 15 minutes. The client is not disabled. The audit row holds the old and the new list.
+A redirect change deletes the client's consents, its refresh tokens, its stored access tokens and any authorization code not yet redeemed. A JWT access token already issued still verifies at a resource server until it expires, within 15 minutes. The client is not disabled. The audit row holds the old and the new list.
 
 **Sign-out.** `postLogoutRedirectUris` follow the same exact rules, and need `endSession: true`. `endSession: false` with an empty list clears both columns. ID tokens issued afterwards carry the session ID a logout hint needs ([app-oidc.md](app-oidc.md#rp-initiated-logout)).
 
