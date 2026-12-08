@@ -137,12 +137,18 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
   const page = wantedPage ?? area.pages[0];
   const entries = areaEntries(area, flags, shown);
   const here = entries.find(e => e.active);
+  // The address follows what is shown: a page this instance does not have is not left in the address bar.
+  const hidden = shown !== route;
+  useEffect(() => {
+    if (hidden) history.replaceState(null, "", location.pathname + location.search + canonicalHash(HOME));
+  }, [hidden]);
   const context: StudioContext = { email, issuerOrigin, fleet, fleetChild, classCheck, notice, refreshNotice, openPalette };
   const onHome = area.id === HOME.area;
 
   return (
     <>
-      <a className="nathan-workspace-skip" href="#studio-main">Skip to content</a>
+      {/* Moves focus without replacing the route in the address (the link still works before the island loads). */}
+      <a className="nathan-workspace-skip" href="#studio-main" onClick={event => { event.preventDefault(); document.getElementById("studio-main")?.focus(); }}>Skip to content</a>
       <Sidebar aria-label="Identity Studio">
         <Sidebar.Header>
           <a href={routeHref({ area: HOME.area })} className="nathan-workspace-brand"><UsersThree size={28} weight={ICON_WEIGHT} {...iconA11y()} />
