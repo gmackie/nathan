@@ -1,4 +1,5 @@
 import { resolveAppearance } from "../ui/appearance.ts";
+import { clientNeedsPerson, markStudioEnableReason, requestClientApproval } from "./client-approval.ts";
 import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../shared/enrollment-code.mjs";
 import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import { allowsAdminTotp, managementEmail, type AuthEnv } from "./env.ts";
@@ -188,26 +189,25 @@ export async function registerEnterpriseOidc(auth:any,env:AuthEnv,headers:Header
 }
 
 /** Privileged internal mutation for OAuth-authenticated MCP administrators. */
-export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,disabled:boolean,actor:string){
+/** `requesterClientId` is the MCP OAuth client whose token asked; an approval request records it for the page. */
+export async function setOAuthClientDisabledWithMcp(env:AuthEnv,clientId:string,disabled:boolean,actor:string,requesterClientId:string|null=null){
   if(!/^[A-Za-z0-9._-]{1,200}$/.test(clientId))throw Error("Invalid client id");
-  // Only Identity Studio (a person) enables a client that:
+  // Only a person enables a client that:
   // - NATH-57: had its redirects or secret changed over MCP, or was disabled over MCP, while live, so
   //   disable, change redirects, enable can't take over a running app's sign-in;
   // - NATH-68 review B1: can get administrator MCP tokens (purpose admin-mcp, linked to /mcp, or the
   //   built-in nathan-mcp), whatever its history.
-  if(!disabled){
-    const studioOnly=await env.DB.prepare(
-      "SELECT (?1='nathan-mcp' "+
-      "OR EXISTS(SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=?1 AND (studio_enable_required=1 OR purpose='admin-mcp')) "+
-      "OR EXISTS(SELECT 1 FROM \"oauthClientResource\" WHERE \"clientId\"=?1 AND \"resourceId\"=?2)) AS studio"
-    ).bind(clientId,new URL(env.NATHAN_ISSUER).origin+"/mcp").first<{studio:number}>();
-    if(studioOnly?.studio)throw Error("Enable this client in Identity Studio: it gives administrator MCP access, "+
-      "or it was changed or disabled over MCP while it was live");
-  }
-  // A live client disabled over MCP is enabled again only in Studio (see above). Marked before the
+  // NATH-68 owner decision: the agent gets a pending approval link instead of an error; an
+  // administrator approves it with a fresh passkey (./client-approval.ts) or enables it in Studio.
+  if(!disabled&&await clientNeedsPerson(env,clientId))return requestClientApproval(env,clientId,actor,requesterClientId);
+  // A live client disabled over MCP is enabled again only by a person (see above). Marked before the
   // disable, so a failure between the two leaves it enabled and marked, never disabled and unmarked.
-  if(disabled)await env.DB.prepare('UPDATE nathan_mcp_client_registrations SET studio_enable_required=1 WHERE client_id=?1 '+
-    'AND EXISTS(SELECT 1 FROM "oauthClient" WHERE "clientId"=?1 AND COALESCE("disabled",0)=0)').bind(clientId).run();
+  // The reason (shown on the approval page) is recorded in the same transaction, only for a live client.
+  if(disabled)await env.DB.batch([
+    env.DB.prepare('UPDATE nathan_mcp_client_registrations SET studio_enable_required=1 WHERE client_id=?1 '+
+      'AND EXISTS(SELECT 1 FROM "oauthClient" WHERE "clientId"=?1 AND COALESCE("disabled",0)=0)').bind(clientId),
+    markStudioEnableReason(env,clientId,"disabled_live",null,true)
+  ]);
   const result=await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=? WHERE "clientId"=?')
     .bind(disabled?1:0,clientId).run();
   if(!result.meta?.changes)throw Error("Unknown OAuth client");

@@ -54,6 +54,9 @@ export const READ_TOOLS = Object.freeze([
   { name: "nathan_apps_list", title: "Protected applications", description: "List configured gateways and authorization policies", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_scim_list", title:"SCIM directory connections", description:"List staged directory connections without bearer tokens", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_sso_list", title: "Enterprise SSO", description: "List upstream OIDC/SAML registrations with secrets redacted", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
+  // NATH-68: a Studio-only client's enable approval (src/auth/client-approval.ts). Never returns the approval link.
+  { name: "nathan_client_approval_status", title: "OAuth client enable approval", description: "Whether an OAuth client is enabled, and whether a passkey approval requested with nathan_client_set_disabled is pending, void, approved or denied. The approval link itself is returned only once, by nathan_client_set_disabled.",
+    inputSchema:{type:"object",properties:{clientId:{type:"string",maxLength:200}},required:["clientId"],additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_audit_recent", title: "Recent security events", description: "List the last 75 security audit events", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   // NATH-65: group management (src/auth/groups/service.ts, docs/groups.md).
   { name: "nathan_groups_list", title: "Groups", description: "List groups with kind (static, rule, generated), state (active or frozen), members, grants, primary owner and attestation status. attention=true lists only groups that need action: frozen, attestation due or overdue, without an owner, or orphaned.",
@@ -64,11 +67,16 @@ export const READ_TOOLS = Object.freeze([
     inputSchema:{type:"object",properties:{group:{type:"string"},rule:{type:"object",description:"Group rule (JSON). One of: {all:[...]}, {any:[...]}, {not:rule}, {match:{attribute:costCenter|department|division|organization|employeeNumber|title|employeeType|level, op:eq|neq|in|exists, value}}, {level:{gte?,lte?}} (level ladder ranks), {reportsTo:{email or user, depth:direct|all}}, {isManager:true|false}. Text matches ignore case."}},required:["rule"],additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_group_generators_list", title: "Group generators", description: "List generators (one group per attribute value, or per manager) with their filters, owners and group counts.",
     inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
+  // App access as code (src/auth/mcp-access.ts): the services and request schemas Studio uses.
+  { name: "nathan_app_access_get", title: "Application roles and grants", description: "Read one application's record, access mode, permissions, roles and role grants.",
+    inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"}},required:["app"],additionalProperties:false},annotations:{readOnlyHint:true} },
+  { name: "nathan_mcp_resources_list", title: "Remote MCP servers", description: "List remote MCP servers (resources) with their application, scope catalog and live connections.",
+    inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   ...PEOPLE_READ_TOOLS
 ]);
 export const WRITE_TOOLS = Object.freeze([
   { name:"nathan_app_set_enabled",title:"Enable/disable protected application",description:"Change application policy after explicit confirmation", inputSchema:{type:"object",properties:{id:{type:"string"},enabled:{type:"boolean"},confirm:{type:"string"}},required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
-  { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation. Enabling a client that only a person may enable (administrator MCP clients, and live clients changed or disabled over MCP) does not enable it: the result has approvalRequired true and an approvalUrl for an administrator to approve with a passkey within 10 minutes.",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
   // NATH-57: client registration with sealed secret delivery (src/auth/mcp-clients.ts, docs/mcp.md).
   { name:"nathan_client_register",title:"Register OIDC client",
     description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only in Identity Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
@@ -119,7 +127,51 @@ export const WRITE_TOOLS = Object.freeze([
     inputSchema:{type:"object",properties:{id:{type:"string"},name:{type:"string"},kind:{type:"string",enum:["attribute","manager"]},attribute:{type:"string"},scope:{type:"string",enum:["direct","all"]},filter:{type:"object",description:"Group rule (JSON). One of: {all:[...]}, {any:[...]}, {not:rule}, {match:{attribute:costCenter|department|division|organization|employeeNumber|title|employeeType|level, op:eq|neq|in|exists, value}}, {level:{gte?,lte?}} (level ladder ranks), {reportsTo:{email or user, depth:direct|all}}, {isManager:true|false}. Text matches ignore case."},owner:{type:"string"},enabled:{type:"boolean"},confirm:{type:"string"}},
       required:["id","name","kind","confirm"],additionalProperties:false},annotations:{destructiveHint:false,readOnlyHint:false} },
   { name:"nathan_group_delete",title:"Delete group",description:"Delete a group with its memberships, owners, overrides and role grants. confirm must be \"CONFIRM DELETE GROUP <group>\".",
-    inputSchema:{type:"object",properties:{group:{type:"string"},confirm:{type:"string"}},required:["group","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} }
+    inputSchema:{type:"object",properties:{group:{type:"string"},confirm:{type:"string"}},required:["group","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
+  // App access as code (src/auth/mcp-access.ts): Studio's services, schemas, limits and audit.
+  { name:"nathan_app_register",title:"Register an application",
+    description:"Create an application record (id and hostname) so it can have permissions, roles and remote MCP servers. It starts disabled and in approved access mode: nobody is admitted until a role is granted. Idempotent for the same hostname; never changes an existing application's hostname (use Identity Studio). confirm must be \"CONFIRM REGISTER APP <id>\".",
+    inputSchema:{type:"object",properties:{id:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},hostname:{type:"string",maxLength:253,pattern:"^[a-z0-9.-]+$"},confirm:{type:"string"}},
+      required:["id","hostname","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_app_rbac_sync",title:"Sync permissions and roles as code",
+    description:"Apply a permissions-and-roles manifest ({accessMode?, permissions:{key:description}, roles:{key:{description, permissions:[...]}}}) to an application, the same plan as Studio's Permissions and roles as code. dryRun returns the plan and changes nothing. prune also deletes permissions and roles missing from the manifest and needs confirmPrune \"CONFIRM PRUNE <app>\". accessMode any_signed_in (admit every signed-in user) is refused here; set it in Identity Studio. Grants are not part of the manifest. confirm must be \"CONFIRM RBAC SYNC <app>\".",
+    inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},manifest:{type:"object"},prune:{type:"boolean"},dryRun:{type:"boolean"},
+      confirmPrune:{type:"string",maxLength:600},confirm:{type:"string"}},
+      required:["app","manifest","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_role_grant",title:"Grant an application role",
+    description:"Grant one of an application's roles to an existing user (exact email) or a group. Idempotent. confirm must be \"CONFIRM GRANT <app>/<role> <email or group>\" (email lowercase).",
+    inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},role:{type:"string",maxLength:200},principalType:{type:"string",enum:["user","group"]},
+      email:{type:"string",maxLength:254},group:{type:"string",maxLength:64},confirm:{type:"string"}},
+      required:["app","role","principalType","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_role_revoke",title:"Revoke an application role grant",
+    description:"Revoke one role grant by its id (from nathan_app_access_get). Gateways stop honoring it within their access cache window. confirm must be \"CONFIRM REVOKE GRANT <grantId>\".",
+    inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},grantId:{type:"string",maxLength:200},confirm:{type:"string"}},
+      required:["app","grantId","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_mcp_resource_register",title:"Register a remote MCP server",
+    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. Resources cannot be removed from here. confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},name:{type:"string",maxLength:100},
+      full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
+      required:["identifier","app","name","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_mcp_resource_set_enabled",title:"Enable/disable a remote MCP server",
+    description:"Turn a registered remote MCP server's token issuance on or off. confirm must be \"CONFIRM ENABLE MCP <identifier>\" or \"CONFIRM DISABLE MCP <identifier>\".",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},enabled:{type:"boolean"},confirm:{type:"string"}},
+      required:["identifier","enabled","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_token_audience_register",title:"Register a token audience",
+    description:"Register an exact HTTPS token audience for one application, for machine clients and API tokens (not a remote MCP server). Tokens for it last at most 900 s with Nathan's fixed scopes. An audience that belongs to another application, or whose trailing-slash twin is registered, is refused. confirm must be \"CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\".",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},confirm:{type:"string"}},
+      required:["identifier","app","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_machine_client_create",title:"Create a machine client",
+    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name> FOR <audience>\".",
+    inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},audience:{type:"string",maxLength:512},sealTo:{type:"object"},confirm:{type:"string"}},
+      required:["name","audience","sealTo","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,readOnlyHint:false} }
 ]);
 export function isWriteTool(name) { return WRITE_TOOLS.some(t=>t.name===name); }
 export function requiredConfirm(name, input) {
@@ -140,6 +192,14 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_group_attest")return "CONFIRM ATTEST "+String(input.group);
   if(name==="nathan_group_generator")return "CONFIRM GENERATOR "+String(input.id);
   if(name==="nathan_group_delete")return "CONFIRM DELETE GROUP "+String(input.group);
+  if(name==="nathan_app_register")return "CONFIRM REGISTER APP "+String(input.id);
+  if(name==="nathan_app_rbac_sync")return "CONFIRM RBAC SYNC "+String(input.app);
+  if(name==="nathan_role_grant")return "CONFIRM GRANT "+String(input.app)+"/"+String(input.role)+" "+(input.principalType==="group"?String(input.group):email);
+  if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
+  if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
+  if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
+  if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
+  if(name==="nathan_mcp_resource_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE":"DISABLE")+" MCP "+String(input.identifier);
   return "";
 }
 export class McpProtocolError extends Error {

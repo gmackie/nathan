@@ -23,6 +23,8 @@ import { expireFleetInvitations } from "./fleet/invitations";
 import { showChildConsent } from "./fleet/consent";
 import { proveInvitation } from "./fleet/enrollment-proof";
 import { isFleetOperator } from "./env";
+import { APPROVAL_PATH } from "./client-approval";
+import { handleClientApproval } from "./client-approval-page";
 import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, providerLabels, beginProviderTest, completeProviderTest } from "./provider-store";
@@ -128,6 +130,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === "/mcp") return handleMcp(request,env,auth);
   // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
   if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
+  // NATH-68: a person approves, with a fresh passkey, enabling a client an agent asked for (./client-approval.ts).
+  if (url.pathname.startsWith(APPROVAL_PATH)) return handleClientApproval(request,env,auth);
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
   if (url.pathname.startsWith("/people/v1/")) return handlePublishedPeopleApi(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
