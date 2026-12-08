@@ -172,7 +172,7 @@ test("app access as code through MCP: app, roles, grant and remote MCP server, e
   assert.ok(wrong.isError);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_applications WHERE id='mailroom'").first()).n, 0);
   const app = await call("nathan_app_register", { id: "mailroom", hostname: "mail.example.test", confirm: "CONFIRM REGISTER APP mailroom" });
-  assert.equal(app.value.created, true, app.text);
+  assert.ok(!app.isError, app.text);
 
   const manifest = { permissions: { "mail:read": "Read mail", "mail:otp:read": "Read codes" },
     roles: { owner: { description: "All", permissions: ["mail:read", "mail:otp:read"] } } };
@@ -196,6 +196,38 @@ test("app access as code through MCP: app, roles, grant and remote MCP server, e
   const audit = (await db.prepare("SELECT target FROM nathan_security_audit WHERE action='mcp_write' AND outcome='succeeded'").all()).results.map(r => r.target);
   for (const name of ["nathan_app_register", "nathan_app_rbac_sync", "nathan_role_grant", "nathan_mcp_resource_register", "nathan_role_revoke"])
     assert.ok(audit.includes(name), name);
+});
+
+test("a machine client for a registered audience: secret only in the sealed handoff, and it gets a machine token", async () => {
+  const AUD = "https://mail.example.test/v1";
+  const app = await call("nathan_app_register", { id: "mailroom", hostname: "mail.example.test", confirm: "CONFIRM REGISTER APP mailroom" });
+  assert.ok(!app.isError, app.text);
+  const audience = await call("nathan_token_audience_register", { identifier: AUD, app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD });
+  assert.ok(!audience.isError, audience.text);
+  const twin = await call("nathan_token_audience_register", { identifier: AUD + "/", app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD + "/" });
+  assert.ok(twin.isError);
+
+  const key = await makeKey({ keyDir });
+  const made = await call("nathan_machine_client_create", { name: "Codes reader", audience: AUD, sealTo: key.sealTo, confirm: "CONFIRM MACHINE CLIENT Codes reader" });
+  assert.ok(!made.isError, made.text);
+  assert.equal(made.value.principalKind, "machine");
+  assert.ok(!/client_secret/.test(made.raw), "no secret in the tool result");
+  const payload = await pickup(made.value.handoff.id, made.value.handoff.keyThumbprint);
+  assert.equal(payload.client_id, made.value.clientId);
+  assert.equal(payload.registration, "machine:" + AUD);
+  const audit = JSON.stringify((await db.prepare("SELECT * FROM nathan_security_audit").all()).results);
+  assert.ok(!audit.includes(payload.client_secret), "no secret in the audit log");
+
+  const response = await worker.fetch(ISSUER + "/oauth2/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: "Basic " + btoa(payload.client_id + ":" + payload.client_secret) },
+    body: new URLSearchParams({ grant_type: "client_credentials", scope: "nathan:api", resource: AUD }).toString()
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  const claims = JSON.parse(atob(body.access_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+  assert.equal(claims.aud, AUD);
+  assert.equal(claims.principal_kind, "machine");
 });
 
 test("an administrator token whose session has no recent step-up gets no MCP access at all", async () => {

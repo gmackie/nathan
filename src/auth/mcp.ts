@@ -10,8 +10,8 @@ import { callMcpReadTool, readCatalog, readMcpResource, getMcpPrompt, completeMc
   MCP_RESOURCES, MCP_RESOURCE_TEMPLATES, MCP_PROMPTS } from "./mcp-read-model";
 import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWorkNegotiation } from "./mcp-work";
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
-import { registerClient, updateRedirects, rotateSecret, deleteClient } from "./mcp-clients";
-import { readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled } from "./mcp-access";
+import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient } from "./mcp-clients";
+import { readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
 import { applyGroupOperation, groupDetail, listGenerators, listGroups, previewRule } from "./groups/service";
 import { MCP_VERSION, STANDARD_MCP_VERSIONS, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, decodeStandardRequest, McpProtocolError, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
@@ -103,6 +103,8 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     if(name==="nathan_role_revoke")return revokeRole(env,args,principal.actor);
     if(name==="nathan_mcp_resource_register")return registerMcpResource(env,args,principal.actor);
     if(name==="nathan_mcp_resource_set_enabled")return setMcpResourceEnabled(env,args,principal.actor);
+    if(name==="nathan_token_audience_register")return registerAudience(env,auth,principal,args);
+    if(name==="nathan_machine_client_create")return createMachineClient(env,auth,principal,args);
     // NATH-65: group writes go through the same service (and its audit) as Studio.
     const groupOp:Record<string,(a:any)=>any>={
       nathan_group_create:a=>({op:"group.create",id:a.id,name:a.name,description:a.description,kind:a.kind,rule:a.rule,owner:a.owner}),

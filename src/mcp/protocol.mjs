@@ -128,13 +128,13 @@ export const WRITE_TOOLS = Object.freeze([
   // App access as code (src/auth/mcp-access.ts): Studio's services, schemas, limits and audit.
   { name:"nathan_app_register",title:"Register an application",
     description:"Create an application record (id and hostname) so it can have permissions, roles and remote MCP servers. It starts disabled and in approved access mode: nobody is admitted until a role is granted. Idempotent for the same hostname; never changes an existing application's hostname (use Identity Studio). confirm must be \"CONFIRM REGISTER APP <id>\".",
-    inputSchema:{type:"object",properties:{id:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},hostname:{type:"string",maxLength:253},confirm:{type:"string"}},
+    inputSchema:{type:"object",properties:{id:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},hostname:{type:"string",maxLength:253,pattern:"^[a-z0-9.-]+$"},confirm:{type:"string"}},
       required:["id","hostname","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name:"nathan_app_rbac_sync",title:"Sync permissions and roles as code",
-    description:"Apply a permissions-and-roles manifest ({accessMode?, permissions:{key:description}, roles:{key:{description, permissions:[...]}}}) to an application, the same plan as Studio's Permissions and roles as code. dryRun returns the plan and changes nothing. prune also deletes permissions and roles missing from the manifest and needs confirmPrune \"CONFIRM PRUNE <app>\"; accessMode any_signed_in needs confirmAnySignedIn \"CONFIRM ANY SIGNED IN <app>\". Grants are not part of the manifest. confirm must be \"CONFIRM RBAC SYNC <app>\".",
+    description:"Apply a permissions-and-roles manifest ({accessMode?, permissions:{key:description}, roles:{key:{description, permissions:[...]}}}) to an application, the same plan as Studio's Permissions and roles as code. dryRun returns the plan and changes nothing. prune also deletes permissions and roles missing from the manifest and needs confirmPrune \"CONFIRM PRUNE <app>\". accessMode any_signed_in (admit every signed-in user) is refused here; set it in Identity Studio. Grants are not part of the manifest. confirm must be \"CONFIRM RBAC SYNC <app>\".",
     inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},manifest:{type:"object"},prune:{type:"boolean"},dryRun:{type:"boolean"},
-      confirmPrune:{type:"string",maxLength:600},confirmAnySignedIn:{type:"string",maxLength:600},confirm:{type:"string"}},
+      confirmPrune:{type:"string",maxLength:600},confirm:{type:"string"}},
       required:["app","manifest","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
   { name:"nathan_role_grant",title:"Grant an application role",
@@ -149,16 +149,26 @@ export const WRITE_TOOLS = Object.freeze([
       required:["app","grantId","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_mcp_resource_register",title:"Register a remote MCP server",
-    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application is refused (move it in Identity Studio). Resources cannot be removed from here. confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
-    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:2048},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},name:{type:"string",maxLength:100},
-      full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirm:{type:"string"}},
+    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. Resources cannot be removed from here. confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},name:{type:"string",maxLength:100},
+      full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
       required:["identifier","app","name","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name:"nathan_mcp_resource_set_enabled",title:"Enable/disable a remote MCP server",
     description:"Turn a registered remote MCP server's token issuance on or off. confirm must be \"CONFIRM ENABLE MCP <identifier>\" or \"CONFIRM DISABLE MCP <identifier>\".",
-    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:2048},enabled:{type:"boolean"},confirm:{type:"string"}},
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},enabled:{type:"boolean"},confirm:{type:"string"}},
       required:["identifier","enabled","confirm"],additionalProperties:false},
-    annotations:{destructiveHint:true,readOnlyHint:false} }
+    annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_token_audience_register",title:"Register a token audience",
+    description:"Register an exact HTTPS token audience for one application, for machine clients and API tokens (not a remote MCP server). Tokens for it last at most 900 s with Nathan's fixed scopes. An audience that belongs to another application, or whose trailing-slash twin is registered, is refused. confirm must be \"CONFIRM REGISTER AUDIENCE <identifier>\".",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},confirm:{type:"string"}},
+      required:["identifier","app","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_machine_client_create",title:"Create a machine client",
+    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name>\".",
+    inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},audience:{type:"string",maxLength:512},sealTo:{type:"object"},confirm:{type:"string"}},
+      required:["name","audience","sealTo","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,readOnlyHint:false} }
 ]);
 export function isWriteTool(name) { return WRITE_TOOLS.some(t=>t.name===name); }
 export function requiredConfirm(name, input) {
@@ -184,6 +194,8 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_role_grant")return "CONFIRM GRANT "+String(input.app)+"/"+String(input.role)+" "+(input.principalType==="group"?String(input.group):email);
   if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
   if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
+  if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier);
+  if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim();
   if(name==="nathan_mcp_resource_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE":"DISABLE")+" MCP "+String(input.identifier);
   return "";
 }

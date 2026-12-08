@@ -44,7 +44,7 @@ test("tool catalog: reads are read-only, writes need an exact confirmation and v
     assert.equal(isWriteTool(name), false);
   }
   for (const name of ["nathan_app_register", "nathan_app_rbac_sync", "nathan_role_grant", "nathan_role_revoke",
-    "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled"]) {
+    "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled", "nathan_token_audience_register", "nathan_machine_client_create"]) {
     const tool = WRITE_TOOLS.find(t => t.name === name);
     assert.ok(tool && isWriteTool(name), name);
     assert.ok(tool.inputSchema.required.includes("confirm"), name);
@@ -57,6 +57,9 @@ test("tool catalog: reads are read-only, writes need an exact confirmation and v
   assert.equal(requiredConfirm("nathan_role_grant", { app: "mailroom", role: "owner", principalType: "group", group: "ops" }),
     "CONFIRM GRANT mailroom/owner ops");
   assert.equal(requiredConfirm("nathan_role_revoke", { grantId: "g1" }), "CONFIRM REVOKE GRANT g1");
+  assert.equal(requiredConfirm("nathan_token_audience_register", { identifier: RESOURCE }), "CONFIRM REGISTER AUDIENCE " + RESOURCE);
+  assert.equal(requiredConfirm("nathan_machine_client_create", { name: " Codes reader " }), "CONFIRM MACHINE CLIENT Codes reader");
+  assert.equal(WRITE_TOOLS.find(t => t.name === "nathan_app_rbac_sync").inputSchema.properties.confirmAnySignedIn, undefined);
   assert.equal(requiredConfirm("nathan_mcp_resource_register", { identifier: RESOURCE }), "CONFIRM REGISTER MCP " + RESOURCE);
   assert.equal(requiredConfirm("nathan_mcp_resource_set_enabled", { identifier: RESOURCE, enabled: false }), "CONFIRM DISABLE MCP " + RESOURCE);
   const total = READ_TOOLS.length + WRITE_TOOLS.length;
@@ -73,6 +76,7 @@ test("app register creates a disabled app once and never repoints an existing ho
   assert.equal(again.created, false);
   await assert.rejects(registerApp(t.env, { id: "mailroom", hostname: "evil.example.test" }, ADMIN), /another hostname/);
   assert.equal(t.rows("SELECT hostname FROM nathan_applications WHERE id='mailroom'")[0].hostname, "mail.example.test");
+  assert.ok(t.rows("SELECT target FROM nathan_security_audit WHERE action='application_upsert' AND outcome='rejected'").length === 1);
   await assert.rejects(registerApp(t.env, { id: "Bad_Id", hostname: "x.example.test" }, ADMIN), /Invalid application id/);
   await assert.rejects(registerApp(t.env, { id: "other", hostname: "https://x.example.test/" }, ADMIN), /Invalid hostname/);
 });
@@ -96,7 +100,8 @@ test("rbac sync previews, applies, and keeps Studio's prune and any-signed-in co
   assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_roles WHERE app_id='mailroom'")[0].n, 1);
 
   const open = { ...MANIFEST, accessMode: "any_signed_in" };
-  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: open }, ADMIN), /Explicit confirmation required/);
+  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: open }, ADMIN), /decided in Identity Studio/);
+  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: open, confirmAnySignedIn: "CONFIRM ANY SIGNED IN mailroom" }, ADMIN), /decided in Identity Studio/);
   assert.equal(t.rows("SELECT access_mode AS m FROM nathan_applications WHERE id='mailroom'")[0].m, "approved");
 
   await assert.rejects(syncAppRbac(t.env, { app: "nope", manifest: MANIFEST }, ADMIN), /Unknown application/);
@@ -139,9 +144,20 @@ test("remote MCP register validates the catalog against the app's permissions an
   assert.equal(registered.protectedResourceMetadata.authorization_servers.length, 1);
   assert.equal(t.rows("SELECT sensitive FROM nathan_mcp_scopes WHERE resource=? AND scope='mail:otp:read'", RESOURCE)[0].sensitive, 1);
   // An alias cannot smuggle in a sensitive scope.
+  // Replacing an existing catalog needs the update confirmation and reports what it replaced.
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail 2", scopes: CATALOG }, ADMIN), /confirmUpdate/);
+  assert.equal((await listMcpResources(t.env)).resources[0].name, "Mail");
+  const updated = await registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail 2", scopes: CATALOG,
+    confirmUpdate: "CONFIRM UPDATE MCP " + RESOURCE }, ADMIN);
+  assert.equal(updated.updated, true);
+  assert.equal(updated.previous.name, "Mail");
+  // An alias cannot smuggle in a sensitive scope.
   await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail", scopes: CATALOG,
-    aliases: { "mail:all": ["mail:otp:read"] } }, ADMIN));
-  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "other", name: "Mail", scopes: {} }, ADMIN), /another application/);
+    aliases: { "mail:all": ["mail:otp:read"] }, confirmUpdate: "CONFIRM UPDATE MCP " + RESOURCE }, ADMIN));
+  // The trailing-slash twin of a registered identifier is refused.
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE + "/", app: "other", name: "Twin" }, ADMIN), /already registered/);
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "other", name: "Mail", scopes: {}, confirmUpdate: "CONFIRM UPDATE MCP " + RESOURCE }, ADMIN), /another application/);
+  assert.ok(t.rows("SELECT target FROM nathan_security_audit WHERE action='mcp_resource_register' AND outcome='rejected'").some(r => r.target === RESOURCE));
   await assert.rejects(registerMcpResource(t.env, { identifier: "http://mail.example.test/mcp", app: "mailroom", name: "Mail" }, ADMIN), /Invalid|MCP change rejected/);
 
   const listed = await listMcpResources(t.env);

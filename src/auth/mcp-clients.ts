@@ -19,6 +19,7 @@ import type { AuthEnv } from "./env";
 import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
 import { loadVerifiedRealm } from "./domain-realm";
+import { applyTokenOperation } from "./tokens";
 import {
   registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
   newClientSecret, newHandoffId, validHandoffId, hashClientSecret, HANDOFF_TTL_SECONDS,
@@ -357,4 +358,30 @@ export async function pickupHandoff(request: Request, env: AuthEnv) {
   // audit failure must not lose the (already deleted) handoff.
   await audit(env, "handoff_pickup", "mcp_secret_handoff", row.client_id + " issued_by=" + row.created_by + " ip=" + ip.slice(0, 64), "picked_up").catch(() => {});
   return new Response(JSON.stringify({ sealed: row.sealed, clientId: row.client_id, keyThumbprint: row.key_thumbprint }), { status: 200, headers });
+}
+
+/**
+ * A confidential client-credentials (machine) client for one registered token audience, created by
+ * Studio's own machine.create operation as the administrator's session. The secret is never
+ * returned: it is sealed to the caller's one-time key and parked for one pickup at /mcp/handoff.
+ */
+export async function createMachineClient(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  await importSealKey(args.sealTo);
+  const name = typeof args.name === "string" ? args.name.trim() : "";
+  return asAdminSession(env, auth, principal, async headers => {
+    const made: any = await applyTokenOperation(auth, env, headers,
+      { op: "machine.create", name, audience: args.audience, kind: "machine", confirm: "CONFIRM MACHINE CLIENT " + name }, principal.actor);
+    const clientId = made?.client_id, secret = made?.client_secret;
+    if (typeof clientId !== "string" || typeof secret !== "string") throw Error("Client creation failed");
+    const handoff = await prepareHandoff(env, args.sealTo, principal.actor, clientId, "machine:" + String(args.audience), secret);
+    await env.DB.batch([...handoff.statements, auditRow(env, principal.actor, "machine_client_handoff", clientId, "succeeded")]);
+    return { clientId, name, audience: args.audience, principalKind: "machine", tokenRequest: made.tokenRequest, handoff: handoff.handoff,
+      note: "The secret is sealed to sealTo for one pickup at handoff.pickup; it is not shown again." };
+  });
+}
+
+/** Registers a token audience (Studio's audience.register) as the administrator's session. */
+export async function registerTokenAudience(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  return asAdminSession(env, auth, principal, headers =>
+    applyTokenOperation(auth, env, headers, { op: "audience.register", identifier: args.identifier, app: args.app }, principal.actor));
 }

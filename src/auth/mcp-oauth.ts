@@ -878,6 +878,8 @@ export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) 
   const audience = await env.DB.prepare("SELECT app_id FROM nathan_token_audiences WHERE identifier=? LIMIT 1").bind(identifier).first<{ app_id: string | null }>();
   const mcp = await loadResource(env, identifier);
   if (audience && !mcp) throw Error("Invalid resource: it is already a token audience; use another identifier");
+  // The admin MCP never moves a resource to another application (that ends its connections).
+  if (body.keepOwner === true && mcp && mcp.app_id !== body.app) throw Error("Invalid resource: it belongs to another application; move it in Identity Studio");
   const permissionKeys = ((await env.DB.prepare("SELECT key FROM nathan_rbac_permissions WHERE app_id=? LIMIT 500").bind(body.app).all<{ key: string }>()).results ?? []).map(p => p.key);
   const config = validateResourceConfig({ name: body.name, full: body.full, aliases: body.aliases, scopes: body.scopes }, permissionKeys);
   await env.DB.batch([
