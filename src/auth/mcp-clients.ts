@@ -373,8 +373,24 @@ export async function createMachineClient(env: AuthEnv, auth: any, principal: Mc
       { op: "machine.create", name, audience: args.audience, kind: "machine", confirm: "CONFIRM MACHINE CLIENT " + name }, principal.actor);
     const clientId = made?.client_id, secret = made?.client_secret;
     if (typeof clientId !== "string" || typeof secret !== "string") throw Error("Client creation failed");
-    const handoff = await prepareHandoff(env, args.sealTo, principal.actor, clientId, "machine:" + String(args.audience), secret);
-    await env.DB.batch([...handoff.statements, auditRow(env, principal.actor, "machine_client_handoff", clientId, "succeeded")]);
+    let handoff;
+    try {
+      handoff = await prepareHandoff(env, args.sealTo, principal.actor, clientId, "machine:" + String(args.audience), secret);
+      await env.DB.batch([...handoff.statements, auditRow(env, principal.actor, "machine_client_handoff", clientId, "succeeded")]);
+    } catch {
+      // Nobody can hold the secret of a client whose handoff failed: remove it rather than leave a live credential.
+      try {
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM "oauthClientResource" WHERE "clientId"=?').bind(clientId),
+          env.DB.prepare('DELETE FROM "oauthClient" WHERE "clientId"=?').bind(clientId),
+          auditRow(env, principal.actor, "machine_client_handoff", clientId, "failed_removed")
+        ]);
+      } catch {
+        await env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(clientId).run().catch(() => {});
+        await audit(env, principal.actor, "machine_client_handoff", clientId, "orphaned").catch(() => {});
+      }
+      throw Error("Secret delivery failed; the client was removed");
+    }
     return { clientId, name, audience: args.audience, principalKind: "machine", tokenRequest: made.tokenRequest, handoff: handoff.handoff,
       note: "The secret is sealed to sealTo for one pickup at handoff.pickup; it is not shown again." };
   });
@@ -383,5 +399,5 @@ export async function createMachineClient(env: AuthEnv, auth: any, principal: Mc
 /** Registers a token audience (Studio's audience.register) as the administrator's session. */
 export async function registerTokenAudience(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
   return asAdminSession(env, auth, principal, headers =>
-    applyTokenOperation(auth, env, headers, { op: "audience.register", identifier: args.identifier, app: args.app }, principal.actor));
+    applyTokenOperation(auth, env, headers, { op: "audience.register", identifier: args.identifier, app: args.app, keepOwner: true }, principal.actor));
 }

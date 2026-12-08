@@ -102,8 +102,8 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_role_revoke\` (`grantId` from \`nathan_app_access_get\`) | \`CONFIRM REVOKE GRANT <grantId>\` |
   | \`nathan_mcp_resource_register\` (`identifier`, `app`, `name`, optional `scopes`, `aliases`, `full`; replacing an existing catalog also needs `confirmUpdate` \`CONFIRM UPDATE MCP <identifier>\` and returns the previous one) | \`CONFIRM REGISTER MCP <identifier>\` |
   | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
-  | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier>\` |
-  | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name>\` |
+  | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\` |
+  | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name> FOR <audience>\` |
 
   These are narrower than Studio: \`nathan_app_register\` never changes an existing application's hostname, any-signed-in access is Studio-only, an identifier whose trailing-slash twin is registered is refused, remote MCP servers and audiences are never moved to another application, and removing a server or revoking a user's MCP connection stays in Studio.
 

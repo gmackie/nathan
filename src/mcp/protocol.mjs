@@ -160,12 +160,12 @@ export const WRITE_TOOLS = Object.freeze([
       required:["identifier","enabled","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_token_audience_register",title:"Register a token audience",
-    description:"Register an exact HTTPS token audience for one application, for machine clients and API tokens (not a remote MCP server). Tokens for it last at most 900 s with Nathan's fixed scopes. An audience that belongs to another application, or whose trailing-slash twin is registered, is refused. confirm must be \"CONFIRM REGISTER AUDIENCE <identifier>\".",
+    description:"Register an exact HTTPS token audience for one application, for machine clients and API tokens (not a remote MCP server). Tokens for it last at most 900 s with Nathan's fixed scopes. An audience that belongs to another application, or whose trailing-slash twin is registered, is refused. confirm must be \"CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\".",
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},confirm:{type:"string"}},
       required:["identifier","app","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name:"nathan_machine_client_create",title:"Create a machine client",
-    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name>\".",
+    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name> FOR <audience>\".",
     inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},audience:{type:"string",maxLength:512},sealTo:{type:"object"},confirm:{type:"string"}},
       required:["name","audience","sealTo","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,readOnlyHint:false} }
@@ -194,8 +194,8 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_role_grant")return "CONFIRM GRANT "+String(input.app)+"/"+String(input.role)+" "+(input.principalType==="group"?String(input.group):email);
   if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
   if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
-  if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier);
-  if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim();
+  if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
+  if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
   if(name==="nathan_mcp_resource_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE":"DISABLE")+" MCP "+String(input.identifier);
   return "";
 }

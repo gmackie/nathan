@@ -202,13 +202,13 @@ test("a machine client for a registered audience: secret only in the sealed hand
   const AUD = "https://mail.example.test/v1";
   const app = await call("nathan_app_register", { id: "mailroom", hostname: "mail.example.test", confirm: "CONFIRM REGISTER APP mailroom" });
   assert.ok(!app.isError, app.text);
-  const audience = await call("nathan_token_audience_register", { identifier: AUD, app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD });
+  const audience = await call("nathan_token_audience_register", { identifier: AUD, app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD + " FOR mailroom" });
   assert.ok(!audience.isError, audience.text);
-  const twin = await call("nathan_token_audience_register", { identifier: AUD + "/", app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD + "/" });
+  const twin = await call("nathan_token_audience_register", { identifier: AUD + "/", app: "mailroom", confirm: "CONFIRM REGISTER AUDIENCE " + AUD + "/ FOR mailroom" });
   assert.ok(twin.isError);
 
   const key = await makeKey({ keyDir });
-  const made = await call("nathan_machine_client_create", { name: "Codes reader", audience: AUD, sealTo: key.sealTo, confirm: "CONFIRM MACHINE CLIENT Codes reader" });
+  const made = await call("nathan_machine_client_create", { name: "Codes reader", audience: AUD, sealTo: key.sealTo, confirm: "CONFIRM MACHINE CLIENT Codes reader FOR " + AUD });
   assert.ok(!made.isError, made.text);
   assert.equal(made.value.principalKind, "machine");
   assert.ok(!/client_secret/.test(made.raw), "no secret in the tool result");

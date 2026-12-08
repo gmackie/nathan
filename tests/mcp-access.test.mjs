@@ -13,6 +13,8 @@ import { READ_TOOLS, WRITE_TOOLS, requiredConfirm, isWriteTool } from "../src/mc
 const { registerApp, syncAppRbac, grantRole, revokeRole, readAppAccess, registerMcpResource, setMcpResourceEnabled, listMcpResources } =
   await import("../src/auth/mcp-access.ts");
 
+const { applyMcpOperation } = await import("../src/auth/mcp-oauth.ts");
+const { validateAudience } = await import("../src/shared/token-claims.mjs");
 const ORIGIN = "https://id.example.test";
 const ADMIN = "u-admin";
 const RESOURCE = "https://mail.example.test/mcp";
@@ -57,8 +59,8 @@ test("tool catalog: reads are read-only, writes need an exact confirmation and v
   assert.equal(requiredConfirm("nathan_role_grant", { app: "mailroom", role: "owner", principalType: "group", group: "ops" }),
     "CONFIRM GRANT mailroom/owner ops");
   assert.equal(requiredConfirm("nathan_role_revoke", { grantId: "g1" }), "CONFIRM REVOKE GRANT g1");
-  assert.equal(requiredConfirm("nathan_token_audience_register", { identifier: RESOURCE }), "CONFIRM REGISTER AUDIENCE " + RESOURCE);
-  assert.equal(requiredConfirm("nathan_machine_client_create", { name: " Codes reader " }), "CONFIRM MACHINE CLIENT Codes reader");
+  assert.equal(requiredConfirm("nathan_token_audience_register", { identifier: RESOURCE, app: "mailroom" }), "CONFIRM REGISTER AUDIENCE " + RESOURCE + " FOR mailroom");
+  assert.equal(requiredConfirm("nathan_machine_client_create", { name: " Codes reader ", audience: RESOURCE }), "CONFIRM MACHINE CLIENT Codes reader FOR " + RESOURCE);
   assert.equal(WRITE_TOOLS.find(t => t.name === "nathan_app_rbac_sync").inputSchema.properties.confirmAnySignedIn, undefined);
   assert.equal(requiredConfirm("nathan_mcp_resource_register", { identifier: RESOURCE }), "CONFIRM REGISTER MCP " + RESOURCE);
   assert.equal(requiredConfirm("nathan_mcp_resource_set_enabled", { identifier: RESOURCE, enabled: false }), "CONFIRM DISABLE MCP " + RESOURCE);
@@ -166,4 +168,25 @@ test("remote MCP register validates the catalog against the app's permissions an
   await setMcpResourceEnabled(t.env, { identifier: RESOURCE, enabled: false }, ADMIN);
   assert.equal((await listMcpResources(t.env)).resources[0].enabled, false);
   assert.ok(t.rows("SELECT action FROM nathan_security_audit WHERE action='mcp_resource_register'").length >= 1);
+});
+
+test("the resource service itself refuses a move or an unexpected update under a race", async () => {
+  const t = setup();
+  for (const id of ["mailroom", "other"]) {
+    await registerApp(t.env, { id, hostname: id + ".example.test" }, ADMIN);
+    await syncAppRbac(t.env, { app: id, manifest: MANIFEST }, ADMIN);
+  }
+  await registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail", scopes: CATALOG }, ADMIN);
+  // As if another writer registered it between the MCP layer's read and the service's write.
+  await assert.rejects(applyMcpOperation(t.env, { op: "resource.register", identifier: RESOURCE, app: "other", name: "Taken", keepOwner: true }, ADMIN), /another application|changed while/);
+  await assert.rejects(applyMcpOperation(t.env, { op: "resource.register", identifier: RESOURCE, app: "mailroom", name: "Taken", expectNew: true }, ADMIN), /changed while/);
+  const row = t.rows("SELECT app_id, name FROM nathan_mcp_resources WHERE identifier=?", RESOURCE)[0];
+  assert.deepEqual(row, { app_id: "mailroom", name: "Mail" });
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_mcp_scopes WHERE resource=?", RESOURCE)[0].n, 3);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_security_audit WHERE outcome IS NULL")[0].n, 0);
+});
+
+test("reserved issuer paths are refused with or without a trailing slash", () => {
+  for (const path of ["/mcp", "/mcp/", "/directory", "/directory/"])
+    assert.throws(() => validateAudience(ORIGIN + path, ORIGIN), /reserved/);
 });

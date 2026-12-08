@@ -111,7 +111,7 @@ export async function registerMcpResource(env: AuthEnv, args: Record<string, any
     return refuse(env, actor, "mcp_resource_register", String(args.identifier),
       "This MCP server exists; replacing its catalog also needs confirmUpdate \"CONFIRM UPDATE MCP " + String(args.identifier) + "\"");
   // keepOwner: the service refuses a change of application itself, closing the gap after this check.
-  const result = await mcp(env, { op: "resource.register", identifier: args.identifier, app: args.app, keepOwner: true,
+  const result = await mcp(env, { op: "resource.register", identifier: args.identifier, app: args.app, keepOwner: true, expectNew: !before,
     ...(args.name !== undefined ? { name: args.name } : {}), ...(args.full !== undefined ? { full: args.full } : {}),
     ...(args.aliases !== undefined ? { aliases: args.aliases } : {}), ...(args.scopes !== undefined ? { scopes: args.scopes } : {}) }, actor);
   return before ? { ...result, updated: true, previous: { name: before.name, full: before.full, aliases: before.aliases, scopes: before.scopes } } : { ...result, created: true };
