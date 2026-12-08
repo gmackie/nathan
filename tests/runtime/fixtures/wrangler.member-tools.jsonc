@@ -1,0 +1,9 @@
+{
+  // Test-only bundle of the member MCP tools behind a fixture Worker (member-tools-worker.ts). Never deployed.
+  "name": "nathan-test-member-tools",
+  "main": "member-tools-worker.ts",
+  "compatibility_date": "2026-10-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false
+}
