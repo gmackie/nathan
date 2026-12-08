@@ -127,8 +127,56 @@ function toolInput(env:AuthEnv,name:string,args:unknown):Record<string,any>{
   if(!checked.success)throw new McpReadError("Tool arguments do not match its advertised schema");
   return checked.data as Record<string,any>;
 }
+/**
+ * The per-tool switch an administrator sets in Identity Studio (migration 0055). A row switches a
+ * tool off; there is no row that switches one on, so the switch only ever subtracts from what the
+ * deployment allows (NATHAN_MCP_WRITE_ENABLED, NATHAN_MCP_TASKS_ENABLED, NATHAN_MCP_EVENTS_ENABLED).
+ * If it cannot be read, the caller fails: an unreadable switch never counts as "on".
+ */
+async function switchedOffTools(env:AuthEnv):Promise<Set<string>>{
+  const rows=await env.DB.prepare("SELECT name FROM nathan_mcp_admin_tool_settings WHERE off=1 LIMIT 500").all<{name:string}>();
+  return new Set((rows.results??[]).map(row=>row.name));
+}
+/** Every tool this server implements, including optional ones the deployment has disabled. */
+const implementedTools=(env:AuthEnv)=>[...READ_TOOLS,...WRITE_TOOLS,...workTools({...env,NATHAN_MCP_TASKS_ENABLED:"true"})];
+export const adminToolConfirmations={
+  off:(name:string)=>"CONFIRM SWITCH OFF MCP TOOL "+name,
+  restore:(name:string)=>"CONFIRM RESTORE MCP TOOL "+name
+};
+export const ADMIN_TOOL_OPERATIONS=["tool.off","tool.restore"] as const;
+/**
+ * Identity Studio: switch one admin MCP tool off, or remove that switch. Removing it returns the
+ * tool to what the deployment allows and nothing more. The caller (the Studio API router) has
+ * verified an enrolled, stepped-up administrator and same-origin JSON. Every outcome is audited.
+ */
+export async function applyAdminToolSwitch(env:AuthEnv,body:any,actor:string){
+  const op=body?.op, name=typeof body?.name==="string"?body.name:"";
+  const target=name.replace(/[\x00-\x1f\x7f]/g,"").slice(0,128)||"-";
+  const refuse=async(message:string):Promise<never>=>{
+    await audit(env,actor,op==="tool.off"?"mcp_admin_tool_off":op==="tool.restore"?"mcp_admin_tool_restore":"mcp_admin_tool_unknown",target,"rejected").catch(()=>{});
+    throw Error(message);
+  };
+  if(!ADMIN_TOOL_OPERATIONS.includes(op))return refuse("Unknown admin MCP tool operation");
+  if(!implementedTools(env).some(tool=>tool.name===name))return refuse("Unknown tool");
+  const off=op==="tool.off";
+  if(body.confirm!==(off?adminToolConfirmations.off(name):adminToolConfirmations.restore(name)))return refuse("Explicit confirmation required");
+  const action=off?"mcp_admin_tool_off":"mcp_admin_tool_restore";
+  try{
+    await env.DB.batch([
+      off?env.DB.prepare("INSERT INTO nathan_mcp_admin_tool_settings(name,off,updated_by) VALUES (?,1,?) "+
+          "ON CONFLICT(name) DO UPDATE SET updated_by=excluded.updated_by,updated_at=unixepoch()").bind(name,actor)
+        :env.DB.prepare("DELETE FROM nathan_mcp_admin_tool_settings WHERE name=?").bind(name),
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)").bind(crypto.randomUUID(),actor,action,name,"succeeded")
+    ]);
+  }catch(error){await audit(env,actor,action,name,"failed").catch(()=>{});throw error;}
+  const deploymentAllows=isWriteTool(name)?env.NATHAN_MCP_WRITE_ENABLED==="true":name!=="nathan_approval_watch"||env.NATHAN_MCP_TASKS_ENABLED==="true";
+  return {name,switchedOff:off,deploymentAllows,
+    note:off?"The tool is no longer listed and refuses calls":deploymentAllows
+      ?"The tool is back to what the deployment allows":"The deployment still disables this tool; Identity Studio cannot enable it"};
+}
 async function listTools(env:AuthEnv,principal:McpContext,clientCapabilities:unknown={}){
-  return decorateUiTools([...READ_TOOLS,...(await canWriteMcp(env,principal)?WRITE_TOOLS:[]),...workTools(env)],clientCapabilities);
+  const off=await switchedOffTools(env);
+  return decorateUiTools([...READ_TOOLS,...(await canWriteMcp(env,principal)?WRITE_TOOLS:[]),...workTools(env)].filter(tool=>!off.has(tool.name)),clientCapabilities);
 }
 
 /** Truthful caller-specific inventory for Studio and nathan://server; no credential or session details. */
@@ -136,7 +184,11 @@ export async function mcpServerInventory(env:AuthEnv,context:McpContext,source:"
   // Verified Studio ingress does not make issuer-host MCP available in shared Access mode.
   const available=env.NATHAN_ADMIN_ORIGIN===undefined&&mayUseAdminSurface(env),writes=available&&await canWriteMcp(env,context);
   // Inventory includes implemented but disabled observation work; tools/list remains flag-gated.
-  const all=[...READ_TOOLS,...WRITE_TOOLS,...workTools({...env,NATHAN_MCP_TASKS_ENABLED:"true"})];
+  const all=implementedTools(env),off=await switchedOffTools(env);
+  // The deployment is the ceiling: its reason is reported first, and the Studio switch only subtracts.
+  const deploymentReason=(name:string)=>!available?"Issuer MCP is unavailable in shared Cloudflare Access mode"
+    :name==="nathan_approval_watch"&&env.NATHAN_MCP_TASKS_ENABLED!=="true"?"Optional observation tasks are disabled by the operator"
+    :isWriteTool(name)&&!writes?"Requires enabled MCP writes, nathan:admin and a live administrator session":null;
   return {
     serverInfo:SERVER_INFO,endpoint:resource(env),protocolVersions:[MCP_VERSION,...STANDARD_MCP_VERSIONS],
     transport:{type:"streamable-http",stateless:true,json:true,sse:false},
@@ -145,10 +197,15 @@ export async function mcpServerInventory(env:AuthEnv,context:McpContext,source:"
       ...(source==="browser"?{note:"This read-only Studio view has no delegated OAuth write scope. A connected MCP client needs its own authorized token."}:{}),
       humanApproval:"Nathan browser with current authorization and recent passkey verification"},
     capabilities:available?capabilities(env):{},
-    tools:all.map(tool=>({...tool,available:available&&(!isWriteTool(tool.name)||writes)&&(tool.name!=="nathan_approval_watch"||env.NATHAN_MCP_TASKS_ENABLED==="true"),
-      ...(!available?{unavailableReason:"Issuer MCP is unavailable in shared Cloudflare Access mode"}
-        :tool.name==="nathan_approval_watch"&&env.NATHAN_MCP_TASKS_ENABLED!=="true"?{unavailableReason:"Optional observation tasks are disabled by the operator"}
-        :isWriteTool(tool.name)&&!writes?{unavailableReason:"Requires enabled MCP writes, nathan:admin and a live administrator session"}:{})})),
+    tools:all.map(tool=>{
+      const reason=deploymentReason(tool.name),switchedOff=off.has(tool.name);
+      return {...tool,available:reason===null&&!switchedOff,switchedOff,
+        ...(reason!==null?{unavailableReason:reason}:switchedOff?{unavailableReason:"Switched off in Identity Studio"}:{})};
+    }),
+    // What Identity Studio can and cannot change about this server's tools.
+    toolSwitches:{settable:"off-only",switchedOff:[...off].filter(name=>all.some(tool=>tool.name===name)).sort(),
+      deployment:{writes:env.NATHAN_MCP_WRITE_ENABLED==="true",tasks:env.NATHAN_MCP_TASKS_ENABLED==="true",events:env.NATHAN_MCP_EVENTS_ENABLED==="true"},
+      note:"Identity Studio can switch a tool off. Writes, tasks and events are deployment settings and are never enabled from Studio."},
     resources:[...MCP_RESOURCES,...extraResourceDescriptors()],resourceTemplates:[...MCP_RESOURCE_TEMPLATES],prompts:[...MCP_PROMPTS],
     extensions:[
       {id:"io.modelcontextprotocol/ui",enabled:available,requiresClientCapability:true},
@@ -194,6 +251,11 @@ async function dispatchMcp(method:string,params:any,env:AuthEnv,auth:any,princip
   }
   if(method==="tools/call"){
     if(!knownTool(env,input.name))throw new McpReadError("Unknown tool");
+    // Refused before any argument is read or any work starts (migration 0055).
+    if((await switchedOffTools(env)).has(input.name)){
+      if(isWriteTool(input.name))await audit(env,principal.actor,"mcp_write",input.name,"refused_switched_off").catch(()=>{});
+      throw new McpReadError("Tool switched off in Identity Studio");
+    }
     if(input.arguments!==undefined&&(!input.arguments||typeof input.arguments!=="object"||Array.isArray(input.arguments)))
       throw new McpReadError("Tool arguments must be an object");
     return callTool(input.name,input.arguments,params,env,auth,principal,negotiation);

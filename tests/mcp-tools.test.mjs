@@ -202,13 +202,14 @@ test("an import adds missing tools and only tightens the ones it created", () =>
   assert.equal(syncRelaxes(relaxed.ops), true);
   assert.deepEqual(relaxed.differences.map(d => d.name), ["notes_export", "notes_export"], "a tool taken over in Studio is never changed");
 
-  // The manifest adds a requirement and switches a tool off: both tighten, so both apply.
+  // The manifest adds a requirement: that tightens, so it applies. Its switch does not: once a tool
+  // exists, switching it off is Studio's decision.
   const tighter = planToolSync(imported, validateToolManifest({ ...MANIFEST,
     notes_list: { title: "List notes", effect: "read", scopes: ["notes:read", "notes:write"] },
     notes_write: { ...MANIFEST.notes_write, enabled: false } }), SCOPES);
   assert.deepEqual(tighter.ops.map(o => [o.name, o.scopes, o.enabled, o.changes]), [
-    ["notes_list", ["notes:read", "notes:write"], true, ["scope+notes:write"]],
-    ["notes_write", ["notes:write"], false, ["off"]]]);
+    ["notes_list", ["notes:read", "notes:write"], true, ["scope+notes:write"]]]);
+  assert.deepEqual(tighter.differences.map(d => [d.name, d.field, d.catalog, d.manifest]), [["notes_write", "enabled", true, false]]);
   assert.equal(syncRelaxes(tighter.ops), false);
 });
 

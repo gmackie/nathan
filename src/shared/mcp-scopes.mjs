@@ -336,3 +336,32 @@ export function parseRegistration(body, knownScopes) {
   }
   return out;
 }
+
+/**
+ * Where an MCP server lives and what it must serve, for Identity Studio. An application's MCP
+ * server is at `<application root>/mcp`; Nathan is its authorization server and is not in the
+ * request path. The protected-resource metadata URL is the one the SDK serves (src/sdk/mcp.mjs).
+ * @param {string} identifier the exact endpoint URL (the MCP resource) @param {string} issuerOrigin Nathan's origin
+ */
+export function mcpServerAddress(identifier, issuerOrigin) {
+  const url = new URL(identifier);
+  const path = url.pathname.replace(/\/$/, "");
+  const conventional = path === "/mcp" || path.endsWith("/mcp");
+  const wellKnown = url.origin + "/.well-known/oauth-protected-resource";
+  return {
+    endpoint: identifier,
+    origin: url.origin,
+    /** The endpoint without its trailing `/mcp`; the origin when the endpoint is somewhere else. */
+    applicationRoot: conventional ? url.origin + path.slice(0, -"/mcp".length) : url.origin,
+    /** Whether the endpoint is `<application root>/mcp`. */
+    conventional,
+    protectedResourceMetadataUrl: wellKnown + path,
+    /** Every URL the application answers the metadata on (RFC 9728: the path-specific one and the root one). */
+    protectedResourceMetadataUrls: path ? [wellKnown + path, wellKnown] : [wellKnown],
+    protectedResourceMetadata: { resource: identifier, authorization_servers: [issuerOrigin + "/mcp-oauth"] },
+    authorizationServer: issuerOrigin + "/mcp-oauth",
+    authorizationServerMetadataUrl: issuerOrigin + "/.well-known/oauth-authorization-server/mcp-oauth",
+    tokenIssuer: issuerOrigin + "/api/auth",
+    jwksUri: issuerOrigin + "/api/auth/jwks"
+  };
+}

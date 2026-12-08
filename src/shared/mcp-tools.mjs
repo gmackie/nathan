@@ -281,11 +281,13 @@ export function validateToolManifest(value) {
 
 /**
  * Plans a manifest import. Identity Studio stays the source of truth:
- * - a tool that is missing from the catalog is added as declared;
+ * - a tool that is missing from the catalog is added as declared (the manifest's `enabled` is the
+ *   state it starts in);
  * - a tool the import created (source `manifest`) gets the manifest's title, description and
- *   effect, gains required scopes the manifest adds, and is switched off when the manifest says so;
- * - a required scope is removed only with `removeScopes`, a tool is switched on only with `enable`,
- *   and a tool the manifest no longer lists is deleted only with `prune` (import-created tools only);
+ *   effect, and gains required scopes the manifest adds;
+ * - a required scope is removed only with `removeScopes`, a tool that is off is switched on only
+ *   with `enable`, and a tool the manifest no longer lists is deleted only with `prune`
+ *   (import-created tools only). An import never switches a tool off: that switch is Studio's;
  * - a tool created or taken over in Studio is never changed.
  * Everything the import leaves alone is listed in `differences`.
  * @param {StoredTool[]} current @param {ManifestTool[]} manifest @param {Iterable<string>} catalogScopes
@@ -328,7 +330,8 @@ export function planToolSync(current, manifest, catalogScopes, { prune = false, 
         reason: "the catalog requires " + extra.join(", ") + "; a required scope is removed only with --remove-scopes" });
     }
     let enabled = tool.enabled;
-    if (want.enabled === false && tool.enabled) { enabled = false; changes.push("off"); }
+    if (want.enabled === false && tool.enabled)
+      differences.push({ name: tool.name, field: "enabled", catalog: true, manifest: false, reason: "switched on in Identity Studio; the manifest's switch applies only when a tool is created" });
     else if (want.enabled !== false && !tool.enabled) {
       if (enable) { enabled = true; changes.push("on"); }
       else differences.push({ name: tool.name, field: "enabled", catalog: false, manifest: true, reason: "switched off; a tool is switched on only with --enable" });
@@ -383,8 +386,7 @@ export function toolSyncStatements(identifier, ops, current, actor) {
       counts.updated++;
       // The switch is written only when the plan changes it, so a tool switched off in Studio after
       // the plan was made is never switched back on by an update that did not ask for it.
-      const changes = op.changes ?? [];
-      const enabled = changes.includes("on") ? ",enabled=1" : changes.includes("off") ? ",enabled=0" : "";
+      const enabled = (op.changes ?? []).includes("on") ? ",enabled=1" : "";
       statements.push({
         sql: "UPDATE nathan_mcp_tools SET title=?,description=?,effect=?,scopes=?" + enabled + ",updated_at=unixepoch() " +
           "WHERE resource=? AND name=? AND source='manifest' AND scopes=?",
