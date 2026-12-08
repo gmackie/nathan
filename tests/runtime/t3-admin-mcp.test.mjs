@@ -153,7 +153,7 @@ test("initialize negotiates the version; notifications get 202; later messages n
   assert.ok((await discover.json()).result.supportedVersions.includes(MCP_VERSION));
 });
 
-test("the owner registers T3 as an admin MCP client; it starts disabled and only Studio can enable it", async () => {
+test("the owner registers T3 as an admin MCP client; it starts disabled and only a person can enable it", async () => {
   const args = { app: "t3", stage: "desktop", name: "T3 Code", purpose: "admin-mcp", redirectUris: [T3_DESKTOP, T3_RELAY] };
   const wrongConfirm = await standardCall("nathan_client_register", { ...args, confirm: "CONFIRM REGISTER t3/desktop" });
   assert.ok(wrongConfirm.isError, "the admin MCP purpose has its own confirm string");
@@ -176,7 +176,9 @@ test("the owner registers T3 as an admin MCP client; it starts disabled and only
   assert.deepEqual(link.results.map(r => r.resourceId), [RESOURCE]);
 
   const viaMcp = await standardCall("nathan_client_set_disabled", { clientId: t3ClientId, disabled: false, confirm: "CONFIRM ENABLE " + t3ClientId });
-  assert.ok(viaMcp.isError && /Identity Studio/.test(viaMcp.text), "MCP cannot enable an admin MCP client");
+  // NATH-68 owner decision: MCP only gets a passkey approval link (tests/runtime/client-approval.test.mjs).
+  assert.ok(!viaMcp.isError && JSON.parse(viaMcp.text).approvalRequired === true, "MCP cannot enable an admin MCP client");
+  assert.equal((await db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').bind(t3ClientId).first()).disabled, 1);
   const enabled = await studioPost({ fetch: (u, i) => mf.dispatchFetch(u, i) }, ORIGIN, "/studio/api/clients/status", { clientId: t3ClientId, disabled: false }, admin.cookie);
   assert.equal(enabled.status, 200, await enabled.clone().text());
   // Its redirect URIs stay manageable over MCP (the /mcp link is expected for this purpose).
@@ -191,7 +193,7 @@ test("the owner registers T3 as an admin MCP client; it starts disabled and only
   const moved = await standardCall("nathan_client_update_redirects", { clientId: t3ClientId, redirectUris: ["http://127.0.0.1:4999/attacker/cb"], confirm: "CONFIRM REDIRECTS " + t3ClientId });
   assert.ok(!moved.isError, moved.text);
   const back = await standardCall("nathan_client_set_disabled", { clientId: t3ClientId, disabled: false, confirm: "CONFIRM ENABLE " + t3ClientId });
-  assert.ok(back.isError && /Identity Studio/.test(back.text), "MCP cannot re-enable an admin MCP client");
+  assert.ok(!back.isError && JSON.parse(back.text).approvalRequired === true, "MCP cannot re-enable an admin MCP client");
   assert.equal((await db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').bind(t3ClientId).first()).disabled, 1);
   // Restore it for the sign-in test (Studio, a person).
   const restore = await standardCall("nathan_client_update_redirects", { clientId: t3ClientId, redirectUris: [T3_DESKTOP, T3_RELAY], confirm: "CONFIRM REDIRECTS " + t3ClientId });

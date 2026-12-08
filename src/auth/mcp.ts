@@ -10,7 +10,9 @@ import { callMcpReadTool, readCatalog, readMcpResource, getMcpPrompt, completeMc
   MCP_RESOURCES, MCP_RESOURCE_TEMPLATES, MCP_PROMPTS } from "./mcp-read-model";
 import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWorkNegotiation } from "./mcp-work";
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
-import { registerClient, updateRedirects, rotateSecret, deleteClient } from "./mcp-clients";
+import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient } from "./mcp-clients";
+import { readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
+import { clientApprovalStatus } from "./client-approval";
 import { applyGroupOperation, groupDetail, listGenerators, listGroups, previewRule } from "./groups/service";
 import { MCP_VERSION, STANDARD_MCP_VERSIONS, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, decodeStandardRequest, McpProtocolError, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
@@ -71,6 +73,9 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
   if(name==="nathan_sso_list")return {providers:await listSso(env)};
   if(name==="nathan_scim_list")return {connections:await listScimConnections(env)};
   if(name==="nathan_audit_recent")return {events:await recentAudit(env)};
+  if(name==="nathan_app_access_get")return readAppAccess(env,args);
+  if(name==="nathan_mcp_resources_list")return listMcpResources(env);
+  if(name==="nathan_client_approval_status")return clientApprovalStatus(env,args.clientId);
   // NATH-65: the MCP principal is a stepped-up Nathan administrator (authenticatedPrincipal).
   const admin={userId:principal.actor,admin:true};
   if(name==="nathan_groups_list")return listGroups(env,admin,{search:args.search,kind:args.kind,attention:args.attention===true});
@@ -86,13 +91,22 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     }
     if(name==="nathan_client_set_disabled"){
       if(typeof args.disabled!=="boolean")throw Error("Invalid disabled flag");
-      return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor);
+      return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor,principal.clientId);
     }
     // NATH-57: client registration with sealed secret delivery (./mcp-clients.ts).
     if(name==="nathan_client_register")return registerClient(env,auth,principal,args);
     if(name==="nathan_client_update_redirects")return updateRedirects(env,principal,args);
     if(name==="nathan_client_rotate_secret")return rotateSecret(env,principal,args);
     if(name==="nathan_client_delete")return deleteClient(env,principal,args);
+    // App access as code (./mcp-access.ts): Studio's services and request schemas.
+    if(name==="nathan_app_register")return registerApp(env,args,principal.actor);
+    if(name==="nathan_app_rbac_sync")return syncAppRbac(env,args,principal.actor);
+    if(name==="nathan_role_grant")return grantRole(env,args,principal.actor);
+    if(name==="nathan_role_revoke")return revokeRole(env,args,principal.actor);
+    if(name==="nathan_mcp_resource_register")return registerMcpResource(env,args,principal.actor);
+    if(name==="nathan_mcp_resource_set_enabled")return setMcpResourceEnabled(env,args,principal.actor);
+    if(name==="nathan_token_audience_register")return registerAudience(env,auth,principal,args);
+    if(name==="nathan_machine_client_create")return createMachineClient(env,auth,principal,args);
     // NATH-65: group writes go through the same service (and its audit) as Studio.
     const groupOp:Record<string,(a:any)=>any>={
       nathan_group_create:a=>({op:"group.create",id:a.id,name:a.name,description:a.description,kind:a.kind,rule:a.rule,owner:a.owner}),
@@ -167,7 +181,9 @@ async function callTool(name:string,rawArgs:unknown,params:any,env:AuthEnv,auth:
     const work=await dispatchMcpWork(env,principal,"tools/call",{...params,name,arguments:args},negotiation);
     if(work!==null)return work;
     const out=await executeTool(name,args,env,auth,principal);
-    if(isWriteTool(name))await audit(env,principal.actor,"mcp_write",name,"succeeded");
+    // NATH-68 review N3: asking to enable a Studio-only client only creates an approval request.
+    const approvalOnly=typeof out==="object"&&out!==null&&(out as {approvalRequired?:unknown}).approvalRequired===true;
+    if(isWriteTool(name))await audit(env,principal.actor,"mcp_write",name,approvalOnly?"approval_requested":"succeeded");
     return textContent(out);
   }catch(error){
     if(error instanceof McpWorkError)throw error;
