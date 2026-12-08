@@ -160,6 +160,44 @@ test("register, deliver, enable, rotate and delete through MCP without the secre
   assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first().then(r => r.n), 0);
 });
 
+test("app access as code through MCP: app, roles, grant and remote MCP server, each behind its confirmation", async () => {
+  const MAIL = "https://mail.example.test/mcp";
+  const { body } = await mcp("tools/list");
+  const names = body.result.tools.map(t => t.name);
+  for (const name of ["nathan_app_access_get", "nathan_mcp_resources_list", "nathan_app_register", "nathan_app_rbac_sync",
+    "nathan_role_grant", "nathan_role_revoke", "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled"])
+    assert.ok(names.includes(name), name);
+
+  const wrong = await call("nathan_app_register", { id: "mailroom", hostname: "mail.example.test", confirm: "CONFIRM REGISTER APP other" });
+  assert.ok(wrong.isError);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_applications WHERE id='mailroom'").first()).n, 0);
+  const app = await call("nathan_app_register", { id: "mailroom", hostname: "mail.example.test", confirm: "CONFIRM REGISTER APP mailroom" });
+  assert.equal(app.value.created, true, app.text);
+
+  const manifest = { permissions: { "mail:read": "Read mail", "mail:otp:read": "Read codes" },
+    roles: { owner: { description: "All", permissions: ["mail:read", "mail:otp:read"] } } };
+  const synced = await call("nathan_app_rbac_sync", { app: "mailroom", manifest, confirm: "CONFIRM RBAC SYNC mailroom" });
+  assert.ok(!synced.isError, synced.text);
+  const grant = await call("nathan_role_grant", { app: "mailroom", role: "owner", principalType: "user", email: "admin@example.test",
+    confirm: "CONFIRM GRANT mailroom/owner admin@example.test" });
+  assert.equal(grant.value.created, true, grant.text);
+
+  const server = await call("nathan_mcp_resource_register", { identifier: MAIL, app: "mailroom", name: "Mail",
+    scopes: { "mail:read": { label: "Read mail" }, "mail:otp:read": { label: "Read codes", sensitive: true, requires: ["mail:read"] } },
+    confirm: "CONFIRM REGISTER MCP " + MAIL });
+  assert.ok(!server.isError, server.text);
+  const listed = await call("nathan_mcp_resources_list", {});
+  assert.equal(listed.value.resources.find(r => r.identifier === MAIL)?.app, "mailroom");
+  const access = await call("nathan_app_access_get", { app: "mailroom" });
+  assert.equal(access.value.grants.length, 1);
+
+  const revoked = await call("nathan_role_revoke", { app: "mailroom", grantId: grant.value.id, confirm: "CONFIRM REVOKE GRANT " + grant.value.id });
+  assert.equal(revoked.value.revoked, true, revoked.text);
+  const audit = (await db.prepare("SELECT target FROM nathan_security_audit WHERE action='mcp_write' AND outcome='succeeded'").all()).results.map(r => r.target);
+  for (const name of ["nathan_app_register", "nathan_app_rbac_sync", "nathan_role_grant", "nathan_mcp_resource_register", "nathan_role_revoke"])
+    assert.ok(audit.includes(name), name);
+});
+
 test("an administrator token whose session has no recent step-up gets no MCP access at all", async () => {
   // A second session of the same administrator, with no passkey verification recorded for it.
   const plain = await insertSession(db, SECRET, "admin-1");

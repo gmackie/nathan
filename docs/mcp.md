@@ -64,6 +64,7 @@ Both dialects enforce the same Origin, bearer, current-client, administrator/ses
 - \`nathan_apps_list\`
 - \`nathan_sso_list\`
 - \`nathan_audit_recent\`
+- App access: \`nathan_app_access_get\` (one application's permissions, roles and grants), \`nathan_mcp_resources_list\` (remote MCP servers, their catalogs and live connections).
 - Groups (NATH-65, see [groups.md](groups.md)): \`nathan_groups_list\` (\`attention: true\` for groups that need action), \`nathan_group_get\`, \`nathan_group_preview\` (who a rule matches and whether a change would freeze), \`nathan_group_generators_list\`.
 
 ## Write tools
@@ -90,6 +91,19 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_group_delete\` | \`CONFIRM DELETE GROUP <group>\` |
 
   Emails in confirmations are lowercase. The MCP principal is a stepped-up administrator, so group tools act with administrator rights. Group owners who are not administrators use the \`/groups\` page.
+
+- App access as code: register an application, its permissions and roles, role grants and a remote MCP server, through the services, request schemas, limits and audit that Studio uses (`src/auth/mcp-access.ts`):
+
+  | Tool | Confirmation |
+  | --- | --- |
+  | \`nathan_app_register\` (`id`, `hostname`; starts disabled, approved access mode) | \`CONFIRM REGISTER APP <id>\` |
+  | \`nathan_app_rbac_sync\` (`manifest` as in Studio's Permissions and roles as code; `dryRun`; `prune` also needs `confirmPrune` \`CONFIRM PRUNE <app>\`; `accessMode: any_signed_in` also needs `confirmAnySignedIn` \`CONFIRM ANY SIGNED IN <app>\`) | \`CONFIRM RBAC SYNC <app>\` |
+  | \`nathan_role_grant\` (`principalType` user with `email`, or group with `group`) | \`CONFIRM GRANT <app>/<role> <email or group>\` |
+  | \`nathan_role_revoke\` (`grantId` from \`nathan_app_access_get\`) | \`CONFIRM REVOKE GRANT <grantId>\` |
+  | \`nathan_mcp_resource_register\` (`identifier`, `app`, `name`, optional `scopes`, `aliases`, `full`) | \`CONFIRM REGISTER MCP <identifier>\` |
+  | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
+
+  These are narrower than Studio: \`nathan_app_register\` never changes an existing application's hostname, a remote MCP server is never moved to another application, and removing a server or revoking a user's MCP connection stays in Studio.
 
 Every write checks current admin status, current session status, account role, the scope, and an explicit operation-specific confirmation. Successful and unsuccessful write attempts are recorded in \`nathan_security_audit\`.
 

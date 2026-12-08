@@ -1,0 +1,153 @@
+/**
+ * Admin MCP app-access tools (src/auth/mcp-access.ts): register an application, sync its
+ * permissions and roles as code, grant and revoke roles, and register a remote MCP server, through
+ * Studio's own services against every migration on node:sqlite.
+ */
+import "./fixtures/ts-modules.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { z } from "zod";
+import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
+import { READ_TOOLS, WRITE_TOOLS, requiredConfirm, isWriteTool } from "../src/mcp/protocol.mjs";
+
+const { registerApp, syncAppRbac, grantRole, revokeRole, readAppAccess, registerMcpResource, setMcpResourceEnabled, listMcpResources } =
+  await import("../src/auth/mcp-access.ts");
+
+const ORIGIN = "https://id.example.test";
+const ADMIN = "u-admin";
+const RESOURCE = "https://mail.example.test/mcp";
+const MANIFEST = {
+  permissions: { "mail:metadata": "List mail", "mail:read": "Read mail", "mail:otp:read": "Read codes" },
+  roles: { reader: { description: "Read", permissions: ["mail:metadata", "mail:read"] },
+    owner: { description: "All", permissions: ["mail:metadata", "mail:read", "mail:otp:read"] } }
+};
+const CATALOG = {
+  "mail:metadata": { label: "See mailboxes", group: "mail" },
+  "mail:read": { label: "Read mail", group: "mail", requires: ["mail:metadata"] },
+  "mail:otp:read": { label: "Read codes", group: "sensitive", sensitive: true, requires: ["mail:read"] }
+};
+
+function setup() {
+  const db = migratedDatabase();
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,0,0,\'admin\')')
+    .run(ADMIN, "Admin", "admin@example.test");
+  db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,0,0)')
+    .run("u-reader", "Reader", "reader@example.test");
+  const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN };
+  const rows = (sql, ...p) => db.prepare(sql).all(...p).map(r => ({ ...r }));
+  return { db, env, rows };
+}
+
+test("tool catalog: reads are read-only, writes need an exact confirmation and valid schemas", () => {
+  for (const name of ["nathan_app_access_get", "nathan_mcp_resources_list"]) {
+    assert.ok(READ_TOOLS.some(t => t.name === name && t.annotations.readOnlyHint), name);
+    assert.equal(isWriteTool(name), false);
+  }
+  for (const name of ["nathan_app_register", "nathan_app_rbac_sync", "nathan_role_grant", "nathan_role_revoke",
+    "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled"]) {
+    const tool = WRITE_TOOLS.find(t => t.name === name);
+    assert.ok(tool && isWriteTool(name), name);
+    assert.ok(tool.inputSchema.required.includes("confirm"), name);
+    assert.doesNotThrow(() => z.fromJSONSchema(tool.inputSchema), name);
+  }
+  assert.equal(requiredConfirm("nathan_app_register", { id: "mailroom" }), "CONFIRM REGISTER APP mailroom");
+  assert.equal(requiredConfirm("nathan_app_rbac_sync", { app: "mailroom" }), "CONFIRM RBAC SYNC mailroom");
+  assert.equal(requiredConfirm("nathan_role_grant", { app: "mailroom", role: "owner", principalType: "user", email: " Reader@Example.test " }),
+    "CONFIRM GRANT mailroom/owner reader@example.test");
+  assert.equal(requiredConfirm("nathan_role_grant", { app: "mailroom", role: "owner", principalType: "group", group: "ops" }),
+    "CONFIRM GRANT mailroom/owner ops");
+  assert.equal(requiredConfirm("nathan_role_revoke", { grantId: "g1" }), "CONFIRM REVOKE GRANT g1");
+  assert.equal(requiredConfirm("nathan_mcp_resource_register", { identifier: RESOURCE }), "CONFIRM REGISTER MCP " + RESOURCE);
+  assert.equal(requiredConfirm("nathan_mcp_resource_set_enabled", { identifier: RESOURCE, enabled: false }), "CONFIRM DISABLE MCP " + RESOURCE);
+  const total = READ_TOOLS.length + WRITE_TOOLS.length;
+  assert.equal(new Set([...READ_TOOLS, ...WRITE_TOOLS].map(t => t.name)).size, total);
+});
+
+test("app register creates a disabled app once and never repoints an existing hostname", async () => {
+  const t = setup();
+  const first = await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  assert.equal(first.created, true);
+  assert.equal(first.enabled, false);
+  assert.deepEqual(t.rows("SELECT enabled, access_mode AS mode FROM nathan_applications WHERE id='mailroom'"), [{ enabled: 0, mode: "approved" }]);
+  const again = await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  assert.equal(again.created, false);
+  await assert.rejects(registerApp(t.env, { id: "mailroom", hostname: "evil.example.test" }, ADMIN), /another hostname/);
+  assert.equal(t.rows("SELECT hostname FROM nathan_applications WHERE id='mailroom'")[0].hostname, "mail.example.test");
+  await assert.rejects(registerApp(t.env, { id: "Bad_Id", hostname: "x.example.test" }, ADMIN), /Invalid application id/);
+  await assert.rejects(registerApp(t.env, { id: "other", hostname: "https://x.example.test/" }, ADMIN), /Invalid hostname/);
+});
+
+test("rbac sync previews, applies, and keeps Studio's prune and any-signed-in confirmations", async () => {
+  const t = setup();
+  await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  const plan = await syncAppRbac(t.env, { app: "mailroom", manifest: MANIFEST, dryRun: true }, ADMIN);
+  assert.equal(plan.dryRun, true);
+  assert.ok(plan.ops.length > 0);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_permissions WHERE app_id='mailroom'")[0].n, 0);
+  const applied = await syncAppRbac(t.env, { app: "mailroom", manifest: MANIFEST }, ADMIN);
+  assert.equal(applied.applied, plan.ops.length);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_permissions WHERE app_id='mailroom'")[0].n, 3);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_roles WHERE app_id='mailroom'")[0].n, 2);
+  assert.ok(t.rows("SELECT action FROM nathan_security_audit WHERE action='rbac_manifest_sync' AND outcome='succeeded'").length >= 1);
+
+  const smaller = { ...MANIFEST, roles: { reader: MANIFEST.roles.reader } };
+  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: smaller, prune: true }, ADMIN), /Explicit confirmation required to prune/);
+  await syncAppRbac(t.env, { app: "mailroom", manifest: smaller, prune: true, confirmPrune: "CONFIRM PRUNE mailroom" }, ADMIN);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_roles WHERE app_id='mailroom'")[0].n, 1);
+
+  const open = { ...MANIFEST, accessMode: "any_signed_in" };
+  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: open }, ADMIN), /Explicit confirmation required/);
+  assert.equal(t.rows("SELECT access_mode AS m FROM nathan_applications WHERE id='mailroom'")[0].m, "approved");
+
+  await assert.rejects(syncAppRbac(t.env, { app: "nope", manifest: MANIFEST }, ADMIN), /Unknown application/);
+  await assert.rejects(syncAppRbac(t.env, { app: "mailroom", manifest: { ...MANIFEST, grants: [] } }, ADMIN), /Invalid RBAC manifest/);
+});
+
+test("role grant and revoke go through Studio's service, are idempotent and audited", async () => {
+  const t = setup();
+  await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  await syncAppRbac(t.env, { app: "mailroom", manifest: MANIFEST }, ADMIN);
+  const grant = await grantRole(t.env, { app: "mailroom", role: "owner", principalType: "user", email: "Reader@Example.test" }, ADMIN);
+  assert.equal(grant.created, true);
+  assert.equal(grant.principalId, "u-reader");
+  assert.equal((await grantRole(t.env, { app: "mailroom", role: "owner", principalType: "user", email: "reader@example.test" }, ADMIN)).created, false);
+  await assert.rejects(grantRole(t.env, { app: "mailroom", role: "ghost", principalType: "user", email: "reader@example.test" }, ADMIN), /Unknown role/);
+  await assert.rejects(grantRole(t.env, { app: "mailroom", role: "owner", principalType: "user", email: "nobody@example.test" }, ADMIN), /User not found|Select an existing user/);
+  await assert.rejects(grantRole(t.env, { app: "mailroom", role: "owner", principalType: "user", group: "ops" }, ADMIN), /Give email/);
+
+  const access = await readAppAccess(t.env, { app: "mailroom" });
+  assert.equal(access.grants.length, 1);
+  assert.equal(access.grants[0].id, grant.id);
+
+  await assert.rejects(revokeRole(t.env, { app: "other", grantId: grant.id }, ADMIN), /Unknown grant/);
+  const revoked = await revokeRole(t.env, { app: "mailroom", grantId: grant.id }, ADMIN);
+  assert.equal(revoked.revoked, true);
+  assert.equal(t.rows("SELECT count(*) AS n FROM nathan_rbac_grants")[0].n, 0);
+  const actions = t.rows("SELECT action, outcome FROM nathan_security_audit WHERE action LIKE 'rbac_grant_%'").map(r => r.action + ":" + r.outcome);
+  assert.ok(actions.includes("rbac_grant_create:succeeded") && actions.includes("rbac_grant_revoke:succeeded"), actions.join(","));
+});
+
+test("remote MCP register validates the catalog against the app's permissions and never moves a resource", async () => {
+  const t = setup();
+  await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  await registerApp(t.env, { id: "other", hostname: "other.example.test" }, ADMIN);
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail", scopes: CATALOG }, ADMIN), /Unknown permission/);
+  await syncAppRbac(t.env, { app: "mailroom", manifest: MANIFEST }, ADMIN);
+  const registered = await registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail", scopes: CATALOG,
+    aliases: { "mail:basic": ["mail:metadata", "mail:read"] } }, ADMIN);
+  assert.equal(registered.identifier, RESOURCE);
+  assert.equal(registered.protectedResourceMetadata.authorization_servers.length, 1);
+  assert.equal(t.rows("SELECT sensitive FROM nathan_mcp_scopes WHERE resource=? AND scope='mail:otp:read'", RESOURCE)[0].sensitive, 1);
+  // An alias cannot smuggle in a sensitive scope.
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail", scopes: CATALOG,
+    aliases: { "mail:all": ["mail:otp:read"] } }, ADMIN));
+  await assert.rejects(registerMcpResource(t.env, { identifier: RESOURCE, app: "other", name: "Mail", scopes: {} }, ADMIN), /another application/);
+  await assert.rejects(registerMcpResource(t.env, { identifier: "http://mail.example.test/mcp", app: "mailroom", name: "Mail" }, ADMIN), /Invalid|MCP change rejected/);
+
+  const listed = await listMcpResources(t.env);
+  assert.equal(listed.resources.length, 1);
+  assert.equal(listed.resources[0].enabled, true);
+  await setMcpResourceEnabled(t.env, { identifier: RESOURCE, enabled: false }, ADMIN);
+  assert.equal((await listMcpResources(t.env)).resources[0].enabled, false);
+  assert.ok(t.rows("SELECT action FROM nathan_security_audit WHERE action='mcp_resource_register'").length >= 1);
+});
