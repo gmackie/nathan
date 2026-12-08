@@ -8,6 +8,7 @@
  *   Changing            useAction, useConfirm, ConfirmProvider, ErrorBanner, Notice,
  *                       SecretOnce, carriesSecret, OutcomeView                      ./kit/base.tsx
  *   ResourceList        a searchable, paged list with a row link and a row menu     ./kit/ResourceList.tsx
+ *   RecordPage          breadcrumbs, title, status and tabs routed by hash          ./kit/RecordPage.tsx
  *   RowMenu             the "⋯" menu of a row or a record                           ./kit/RowMenu.tsx
  *   Wizard              a stepped dialog ending in a result step                    ./kit/Wizard.tsx
  *   EmptyState          what an empty list, tab or page shows                       ./kit/EmptyState.tsx
@@ -23,7 +24,8 @@
  * and Dialog and Tabs as before. None of them needs an inline <style> or a style attribute in the
  * server HTML (base-ui positions popups through CSSOM, which the policy allows), none reports a
  * CSP violation, and none pulls echarts or shiki into a bundle. So nothing here falls back to
- * Dialog or Tabs, and the policy is unchanged.
+ * Dialog or Tabs, and the policy is unchanged. tests/studio-kit-ui.test.mjs keeps the server side
+ * of that true.
  */
 export * from "./kit/base.tsx";
 export * from "./kit/toast.tsx";
@@ -31,6 +33,7 @@ export * from "./kit/CopyField.tsx";
 export * from "./kit/EmptyState.tsx";
 export * from "./kit/RowMenu.tsx";
 export * from "./kit/ResourceList.tsx";
+export * from "./kit/RecordPage.tsx";
 export * from "./kit/Wizard.tsx";
 export * from "./kit/pickers.tsx";
 export * from "./kit/step-up.tsx";

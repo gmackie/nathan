@@ -44,12 +44,18 @@ test("every /people view renders under renderPage with one island and same-origi
 });
 
 test("Studio keeps the administrator directory and employee settings with the service's confirmation", () => {
-  const people = ui.STUDIO_NAV.find(g => g.group === "People");
-  assert.ok(people.panels.some(p => p.id === "people" && p.label === "People directory"));
-  const instance = ui.STUDIO_NAV.find(g => g.group === "Instance");
-  assert.ok(instance.panels.some(p => p.id === "people-directory" && p.label === "Employee directory settings"));
-  const ids = ui.STUDIO_NAV.flatMap(g => g.panels.map(p => p.id));
-  assert.equal(new Set(ids).size, ids.length, "merged navigation has no ambiguous panel IDs");
+  // The administrator's directory is People › Directory; what members see is set in Settings › Employee directory.
+  const people = ui.STUDIO_AREAS.find(a => a.id === "people");
+  assert.ok(people.pages.some(p => p.id === "directory" && p.label === "Directory"));
+  const settings = ui.STUDIO_AREAS.find(a => a.id === "settings");
+  assert.ok(settings.pages.some(p => p.id === "employee-directory" && p.label === "Employee directory"));
+  for (const area of ui.STUDIO_AREAS) {
+    const ids = area.pages.map(p => p.id);
+    assert.equal(new Set(ids).size, ids.length, area.id + " has no ambiguous page IDs");
+  }
+  // The two old links stay distinct: #/people is the directory, #/people-directory its member settings.
+  assert.deepEqual(ui.studioRoute("#/people"), { area: "people", page: "directory", id: null, tab: null });
+  assert.deepEqual(ui.studioRoute("#/people-directory"), { area: "settings", page: "employee-directory", id: null, tab: null });
   const c = ui.confirmations.peopleDirectory.settings(true, "everyone", ["email"]);
   assert.equal(c.phrase, "CONFIRM PEOPLE SETTINGS");
   assert.equal(c.destructive, true, "widening to everyone or showing email is flagged");
