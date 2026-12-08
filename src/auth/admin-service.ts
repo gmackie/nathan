@@ -2,7 +2,7 @@ import { resolveAppearance } from "../ui/appearance.ts";
 import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../shared/enrollment-code.mjs";
 import { allowsAdminTotp, managementEmail, type AuthEnv } from "./env.ts";
 import { userBanned } from "../shared/token-claims.mjs";
-import { studioRedirect, studioRedirectList, applicationLinkStatements } from "./client-lifecycle.ts";
+import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 
 export type AdminActor = { id:string; email:string; role:"admin"; emailVerified:true };
 export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
@@ -114,6 +114,70 @@ export async function setApplicationEnabled(env:AuthEnv,id:string,enabled:boolea
   await audit(env,actor,enabled?"application_enable":"application_disable",id,"succeeded");
   return {id,enabled};
 }
+/** A Nathan gateway's fixed paths on the origin it protects. */
+export const GATEWAY_CALLBACK = "/__nathan/callback";
+export const GATEWAY_BACKCHANNEL = "/__nathan/backchannel";
+const MAX_STUDIO_REDIRECT_URIS = 5;
+const WEB_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
+
+/**
+ * One redirect URI under the rules Identity Studio applies when it creates a client
+ * (createOAuthClient). A redirect change reuses them, so a URI that could not be registered cannot
+ * be edited in. `native`: an app-claimed HTTPS or reverse-domain private-use callback, in normal
+ * form. Otherwise an exact HTTPS URL on a DNS host name. A gateway's callback path is fixed.
+ */
+export function studioRedirect(raw: unknown, rule: { native?: boolean; gateway?: boolean } = {}): URL {
+  if (typeof raw !== "string") throw Error("Invalid redirect URI");
+  let redirect: URL;
+  try { redirect = new URL(raw); } catch { throw Error("Invalid redirect URI"); }
+  if (rule.native) {
+    const privateUse = isReverseDomainPrivateUseRedirectUri(redirect) && redirect.protocol.length <= 254 &&
+      redirect.protocol.slice(0, -1).split(".").every(label => label.length <= 63);
+    if ((redirect.protocol !== "https:" && !privateUse) || raw !== redirect.href ||
+        raw.length > 2048 || /[\s\\*#]|%2a/i.test(raw) || redirect.username || redirect.password)
+      throw Error("Native clients require an exact app-claimed HTTPS or reverse-domain private-use callback");
+  } else if (raw.length > 2048 || !WEB_HOST.test(redirect.hostname) || redirect.protocol !== "https:" ||
+      redirect.username || redirect.password || redirect.hash || redirect.origin === "null") {
+    throw Error("Clients require an exact HTTPS redirect URL");
+  }
+  if (rule.gateway && redirect.pathname !== GATEWAY_CALLBACK) throw Error("Gateway callback must use " + GATEWAY_CALLBACK);
+  return redirect;
+}
+
+/**
+ * 1 to 5 distinct redirect URIs under studioRedirect. A list is also held to its exact text: each
+ * URI must already be in normal form (what Better Auth will compare a request against), with no
+ * wildcard, fragment, backslash or whitespace. The single redirectUri of a creation request keeps
+ * its older behaviour (it is stored in normal form). A gateway serves one origin, so it has exactly one.
+ */
+export function studioRedirectList(value: unknown, rule: { native?: boolean; gateway?: boolean } = {}): URL[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_STUDIO_REDIRECT_URIS)
+    throw Error("Give 1 to " + MAX_STUDIO_REDIRECT_URIS + " exact redirect URIs");
+  const out: URL[] = [];
+  for (const raw of value) {
+    const url = studioRedirect(raw, rule);
+    if (url.href !== raw || /[\s\\*#]|%2a/i.test(url.href))
+      throw Error("Redirect URIs must be exact: an absolute URL in normal form, with no wildcard, fragment, backslash or whitespace");
+    if (out.some(other => other.href === url.href)) throw Error("Duplicate redirect URI");
+    out.push(url);
+  }
+  if (rule.gateway && out.length !== 1) throw Error("A gateway client has exactly one callback, <origin>" + GATEWAY_CALLBACK);
+  return out;
+}
+
+/** Statements that link a client to an application and audit it, in one batch. Used at creation too. */
+export function applicationLinkStatements(env: AuthEnv, clientId: string, appId: string, actor: string): D1PreparedStatement[] {
+  return [
+    // No link, no row: the outcome is NULL (and the batch rolls back) unless the client and the
+    // application both exist and the client has no link yet.
+    env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+      'SELECT ?,?,?,?, CASE WHEN EXISTS(SELECT 1 FROM "oauthClient" WHERE "clientId"=?) ' +
+      "AND EXISTS(SELECT 1 FROM nathan_applications WHERE id=?) AND NOT EXISTS(SELECT 1 FROM nathan_application_clients WHERE client_id=?) THEN 'succeeded' END")
+      .bind(crypto.randomUUID(), actor, "client_app_link", clientId + " app=" + appId, clientId, appId, clientId),
+    env.DB.prepare("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES (?,?,?)").bind(clientId, appId, actor)
+  ];
+}
+
 /**
  * Links a client that was just created to its application. Never throws: the client's one-time
  * secret is already issued, so a failed link is reported in the result instead.
@@ -149,7 +213,7 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
     if(!await env.DB.prepare("SELECT 1 FROM nathan_applications WHERE id=? LIMIT 1").bind(input.application).first())throw Error("Unknown application");
     application=input.application;
   }
-  const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
+  const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+GATEWAY_BACKCHANNEL,enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
   const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin) +
     (redirects.length > 1 ? " +" + (redirects.length - 1) : "");

@@ -22,10 +22,10 @@
  *   unredeemed authorization code. JWT access tokens already issued expire within 15 minutes.
  * - An application link is never created from a hostname, a suffix or a redirect URI.
  */
-import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import type { AuthEnv } from "./env";
-import { loadVerifiedRealm } from "./domain-realm";
-import { NATHAN_MCP_CLIENT_ID, firstPartyMcpClientEnabled } from "./first-party-mcp-client";
+import { studioRedirectList, applicationLinkStatements, GATEWAY_CALLBACK, GATEWAY_BACKCHANNEL } from "./admin-service.ts";
+import { loadVerifiedRealm } from "./domain-realm.ts";
+import { NATHAN_MCP_CLIENT_ID, firstPartyMcpClientEnabled } from "./first-party-mcp-client.ts";
 import { validateCallbackPath } from "../shared/realm.mjs";
 import { resolveAppearance, AppearanceError } from "../ui/appearance.ts";
 import {
@@ -42,63 +42,12 @@ export class UnknownClient extends ClientRefusal {
 
 const CLIENT_ID = /^[A-Za-z0-9._-]{1,200}$/;
 const APP_ID = /^[a-z][a-z0-9-]{0,62}$/;
-const GATEWAY_CALLBACK = "/__nathan/callback";
-const GATEWAY_BACKCHANNEL = "/__nathan/backchannel";
 
 const origin = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
 /** Nathan's own resources. A client linked to one of them belongs to Nathan, not to an application. */
 export const adminMcpResource = (env: AuthEnv) => origin(env) + "/mcp";
 const directoryResource = (env: AuthEnv) => origin(env) + "/directory";
 const peopleResource = (env: AuthEnv) => origin(env) + "/people";
-
-// ---- Redirect URI rules, per client kind -------------------------------------------------------
-
-const WEB_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
-
-/**
- * One redirect URI under the rules Identity Studio applies when it creates a client
- * (createOAuthClient). A redirect change reuses them, so a URI that could not be registered cannot
- * be edited in. `native`: an app-claimed HTTPS or reverse-domain private-use callback, in normal
- * form. Otherwise an exact HTTPS URL on a DNS host name. A gateway's callback path is fixed.
- */
-export function studioRedirect(raw: unknown, rule: { native?: boolean; gateway?: boolean } = {}): URL {
-  if (typeof raw !== "string") throw Error("Invalid redirect URI");
-  let redirect: URL;
-  try { redirect = new URL(raw); } catch { throw Error("Invalid redirect URI"); }
-  if (rule.native) {
-    const privateUse = isReverseDomainPrivateUseRedirectUri(redirect) && redirect.protocol.length <= 254 &&
-      redirect.protocol.slice(0, -1).split(".").every(label => label.length <= 63);
-    if ((redirect.protocol !== "https:" && !privateUse) || raw !== redirect.href ||
-        raw.length > 2048 || /[\s\\*#]|%2a/i.test(raw) || redirect.username || redirect.password)
-      throw Error("Native clients require an exact app-claimed HTTPS or reverse-domain private-use callback");
-  } else if (raw.length > 2048 || !WEB_HOST.test(redirect.hostname) || redirect.protocol !== "https:" ||
-      redirect.username || redirect.password || redirect.hash || redirect.origin === "null") {
-    throw Error("Clients require an exact HTTPS redirect URL");
-  }
-  if (rule.gateway && redirect.pathname !== GATEWAY_CALLBACK) throw Error("Gateway callback must use " + GATEWAY_CALLBACK);
-  return redirect;
-}
-
-/**
- * 1 to 5 distinct redirect URIs under studioRedirect. A list is also held to its exact text: each
- * URI must already be in normal form (what Better Auth will compare a request against), with no
- * wildcard, fragment, backslash or whitespace. The single redirectUri of a creation request keeps
- * its older behaviour (it is stored in normal form). A gateway serves one origin, so it has exactly one.
- */
-export function studioRedirectList(value: unknown, rule: { native?: boolean; gateway?: boolean } = {}): URL[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_REDIRECT_URIS)
-    throw Error("Give 1 to " + MAX_REDIRECT_URIS + " exact redirect URIs");
-  const out: URL[] = [];
-  for (const raw of value) {
-    const url = studioRedirect(raw, rule);
-    if (url.href !== raw || /[\s\\*#]|%2a/i.test(url.href))
-      throw Error("Redirect URIs must be exact: an absolute URL in normal form, with no wildcard, fragment, backslash or whitespace");
-    if (out.some(other => other.href === url.href)) throw Error("Duplicate redirect URI");
-    out.push(url);
-  }
-  if (rule.gateway && out.length !== 1) throw Error("A gateway client has exactly one callback, <origin>" + GATEWAY_CALLBACK);
-  return out;
-}
 
 /** Runs a pure validator, turning its message into a refusal. */
 function checked<T>(validate: () => T): T {
@@ -350,7 +299,7 @@ export type RedirectPlan = {
  * - realm client: exactly one callback, on its registered hostname, with a literal callback path
  *   (a gateway's is fixed). Another hostname is another registration, through the realm flow;
  * - MCP-registered and admin MCP clients: validateRedirectUris, plus validateAdminMcpRedirects;
- * - everything else: the rules Studio creates clients with (studioRedirect).
+ * - everything else: the rules Studio creates clients with (studioRedirectList in ./admin-service.ts).
  * `keepsRealmHosts` lets a client keep a realm host it already has; the MCP tools pass false.
  */
 export async function planRedirects(env: AuthEnv, facts: ClientFacts, value: unknown, keepsRealmHosts = true): Promise<RedirectPlan> {
@@ -742,18 +691,6 @@ export async function setClientAppearance(env: AuthEnv, body: any, actor: string
 function appIdOf(value: unknown): string {
   if (typeof value !== "string" || !APP_ID.test(value)) throw new ClientRefusal("Invalid application id");
   return value;
-}
-
-/** Statements that link a client to an application and audit it, in one batch. Used at creation too. */
-export function applicationLinkStatements(env: AuthEnv, clientId: string, appId: string, actor: string): Statement[] {
-  return [
-    // No link, no row: the outcome is NULL (and the batch rolls back) unless the client and the
-    // application both exist and the client has no link yet.
-    env.DB.prepare(auditInsert + 'SELECT ?,?,?,?, CASE WHEN EXISTS(SELECT 1 FROM "oauthClient" WHERE "clientId"=?) ' +
-      "AND EXISTS(SELECT 1 FROM nathan_applications WHERE id=?) AND NOT EXISTS(SELECT 1 FROM nathan_application_clients WHERE client_id=?) THEN 'succeeded' END")
-      .bind(crypto.randomUUID(), actor, "client_app_link", clientId + " app=" + appId, clientId, appId, clientId),
-    env.DB.prepare("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES (?,?,?)").bind(clientId, appId, actor)
-  ];
 }
 
 /** Links a client to an application. Explicit only: an administrator names both. */
