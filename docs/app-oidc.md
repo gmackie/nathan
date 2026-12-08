@@ -34,3 +34,16 @@ Nathan assigns one opaque `jti` per queued recipient event. The signed `toe` rec
 At the RP, scope the receipt to the verified issuer, web client and `jti`. A notification containing a `sid` identifies that session. A subject-only notification covers sessions for the verified subject established through the `toe` second. Honor the same cutoff while establishing a session when a notification arrives during its callback.
 
 **Upgrading an existing pairwise client.** Earlier Workers could attempt a queued logout before recording the subject they sent. Before switching an existing issuer, check for pending deliveries with `attempts > 0`, `issued_subject IS NULL` and a pairwise client. Confirm the recipient's redirect sector and pairwise secret still match the first attempt. If either changed or its history is unknown, reconcile those deliveries with the RP using its original subject before resuming them. New deliveries persist their subject before the first POST.
+
+## Changing a registered client
+
+An administrator changes a client in Identity Studio ([studio-api.md](studio-api.md#client-lifecycle)). What the application sees:
+
+| Change | Effect on the application |
+| --- | --- |
+| Redirect URIs replaced | Nathan refuses the old URIs at once. Every consent, refresh token and stored access token of the client ends, and so does any authorization code not yet redeemed. People sign in and consent again. JWT access tokens already issued stay valid until they expire, at most 900 seconds. |
+| Secret rotated | The old secret is refused at once. Refresh tokens and consents are kept, so the application continues once it has the new secret. Studio shows the new secret once. |
+| Sign-out settings | `enableEndSession` and the exact post-logout redirect URIs from [RP-initiated logout](#rp-initiated-logout) can be set in Studio. Obtain a fresh ID token afterwards, so that the hint carries the session ID. |
+| Client deleted | Every token and consent of the client is deleted, and Nathan answers `invalid_client`. Remove its credentials from the application. |
+
+Deploy the new redirect URI or secret to the application before the change where you can, or disable the client first: between the change and the deployment the application cannot complete a sign-in.
