@@ -40,7 +40,7 @@ export {NathanScimDirectory} from "./scim/directory";
 export { NathanAppProvisioner } from "./app-provisioning";
 import { studioPage } from "../ui/pages/studio/StudioPage.tsx";
 import { directoryPageSize, usersPage, type OpenInvite } from "../ui/pages/users/UsersPage";
-import { signInPage, consentPage } from "./hosted-pages.tsx";
+import { signInPage, consentPage, hostedAppearance } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
 import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmClientsBatch } from "./domain-realm";
 import { browserOrigin, managementEmail, mayUseAdminSurface, type AuthEnv, type ParentProof } from "./env";
@@ -196,6 +196,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
     return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
       { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders),
+        appearance: await hostedAppearance(env, url.search),
         managementAccount: env[managementEmail],
         passkeySetup: Boolean(env[managementEmail]) && !query && url.searchParams.get("setup") === "passkey",
         managementPasswordHref:await passwordTarget(env) ? managementPasswordPath : undefined });
@@ -205,7 +206,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
     const clientId = url.searchParams.get("client_id") ?? "Application";
     return consentPage(Boolean(verified), clientId, url.searchParams.get("scope") ?? "",
-      { issuer: issuer.host,
+      { issuer: issuer.host, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.
         ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
