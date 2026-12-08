@@ -9,6 +9,7 @@ import { providerCommand } from "./lib/provider-wizard.mjs";
 import { FIRST_ADMIN_PROVIDER_IDS, firstAdminProvider } from "../src/shared/providers.mjs";
 import { protectCommand } from "./lib/protect-wizard.mjs";
 import { rbacCommand } from "./lib/rbac-wizard.mjs";
+import { mcpCommand, MCP_USAGE } from "./lib/mcp-sync.mjs";
 import { inspectStudioHostname, inspectStudioInstallation, rememberStudioDatabase, reconcileStudioAccess, verifyIdentityUpload, verifyStudioPolicy } from "./lib/studio-access.mjs";
 import { adminCommand, initializeBootstrapOwner } from "./lib/admin-wizard.mjs";
 import { domainCommand } from "./lib/domain-wizard.mjs";
@@ -277,6 +278,8 @@ async function wizard(){
   if (command === "providers") return providerCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "protect") return protectCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
   if (command === "rbac") return rbacCommand(args.filter(a=>a!=="--apply"&&!a.endsWith(".json")),file,apply);
+  // The manifest is this command's own *.json argument; the IdP config is --config (see scripts/lib/mcp-sync.mjs).
+  if (command === "mcp") return mcpCommand(args, apply);
   if (command === "studio-access") {
     if (args.some(a => a !== "--apply" && a !== file)) throw Error("Usage: studio-access [--apply] [config.json]");
     const cfg = await loadConfig(file);
@@ -290,4 +293,5 @@ async function wizard(){
   if (command === "child") return childCommand(args);
   if (command === "client") return clientCommand(args);
   console.log("Nathan CLI\n  wizard               guided end-to-end installer\n  init                 guided local config\n  plan                 read-only plan + optional Cloudflare discovery\n  doctor [--live]      validate config and optionally OIDC discovery\n  deploy --apply       provision D1 and deploy Worker (requires Cloudflare token)\n  providers guide <id> console link, exact callback and steps (google, github, apple, discord, twitch, twitter)\n  providers add <id> --apply  store provider credentials as an encrypted Worker secret\n  rbac plan <app>          diff permissions/roles in nathan.config.json against Nathan\n  rbac sync <app> --apply  apply them (grants stay in Identity Studio; --prune removes undeclared)\n  protect <app>        plan a gateway for a private upstream\n  protect <app> --apply   deploy only after public-origin isolation\n  studio-access [--apply]    inspect or create the Studio Access application and report its Worker bindings\n  admin init [--apply]      reserve the first owner for an existing D1 install\n  admin promote --apply     elevate a verified allowlisted user\n  domains discover         Cloudflare DNS/Worker host inventory and exact OIDC callbacks\n  domains callback <host>  Exact root/subdomain OIDC callback\n  domains routes           Wildcard proxy routing preview (not applied)\n  client key               one-time key pair for an MCP client registration (sealTo)\n  client deliver --apply   pick up a sealed client secret and store it with forge secret set --stdin\n  child plan|provision|verify|promote|register|client|deliver  owned Nathan child at id.<app host> (docs/child-provisioning.md)\n\nNo password or OAuth client secret is accepted as a CLI flag.");
+  console.log("\nMCP tool catalogs (docs/remote-mcp.md):\n  " + MCP_USAGE.split("\n").slice(0, 2).map(line => line.replace(/^(Usage:|      ) nathan /, "")).join("\n  "));
 })().catch(e => { console.error("Nathan error:",e.message); process.exitCode=1; });
