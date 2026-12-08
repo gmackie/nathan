@@ -9,8 +9,7 @@ import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import {
   AreaField, CheckField, Code, DataTable, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
-  useAction, useFields, useLoad, when
-} from "../kit.tsx";
+  useAction, useFields, useLoad, when, Facts } from "../kit.tsx";
 
 const MODES = { approved: "Approved users and groups only (default)", any_signed_in: "Any signed-in user" } as const;
 const PRINCIPALS = { user: "User (exact email)", group: "Group (ID)" } as const;
@@ -50,7 +49,7 @@ function ApplicationRoles({ applicationId }: { applicationId: string }) {
   const revokeGrant = (id: string) =>
     op({ op: "grant.revoke", app: applicationId, id }, confirmations.rbac.revoke(applicationId, id));
   const manifest = () => JSON.parse(f.values.manifest || "{}");
-  const preview = () => action.run(() => apiPost("/rbac", { op: "sync", app: applicationId, manifest: manifest(), prune: f.values.prune, dryRun: true }), { message: "Preview (nothing changed)" });
+  const preview = () => action.run(() => apiPost("/rbac", { op: "sync", app: applicationId, manifest: manifest(), prune: f.values.prune, dryRun: true }), { message: "Preview (nothing changed)", details: plan => <Facts label="Planned changes" value={plan} empty="Nothing would change." /> });
   const apply = () => {
     let m: any;
     try { m = manifest(); } catch { return action.run(async () => { throw Error("The manifest is not valid JSON"); }); }

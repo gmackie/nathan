@@ -9,7 +9,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import {
-  AreaField, CheckField, Code, DataTable, Form, JsonView, Loaded, Notice, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
+  AreaField, CheckField, Code, DataTable, Facts, Form, Loaded, Notice, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
   useAction, useFields, useLoad, when
 } from "../kit.tsx";
 
@@ -23,10 +23,12 @@ export function EnterpriseOidc() {
     const body = { ...f.values };
     // The secret leaves the form as soon as it is sent.
     f.set("clientSecret", "");
-    return action.run(() => apiPost("/sso/oidc", body), { message: "Provider registered", after: () => { void list.reload(); } });
+    return action.run(() => apiPost("/sso/oidc", body), { message: "Provider registered", after: () => { void list.reload(); },
+      details: created => <Facts label="Registered provider" value={created} copy /> });
   };
   const domain = (path: "/sso/token" | "/sso/verify") => action.run(() => apiPost(path, { providerId: f.values.providerId }),
-    { message: path === "/sso/token" ? "New TXT challenge" : "Domain verified", after: () => { void list.reload(); } });
+    { message: path === "/sso/token" ? "New TXT challenge" : "Domain verified", after: () => { void list.reload(); },
+      details: path === "/sso/token" ? challenge => <Facts label="DNS TXT challenge" value={challenge} copy /> : undefined });
   return (
     <Panel title="Enterprise SSO (OIDC)" description={<Prose>Register an upstream corporate OIDC provider. Nathan remains the downstream OIDC issuer.</Prose>}>
       <Section title="Register provider">
@@ -111,21 +113,24 @@ export function SamlConnections({ origin }: { origin: string }) {
       <Section title="Create connection">
         <Form onSubmit={() => action.run(() => apiPost("/saml/connections", {
           providerId: sid, domain: f.values.domain.trim(), attributePreset: f.values.preset, provisioning: f.values.provisioning, ...metadata()
-        }), { confirm: confirmations.saml.create(sid, f.values.domain), message: "Connection created (disabled)", after })}>
+        }), { confirm: confirmations.saml.create(sid, f.values.domain), message: "Connection created (disabled)", after,
+          details: created => <Facts label="New connection" value={created} copy /> })}>
           <TextField label="Corporate email domain" placeholder="acme.example" {...f.text("domain")} />
           <SelectField label="Identity provider" value={f.values.preset} onChange={v => f.set("preset", v)} options={PRESETS} />
           <SelectField label="Account provisioning" value={f.values.provisioning} onChange={v => f.set("provisioning", v)} options={PROVISIONING} />
           <TextField label="IdP metadata URL (HTTPS)" placeholder="https://idp.example.com/app/metadata" {...f.text("metadataUrl")} />
           <AreaField label="or paste IdP metadata XML" rows={6} {...f.text("metadataXml")} />
           <Row>
-            <Button type="button" variant="secondary" onClick={() => action.run(() => apiPost("/saml/preview", { providerId: sid, ...metadata() }), { message: "Metadata checked" })}>Check metadata</Button>
+            <Button type="button" variant="secondary" onClick={() => action.run(() => apiPost("/saml/preview", { providerId: sid, ...metadata() }),
+              { message: "Metadata checked", details: checked => <Facts label="IdP metadata" value={checked} /> })}>Check metadata</Button>
             <Button type="submit" variant="primary">Create disabled connection</Button>
           </Row>
         </Form>
       </Section>
       <Section title="Verify domain and enable">
         <Row>
-          <Button variant="secondary" onClick={() => action.run(() => apiPost("/sso/token", { providerId: sid }), { message: "New TXT challenge" })}>Request new TXT challenge</Button>
+          <Button variant="secondary" onClick={() => action.run(() => apiPost("/sso/token", { providerId: sid }),
+            { message: "New TXT challenge", details: challenge => <Facts label="DNS TXT challenge" value={challenge} copy /> })}>Request new TXT challenge</Button>
           <Button variant="secondary" onClick={() => action.run(() => apiPost("/sso/verify", { providerId: sid }), { message: "Domain verified", after })}>Verify DNS ownership</Button>
           <Button variant="primary" onClick={() => typed("/saml/status", { providerId: sid, enabled: true }, confirmations.saml.status(sid, true))}>Enable connection</Button>
           <Button variant="secondary-destructive" onClick={() => typed("/saml/status", { providerId: sid, enabled: false }, confirmations.saml.status(sid, false))}>Disable connection</Button>
@@ -213,7 +218,7 @@ export function SamlIdp() {
         <Loaded state={overview}>{(d: any) => (
           <div className="nathan-stack">
             {d.warnings?.length ? <Notice title="Warnings" tone="alert"><ul className="nathan-studio-list">{d.warnings.map((w: string, i: number) => <li key={i}>{w}</li>)}</ul></Notice> : null}
-            <JsonView value={d.idp} label="IdP values" />
+            <Facts value={d.idp} label="IdP values" copy />
             <DataTable label="Signing keys" empty="No signing keys yet." rows={d.keys}
               columns={[{ key: "status", label: "Status" }, { key: "bits", label: "Bits" }, { key: "sha256", label: "SHA-256" },
                 { key: "notAfter", label: "Expires", render: r => when(r.notAfter) },

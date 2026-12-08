@@ -4,7 +4,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import {
-  AreaField, CheckField, Code, DataTable, Form, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
+  AreaField, CheckField, Code, DataTable, Facts, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
   useAction, useFields, useLoad, when
 } from "../kit.tsx";
 
@@ -62,15 +62,17 @@ function Realm() {
   const setKind = (kind: keyof typeof REALM_KINDS) => f.setValues(v => ({ ...v, kind, callbackPath: kind === "gateway" ? "/__nathan/callback" : "/auth/callback" }));
   const common = () => ({ kind: f.values.kind, callbackPath: f.values.callbackPath, publicClient: f.values.publicClient });
   const register = () => one.run(() => apiPost("/realm/clients", { hostname: f.values.hostname.trim().toLowerCase(), ...common() }),
-    { confirm: confirmations.realm.register(), message: "Hostname registered (disabled)", after: () => { void clients.reload(); } });
+    { confirm: confirmations.realm.register(), message: "Hostname registered (disabled)", after: () => { void clients.reload(); },
+      details: created => <Facts label="New domain client" value={created} copy /> });
   const registerBatch = () => batch.run(confirm => apiPost("/realm/clients/batch", { hostnames: f.values.hostnames, ...common(), confirm }),
-    { confirm: confirmations.realm.batch(), message: "Hostnames registered (disabled)", after: () => { void clients.reload(); } });
+    { confirm: confirmations.realm.batch(), message: "Hostnames registered (disabled)", after: () => { void clients.reload(); },
+      details: created => <Facts label="New domain clients" value={created} copy /> });
   const apex = realm.data?.realm?.apex;
   return (
     <Section title="Domain-wide SSO" description={<Prose>
       One issuer at <strong>login.&lt;domain&gt;</strong> serves the root and every approved subdomain. Each client gets an exact callback URL and its
       own session. No wildcard redirects or shared parent-domain login cookies.</Prose>}>
-      <Loaded state={realm}>{(d: any) => <JsonView value={d} label="Verified realm" />}</Loaded>
+      <Loaded state={realm}>{(d: any) => <Facts value={d} label="Verified realm" empty="No verified realm is configured." />}</Loaded>
       <Subsection title="Register one hostname">
         <Form onSubmit={register}>
           <TextField label="Root or subdomain hostname" placeholder={apex ? String(apex) : "example.com or app.example.com"} {...f.text("hostname")} />

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { apiGet } from "../api.ts";
-import { Code, DataTable, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, TextField, useLoad, when } from "../kit.tsx";
+import { Code, DataTable, Facts, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, TextField, useLoad, when } from "../kit.tsx";
 
 export const MCP_TABS = { tools: "Tools", tasks: "Tasks", events: "Events", resources: "Resources", prompts: "Prompts", capabilities: "Capabilities" } as const;
 type Tab = keyof typeof MCP_TABS;
@@ -107,7 +107,7 @@ export function TaskDetail({ task }: { task: any }) {
     ]} columns={[{ key: "fact", label: "Fact" }, { key: "state", label: "Observed state" }]} />
     <p>{task.statusMessage}</p><p className="nathan-studio-muted">Retention: {Math.round(Number(task.ttlMs || 0) / 60000)} minutes from creation. Expired handles are unavailable.</p>
     {href ? <Row><LinkButton href={href} variant="secondary">Open human review</LinkButton></Row> : null}
-    <details><summary>Saved task result</summary><JsonView value={task} /></details>
+    <details><summary>Saved task result</summary><Facts value={task} label="Saved task result" /></details>
   </div>;
 }
 function Events() {
@@ -133,7 +133,7 @@ function Events() {
         { key: "timestamp", label: "Time", render: r => when(r.timestamp) },
         { key: "name", label: "Type", render: r => <Code>{r.name}</Code> }, { key: "clientId", label: "Client" },
         { key: "state", label: "Task / approval", render: r => `${r.data?.status ?? "—"} / ${r.data?.approvalState ?? "Not observed"}` },
-        { key: "payload", label: "Payload", render: r => <details><summary>Inspect occurrence</summary><JsonView value={r} /></details> }
+        { key: "payload", label: "Payload", render: r => <details><summary>Inspect occurrence</summary><Facts value={r} label="Event occurrence" /></details> }
       ]} />
       <Row><Button variant="secondary" size="sm" disabled={events.loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - 24))}>Previous</Button>
         <Button variant="secondary" size="sm" disabled={events.loading || !data.hasMore} onClick={() => setOffset(offset + 24)}>Next</Button></Row>
@@ -156,7 +156,7 @@ function Prompts({ prompts }: { prompts: any[] }) {
   return <Section title="Guided workflows" description="Prompts help a client explain current governance or prepare a browser review. Loading a prompt grants no authority.">
     <DataTable label="MCP prompts" rows={prompts} rowKey={r => r.name} empty="No prompts available." columns={[
       { key: "name", label: "Prompt", render: r => <><strong>{r.title}</strong><br /><Code>{r.name}</Code></> },
-      { key: "description", label: "Purpose" }, { key: "arguments", label: "Arguments", render: r => <JsonView value={r.arguments} /> }
+      { key: "description", label: "Purpose" }, { key: "arguments", label: "Arguments", render: r => <Facts value={r.arguments} label="Prompt arguments" empty="None" /> }
     ]} />
   </Section>;
 }
@@ -173,7 +173,7 @@ function Capabilities({ data }: { data: Inventory }) {
         { key: "id", label: "Extension", render: r => <><strong>{EXTENSION_LABELS[r.id] || r.id}</strong><br /><Code>{r.id}</Code></> },
         { key: "enabled", label: "Instance state", render: r => <Badge variant={r.enabled ? "success" : "neutral"}>{r.enabled ? "Enabled" : "Disabled"}</Badge> },
         { key: "client", label: "Client requirement", render: r => r.requiresClientCapability ? "Client support and negotiation" : "Discover server support" },
-        { key: "settings", label: "Settings", render: r => <details><summary>Inspect</summary><JsonView value={r} /></details> }
+        { key: "settings", label: "Settings", render: r => <details><summary>Inspect</summary><Facts value={r} label="Extension settings" /></details> }
       ]} />
       <Prose>Current clients use per-request discovery and metadata. Legacy 2025 clients retain tools, resources, prompts and structured/text results. Durable Tasks, typed Events, and Skills methods use the current protocol.</Prose>
       {data.available ? <p><a href="/mcp/server-card" target="_blank" rel="noreferrer">Server Card</a> supplies public connection metadata. The authenticated runtime catalog determines available operations.</p>

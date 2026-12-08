@@ -3,7 +3,7 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
-import { CheckField, DataTable, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, TextField, useAction, useFields, useLoad } from "../kit.tsx";
+import { CheckField, DataTable, Facts, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, TextField, useAction, useFields, useLoad } from "../kit.tsx";
 
 const KINDS = { external: "External web app", worker: "Cloudflare Worker", gateway: "Nathan gateway", mcp: "MCP administrator", native: "Native mobile app (public, PKCE S256)" } as const;
 
@@ -16,7 +16,8 @@ export function Applications() {
   const register = () => create.run(() => apiPost("/clients", {
     name: f.values.name, redirectUri: f.values.redirectUri, kind: f.values.kind, publicClient: native || f.values.publicClient,
     startDisabled: f.values.startDisabled
-  }), { message: f.values.startDisabled ? "Client created (disabled)" : "Client created", after: () => { void clients.reload(); } });
+  }), { message: f.values.startDisabled ? "Client created (disabled)" : "Client created", after: () => { void clients.reload(); },
+    details: created => <Facts label="New client" value={created} copy /> });
   const setDisabled = (clientId: string, disabled: boolean) => manage.run(() => apiPost("/clients/status", { clientId, disabled }),
     { confirm: confirmations.clients.status(clientId, disabled), message: disabled ? "Client disabled" : "Client re-enabled", after: () => { void clients.reload(); } });
   return (
