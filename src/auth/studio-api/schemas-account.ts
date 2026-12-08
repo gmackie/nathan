@@ -43,7 +43,7 @@ const queryTime = z.string().max(40).optional();
 const queryLimit = z.string().regex(/^\d{1,3}$/).refine(value => Number(value) >= 1 && Number(value) <= AUDIT_PAGE.max,
   "Limit must be between 1 and " + AUDIT_PAGE.max).optional();
 /** Opaque: pass back `nextCursor` unchanged. */
-const cursor = z.string().regex(/^\d{1,11}\.\d{1,15}$/).optional();
+const cursor = z.string().regex(/^\d{1,11}\.\d{1,15}\.\d{1,15}$/).optional();
 
 export const auditSearchQuery = z.looseObject({ ...auditFilter, from: queryTime, to: queryTime, limit: queryLimit, cursor });
 export const auditRecordQuery = z.looseObject({ id: z.string().min(1).max(256), kind: z.enum(AUDIT_RECORD_KINDS).optional(), limit: queryLimit, cursor });

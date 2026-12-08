@@ -7,9 +7,11 @@
  *   exportAudit      a bounded CSV or JSON export of a search; the export itself is audited
  *   recordActivity   the rows about one record (a person, application, client, group, connection ...)
  *
- * Paging uses a cursor on (created_at, rowid), newest first. A row written after a page was read
- * sorts before that page's cursor, so later pages never repeat or skip a row while rows are
- * inserted. The table is append-only, so rowid grows with every insert.
+ * Paging is a snapshot. Rows are ordered by (created_at, rowid), newest first, and the cursor holds
+ * the position of the last row returned and the newest rowid that existed when the first page was
+ * read. Later pages continue from that position and leave out every row written since, so while
+ * rows are inserted no row is repeated, skipped or added, even if the clock steps back. The table
+ * is append-only, so rowid grows with every insert.
  *
  * Every value from the request is bound as a parameter. The SQL text only ever varies in which
  * fixed conditions it contains, so each filter can use its index.
@@ -75,11 +77,12 @@ function pageSize(value: unknown, bounds: { default: number; max: number }): num
   if (!Number.isSafeInteger(n) || n < 1 || n > bounds.max) throw invalid("Limit must be between 1 and " + bounds.max);
   return n;
 }
-function cursorOf(value: unknown): { at: number; seq: number } | null {
+type Cursor = { at: number; seq: number; ceiling: number };
+function cursorOf(value: unknown): Cursor | null {
   if (value === undefined || value === null || value === "") return null;
-  const match = typeof value === "string" ? /^(\d{1,11})\.(\d{1,15})$/.exec(value) : null;
+  const match = typeof value === "string" ? /^(\d{1,11})\.(\d{1,15})\.(\d{1,15})$/.exec(value) : null;
   if (!match) throw invalid("Invalid cursor");
-  return { at: Number(match[1]), seq: Number(match[2]) };
+  return { at: Number(match[1]), seq: Number(match[2]), ceiling: Number(match[3]) };
 }
 
 /** The filters of a search or an export, checked. `target` is a case-sensitive prefix. */
@@ -108,14 +111,21 @@ function where(filters: AuditFilters) {
   return { conditions, params };
 }
 
-async function page(env: AuthEnv, conditions: string[], params: unknown[], limit: number, cursor: { at: number; seq: number } | null) {
+async function page(env: AuthEnv, conditions: string[], params: unknown[], limit: number, cursor: Cursor | null) {
   const all = [...conditions], values = [...params];
-  if (cursor) { all.push("created_at<=? AND (created_at<? OR rowid<?)"); values.push(cursor.at, cursor.at, cursor.seq); }
-  const rows = (await env.DB.prepare("SELECT " + COLUMNS + " FROM nathan_security_audit" + (all.length ? " WHERE " + all.map(c => "(" + c + ")").join(" AND ") : "") +
-    " ORDER BY created_at DESC, rowid DESC LIMIT ?").bind(...values, limit + 1).all<Row>()).results;
+  if (cursor) {
+    all.push("created_at<=? AND (created_at<? OR rowid<?)", "rowid<=?");
+    values.push(cursor.at, cursor.at, cursor.seq, cursor.ceiling);
+  }
+  const select = env.DB.prepare("SELECT " + COLUMNS + " FROM nathan_security_audit" + (all.length ? " WHERE " + all.map(c => "(" + c + ")").join(" AND ") : "") +
+    " ORDER BY created_at DESC, rowid DESC LIMIT ?").bind(...values, limit + 1);
+  // The first page fixes the snapshot: the newest rowid, read in the same batch as the page.
+  const [selected, top] = await env.DB.batch(cursor ? [select] : [select, env.DB.prepare("SELECT coalesce(max(rowid),0) AS top FROM nathan_security_audit")]);
+  const ceiling = cursor ? cursor.ceiling : Number((top.results?.[0] as { top: number }).top);
+  const rows = (selected.results ?? []) as Row[];
   const items = rows.slice(0, limit), last = items[items.length - 1];
   const hasMore = rows.length > limit;
-  return { items, hasMore, nextCursor: hasMore && last ? last.created_at + "." + last.seq : null };
+  return { items, hasMore, nextCursor: hasMore && last ? last.created_at + "." + last.seq + "." + ceiling : null };
 }
 const event = ({ seq, ...row }: Row): AuditEvent => row;
 

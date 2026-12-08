@@ -104,53 +104,51 @@ test("invalid filters, limits and cursors are refused without repeating the valu
   await refused({ limit: "0" });
   await refused({ limit: String(AUDIT_PAGE.max + 1) });
   await refused({ cursor: "evil" });
-  await refused({ cursor: "1.2.3" });
+  await refused({ cursor: "1.2" });
+  await refused({ cursor: "1.2.3.4" });
   assert.equal((await searchAudit(t.env, { limit: String(AUDIT_PAGE.max) })).limit, AUDIT_PAGE.max);
 });
 
-test("cursor paging returns every row once, in order, while rows are inserted between and during pages", async () => {
+test("cursor paging is a snapshot: every row once, in order, and no row inserted between or during pages", async () => {
   const t = setup();
   const original = [];
   // Many rows share a second, so the row sequence has to break the tie.
   for (let i = 0; i < 130; i++) original.push(t.add(i % 3 ? "u-admin" : "u-other", "act", "target-" + i, "succeeded", 1000 + Math.floor(i / 20)));
-  const expected = [...original].reverse();
   const seen = [];
-  let cursor, pages = 0, inserted = 0;
-  do {
-    const reading = searchAudit(t.env, { limit: "17", ...(cursor ? { cursor } : {}) });
+  let result = await searchAudit(t.env, { limit: "17" }), pages = 1, inserted = 0;
+  seen.push(...ids(result));
+  while (result.nextCursor) {
+    const reading = searchAudit(t.env, { limit: "17", cursor: result.nextCursor });
     // A writer runs while the page is being read (the D1 stand-in yields at every await) ...
     t.add("u-writer", "act", "during-" + inserted++, "succeeded", 1000 + 6);
-    const result = await reading;
-    // ... and between pages, at the newest second and later.
+    result = await reading;
+    // ... and between pages: at the newest second, later, and earlier (a clock that stepped back).
     t.add("u-writer", "act", "between-" + inserted++, "succeeded", 1000 + 6);
     t.add("u-writer", "act", "later-" + inserted++, "succeeded", 5000 + pages);
+    t.add("u-writer", "act", "earlier-" + inserted++, "succeeded", 1000 + (pages % 6));
+    t.add("u-writer", "act", "oldest-" + inserted++, "succeeded", 1);
     seen.push(...ids(result));
-    cursor = result.nextCursor;
-    assert.equal(result.hasMore, cursor !== null);
+    assert.equal(result.hasMore, result.nextCursor !== null);
     pages++;
-  } while (cursor);
-  assert.equal(new Set(seen).size, seen.length, "no row twice");
-  assert.deepEqual(seen.filter(id => original.includes(id)), expected, "every row that existed at the first page, once, newest first");
-  assert.ok(pages >= 8);
-  // Rows written after the first page sort before it, so they never appear on a later page.
-  const afterFirst = seen.slice(17).filter(id => !original.includes(id));
-  assert.deepEqual(afterFirst, [], "no later page shows a row inserted after the first page");
+  }
+  assert.ok(pages >= 8 && inserted >= 35);
+  assert.deepEqual(seen, [...original].reverse(), "exactly the rows that existed at the first page, once each, newest first");
+  // A new search sees the rows written meanwhile.
+  assert.equal((await searchAudit(t.env, { actor: "u-writer", limit: "200" })).events.length, inserted);
 });
 
 test("a filtered search pages the same way", async () => {
   const t = setup();
-  const mine = [];
-  for (let i = 0; i < 60; i++) { const id = t.add(i % 2 ? "u-admin" : "u-other", "act", "t" + i, "succeeded", 2000 + (i % 4)); if (i % 2) mine.push(id); }
+  for (let i = 0; i < 60; i++) t.add(i % 2 ? "u-admin" : "u-other", "act", "t" + i, "succeeded", 2000 + (i % 4));
   const order = t.db.prepare("SELECT id FROM nathan_security_audit WHERE actor='u-admin' ORDER BY created_at DESC, rowid DESC").all().map(r => r.id);
   const seen = [];
   let cursor;
   do {
     const result = await searchAudit(t.env, { actor: "u-admin", limit: "7", ...(cursor ? { cursor } : {}) });
-    t.add("u-admin", "act", "new", "succeeded", 2003);
+    t.add("u-admin", "act", "new", "succeeded", 2003); t.add("u-admin", "act", "old", "succeeded", 1999);
     seen.push(...ids(result)); cursor = result.nextCursor;
   } while (cursor);
-  assert.deepEqual(seen.filter(id => mine.includes(id)), order.filter(id => mine.includes(id)));
-  assert.equal(new Set(seen).size, seen.length);
+  assert.deepEqual(seen, order);
 });
 
 test("facets list every action and outcome, the most active recent actors, and the time span", async () => {
@@ -275,7 +273,7 @@ test("migration 0057: every filter and a record's activity read an index, and fi
   const planOf = async run => { t.seen.length = 0; await run(); return t.plan(t.seen.find(s => /FROM nathan_security_audit/.test(s.sql) && /ORDER BY created_at DESC, rowid DESC LIMIT/.test(s.sql))); };
 
   for (const [filter, index] of [[{ actor: "u-1" }, "actor"], [{ action: "act-1" }, "action"], [{ outcome: "failed" }, "outcome"], [{ target: "target-1" }, "target"]]) {
-    const plan = await planOf(() => searchAudit(t.env, { ...filter, cursor: "1200.300" }));
+    const plan = await planOf(() => searchAudit(t.env, { ...filter, cursor: "1200.300.400" }));
     assert.match(plan, new RegExp("USING INDEX nathan_security_audit_" + index + "_idx"), JSON.stringify(filter) + "\n" + plan);
     assert.doesNotMatch(plan, /SCAN nathan_security_audit(?! USING)/, plan);
     if (index !== "target") assert.doesNotMatch(plan, /TEMP B-TREE/, "an exact filter pages straight off its index\n" + plan);
