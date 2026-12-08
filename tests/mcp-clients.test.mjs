@@ -543,3 +543,56 @@ test("migration 0050 lets the seeded admin MCP resource keep offline_access, tou
     { identifier: ORIGIN + "/mcp", allowedScopes: '["nathan:read","nathan:admin","offline_access"]' }
   ]);
 });
+
+// ---- The lifecycle service shared with Identity Studio (src/auth/client-lifecycle.ts) -----------
+
+test("a redirect change over MCP ends tokens and unredeemed codes too, even on a client that is not live", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  // It was live once, then disabled in Studio: disabled, with grants from before.
+  const later = new Date(Date.now() + 3600_000).toISOString();
+  t.run('INSERT INTO "oauthConsent"("id","clientId","userId","scopes","createdAt","updatedAt") VALUES (\'c1\',?,?,\'openid\',0,0)', clientId, ADMIN);
+  t.run('INSERT INTO "oauthRefreshToken"("id","token","clientId","userId","expiresAt","createdAt","scopes") VALUES (\'rt1\',\'rt1\',?,?,?,0,\'openid\')', clientId, ADMIN, later);
+  t.run('INSERT INTO "oauthAccessToken"("id","token","clientId","userId","refreshId","expiresAt","createdAt","scopes") VALUES (\'at1\',\'at1\',?,?,\'rt1\',?,0,\'openid\')', clientId, ADMIN, later);
+  t.run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (\'v1\',\'v1\',?,?,0,0)',
+    JSON.stringify({ type: "authorization_code", query: { client_id: clientId, redirect_uri: BETA } }), later);
+  t.run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (\'v2\',\'v2\',\'not json\',?,0,0)', later);
+  const result = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: [PROD] });
+  assert.equal(result.studioEnableRequired, undefined, "a client that is not live is not locked down");
+  for (const table of ['"oauthConsent"', '"oauthRefreshToken"', '"oauthAccessToken"'])
+    assert.equal(t.rows("SELECT COUNT(*) AS n FROM " + table)[0].n, 0, table);
+  assert.deepEqual(t.rows('SELECT "id" FROM "verification"'), [{ id: "v2" }], "only this client's authorization code is dropped");
+  // The audit row names the new destinations and the ones they replace.
+  const row = t.rows("SELECT target FROM nathan_security_audit WHERE action='mcp_client_redirects' AND outcome='succeeded'")[0];
+  assert.equal(row.target, clientId + " " + PROD + " previous=" + JSON.stringify([BETA]));
+});
+
+test("an MCP delete also removes what Identity Studio attached: the application link and the principal kind", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  t.run("INSERT INTO nathan_applications(id,hostname) VALUES ('levelforge','levelforge.example')");
+  t.run("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES (?,'levelforge',?)", clientId, ADMIN);
+  t.run("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)", clientId, ADMIN);
+  await deleteClient(t.env, PRINCIPAL, { clientId });
+  for (const table of ['"oauthClient"', "nathan_application_clients", "nathan_client_principals", "nathan_mcp_client_registrations"])
+    assert.equal(t.rows("SELECT COUNT(*) AS n FROM " + table)[0].n, 0, table);
+  // An application link alone does not take a client out of MCP's hands; an API resource or principal kind does (above).
+  const again = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+  t.run("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES (?,'levelforge',?)", again.clientId, ADMIN);
+  assert.deepEqual((await updateRedirects(t.env, PRINCIPAL, { clientId: again.clientId, redirectUris: [PROD] })).redirectUris, [PROD]);
+});
+
+test("over MCP a realm host is refused even when the client already has it", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  // Registered before the realm was verified, so it holds a host that is now inside it.
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo, { redirectUris: ["https://app.example.test/cb"] }));
+  t.env.NATHAN_ISSUER = "https://login.example.test";
+  t.env.NATHAN_REALM_APEX = "example.test";
+  t.run("INSERT INTO nathan_domain_realms(apex,issuer_hostname,account_id,zone_id,registered_by,registration_mode) VALUES ('example.test','login.example.test','acct','zone','installer','approved-only')");
+  await assert.rejects(updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: ["https://app.example.test/cb", BETA] }), /domain-wide SSO/);
+  assert.equal(t.rows('SELECT "redirectUris" FROM "oauthClient"')[0].redirectUris, JSON.stringify(["https://app.example.test/cb"]));
+  assert.deepEqual((await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: [BETA] })).redirectUris, [BETA]);
+});
