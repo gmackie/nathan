@@ -13,7 +13,9 @@
  *
  * Appearance (DESIGN.md): both pages take an optional resolved appearance. Empty (the default)
  * renders stock Kumo. The issuer footer, route line, scope text, reason codes and warnings are
- * fixed and cannot be changed by it.
+ * fixed and cannot be changed by it. hostedAppearance() below resolves it for a request: the
+ * operator's instance appearance, with the appearance stored on the OIDC client that the signed
+ * authorization names layered over it.
  */
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -24,14 +26,58 @@ import { renderPage } from "../ui/render.tsx";
 import { AuthLayout } from "../ui/layouts/AuthLayout.tsx";
 import { RefusalPage } from "../ui/layouts/RefusalPage.tsx";
 import { NathanIcon, ProviderIcon } from "../ui/icons.tsx";
-import type { ResolvedAppearance } from "../ui/appearance.ts";
+import { resolveAppearance, type ResolvedAppearance } from "../ui/appearance.ts";
 import { signInLabel } from "../shared/providers.mjs";
+import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
+import { signedOAuthQuery } from "./oauth-query.mjs";
+import type { AuthEnv } from "./env";
 
 export interface HostedPageOptions {
   /** Issuer host for the fixed footer (for example id.example.com). */
   issuer?: string;
-  /** Resolved appearance (resolveAppearance). Omitted: stock Kumo. Storage is NATH-30. */
+  /** Resolved appearance (resolveAppearance, see hostedAppearance). Omitted: stock Kumo. */
   appearance?: ResolvedAppearance;
+}
+
+function json(value: string | null | undefined): unknown {
+  if (!value) return undefined;
+  try { return JSON.parse(value); } catch { return undefined; }
+}
+
+/**
+ * The appearance for a hosted sign-in or consent request, or undefined for stock Kumo.
+ *
+ * Layers (DESIGN.md): the instance appearance (NATHAN_APPEARANCE), then the `appearance` stored in
+ * the metadata of the OIDC client this sign-in is for. Both pass resolveAppearance again here, so a
+ * stored value that no longer validates is ignored rather than trusted.
+ *
+ * The client is taken only from an authorization query that Better Auth signed (`sig`), never from a
+ * bare client_id parameter: otherwise any link could dress Nathan's sign-in page as another
+ * application. A disabled client's appearance is not used. A client that can get administrator MCP
+ * tokens (linked to <issuer>/mcp) never changes the page: that consent always looks like Nathan.
+ *
+ * A credential page must not fail over branding, so every failure falls back: to the instance
+ * appearance alone, then to stock Kumo.
+ */
+export async function hostedAppearance(env: AuthEnv, search: string): Promise<ResolvedAppearance | undefined> {
+  const instance = json(env.NATHAN_APPEARANCE);
+  let app: unknown;
+  try {
+    const query = signedOAuthQuery(search);
+    const clientId = query && await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET) ? new URLSearchParams(query).get("client_id") : null;
+    if (clientId && /^[A-Za-z0-9._-]{1,200}$/.test(clientId)) {
+      const row = await env.DB.prepare(
+        'SELECT c."metadata" AS metadata FROM "oauthClient" c WHERE c."clientId"=?1 AND COALESCE(c."disabled",0)=0 ' +
+        'AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId"=?2) LIMIT 1'
+      ).bind(clientId, new URL(env.NATHAN_ISSUER).origin + "/mcp").first<{ metadata: string | null }>();
+      const metadata = json(row?.metadata);
+      if (metadata && typeof metadata === "object") app = (metadata as Record<string, unknown>).appearance;
+    }
+  } catch { app = undefined; }
+  if (instance === undefined && app === undefined) return undefined;
+  try { return resolveAppearance(instance, app); } catch { /* fall back to the instance layer */ }
+  if (instance === undefined) return undefined;
+  try { return resolveAppearance(instance); } catch { return undefined; }
 }
 
 export interface SignInOptions extends HostedPageOptions {
