@@ -10,6 +10,7 @@ import "./fixtures/ts-modules.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
+import { readFileSync } from "node:fs";
 import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
 import { replaceSourceValues } from "../src/shared/directory-profile.mjs";
 import { isPermissionKey } from "../src/shared/policy.mjs";
@@ -21,7 +22,7 @@ import { MEMBER_TOOLS, MEMBER_READ_TOOLS, MEMBER_WRITE_TOOLS, MEMBER_SCOPES, MEM
 const { executeMemberTool, recentPasskeyOnLiveSession, MemberToolRefusal } = await import("../src/auth/member-mcp-tools.ts");
 const people = await import("../src/auth/people/service.ts");
 const groups = await import("../src/auth/groups/service.ts");
-const { evaluateGroup } = await import("../src/auth/groups/engine.ts");
+const { evaluateGroup, runGroupWork } = await import("../src/auth/groups/engine.ts");
 const { handleOwnerGroupsApi } = await import("../src/auth/groups/owner-api.ts");
 const { handlePeopleApi } = await import("../src/auth/people/api.ts");
 
@@ -92,6 +93,17 @@ test("definitions: exact confirmations in the style of the administrator group t
   assert.equal(memberRequiredConfirm("nathan_my_group_remove_member", { group: "team", email: "jane@example.test" }), "CONFIRM REMOVE MEMBER team jane@example.test");
   assert.equal(memberRequiredConfirm("nathan_my_group", { group: "team" }), "");
   assert.equal(memberRequiredConfirm("nathan_group_member", { group: "team", email: "a@b.test", action: "add" }), "");
+});
+
+test("the executor never asks a service for administrator rights or an administrator projection", () => {
+  const source = readFileSync("src/auth/member-mcp-tools.ts", "utf8");
+  const imports = [...source.matchAll(/from "([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(imports.filter(i => /people-directory|mcp-read-model|mcp-context|studio-api|admin-totp|bootstrap/.test(i)), []);
+  assert.ok(imports.includes("./people/service") && imports.includes("./groups/service"), "the services behind /people and /groups");
+  const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  assert.equal(/admin\s*:\s*true/.test(code), false, "no call is made as an administrator");
+  assert.equal((code.match(/admin\s*:\s*false/g) ?? []).length, 1, "one place builds the actor, as a non-administrator");
+  assert.equal(/isAdmin|mayAdminister|NATHAN_ADMIN_EMAILS|role\s*===?\s*["']admin/.test(code), false, "nothing depends on who is an administrator");
 });
 
 // ---- Fixture ----------------------------------------------------------------------------------------
@@ -467,9 +479,18 @@ test("the passkey requirement: no recent verification on a live session, no writ
   assert.equal((await recentPasskeyOnLiveSession(t.env, "vp", good)).verified, true);
   for (const sessionId of [plain, old, dead, foreign, review, "missing", ""]) assert.equal((await recentPasskeyOnLiveSession(t.env, "vp", sessionId)).verified, false, String(sessionId));
   assert.equal((await recentPasskeyOnLiveSession(t.env, "eng2", good)).verified, false);
-  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_add_member", args), "step_up_required");
   assert.deepEqual(t.members("team").map(m => m.user_id), ["eng2"]);
-  assert.equal((await call(t, { userId: "vp", sessionId: good }, "nathan_my_group_add_member", args)).changed, true);
+  // A passkey verification issues a new session, so the evidence is normally on a different session from the
+  // one the caller's authorization names. That named session must be live; it need not carry the evidence.
+  await refused(call(t, { userId: "vp", sessionId: dead }, "nathan_my_group_add_member", args), "account_unavailable");
+  assert.equal((await call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_add_member", args)).changed, true);
+  // When that evidence ages out, or its session ends, writes stop again.
+  t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch()-901 WHERE session_id=?", good);
+  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "step_up_required");
+  t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch() WHERE session_id=?", good);
+  t.run('DELETE FROM "session" WHERE "id"=?', good);
+  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "step_up_required");
+  assert.deepEqual(t.members("team").map(m => m.user_id), ["eng2", "eng3"]);
   // Reads never need it.
   assert.equal((await call(t, "eng1", "nathan_my_group", { group: "team" })).members.total, 2);
 });
@@ -570,6 +591,20 @@ test("rule and generated groups use the owner page's overrides: include to add, 
     "operation_rejected", "A temporary override ends between one minute and a year from now");
   assert.deepEqual(t.audits("group_override_set").filter(a => a.outcome === "succeeded").map(a => [a.actor, a.target]), [
     ["vp", "eng-rule:outsider:include:temporary"], ["vp", "eng-rule:eng2:exclude:permanent"], ["vp", "eng-rule:outsider:exclude:permanent"]]);
+
+  // A generated group (one per department, owned by vp) takes overrides the same way.
+  await t.op(ROOT, { op: "generator.upsert", id: "dept", name: "Department", kind: "attribute", attribute: "department", owner: "vp@example.test" });
+  await runGroupWork(t.env, { force: true, statements: 2000 });
+  await runGroupWork(t.env, { force: true, statements: 2000 });
+  const support = t.all("SELECT id FROM nathan_groups WHERE kind='generated' AND name='Department: Support'")[0].id;
+  const view = fits("nathan_my_group", await call(t, "vp", "nathan_my_group", { group: support }));
+  assert.deepEqual([view.group.kind, view.relationship.ownerRole, view.can, view.members.total], ["generated", "primary", { changeMembers: true, via: "override" }, 12]);
+  const included = await call(t, "vp", "nathan_my_group_add_member", ADD(support, "eng3@example.test"));
+  assert.deepEqual([included.via, included.override.effect, included.evaluation.added, included.held], ["override", "include", 1, false]);
+  assert.ok(t.members(support).some(m => m.user_id === "eng3" && m.reason === "override"));
+  await refused(call(t, "eng1", "nathan_my_group_add_member", ADD(support, "eng2@example.test")), "step_up_required");
+  t.steppedUp("eng1");
+  await refused(call(t, "eng1", "nathan_my_group_add_member", ADD(support, "eng2@example.test")), "not_found", "Unknown group");
 });
 
 // ---- As on the owner page ---------------------------------------------------------------------------
