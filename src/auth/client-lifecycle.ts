@@ -29,6 +29,7 @@ import { loadVerifiedRealm } from "./domain-realm.ts";
 import { NATHAN_MCP_CLIENT_ID, firstPartyMcpClientEnabled } from "./first-party-mcp-client.ts";
 import { validateCallbackPath } from "../shared/realm.mjs";
 import { resolveAppearance, AppearanceError } from "../ui/appearance.ts";
+import { isPublicRoutableHost } from "@better-auth/core/utils/host";
 import {
   clientName, validateRedirectUris, validateAdminMcpRedirects, applicationTypeFor, newClientSecret, hashClientSecret,
   MAX_REDIRECT_URIS, ADMIN_MCP_PURPOSE, ADMIN_MCP_CLIENT_SCOPES
@@ -298,12 +299,37 @@ export type RedirectPlan = {
   realmCallback: string | null;
 };
 
+/** A DNS host name of two or more labels, as src/mcp/client-registration.mjs requires of an HTTPS redirect URI. */
+const DNS_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+
+/**
+ * What Better Auth refuses when Studio creates a client, and studioRedirect alone lets through:
+ * an HTTPS redirect on a loopback host (web and native clients), and a back-channel logout URI on
+ * a private or reserved address (a gateway's follows its callback, and src/auth/logout-queue.ts
+ * posts signed logout tokens to it). A change writes the row directly, so it refuses them here,
+ * and more: every HTTPS host must be a DNS name of two or more labels whose last label is not a
+ * number. That leaves no `localhost`, no IPv4 or IPv6 literal and no trailing dot.
+ */
+function refuseUnregistrableHosts(urls: URL[], gateway: boolean) {
+  for (const url of urls) {
+    // A native client's private-use scheme has no host.
+    if (url.protocol !== "https:") continue;
+    if (!DNS_HOST.test(url.hostname) || /^\d+$/.test(url.hostname.split(".").at(-1) ?? ""))
+      throw new ClientRefusal("HTTPS redirect URIs need a DNS host name");
+    // Better Auth's own check for a back-channel logout URI (no DNS lookup: names only, such as *.localhost and cloud metadata hosts).
+    if (gateway && !isPublicRoutableHost(url.hostname))
+      throw new ClientRefusal("A gateway's callback must be on a publicly routable host: its back-channel logout URI follows it");
+  }
+}
+
 /**
  * Validates a new redirect URI list with the validators of the client's own kind:
  * - realm client: exactly one callback, on its registered hostname, with a literal callback path
  *   (a gateway's is fixed). Another hostname is another registration, through the realm flow;
  * - MCP-registered and admin MCP clients: validateRedirectUris, plus validateAdminMcpRedirects;
- * - everything else: the rules Studio creates clients with (studioRedirectList in ./admin-service.ts).
+ * - everything else: the rules Studio creates clients with (studioRedirectList in ./admin-service.ts)
+ *   and the ones Better Auth then applies to that creation (refuseUnregistrableHosts).
+ * So a change never stores a redirect URI that creating a client of the same kind would refuse.
  * `keepsRealmHosts` lets a client keep a realm host it already has; the MCP tools pass false.
  */
 export async function planRedirects(env: AuthEnv, facts: ClientFacts, value: unknown, keepsRealmHosts = true): Promise<RedirectPlan> {
@@ -336,6 +362,7 @@ export async function planRedirects(env: AuthEnv, facts: ClientFacts, value: unk
       applicationType: !facts.publicClient ? null : facts.adminMcp && type !== "native" ? null : type };
   } else {
     const urls = checked(() => studioRedirectList(value, { native: facts.native, gateway: facts.gateway }));
+    refuseUnregistrableHosts(urls, facts.gateway);
     plan = { uris: urls.map(url => url.href), applicationType: null, realmCallback: null,
       backchannelLogoutUri: facts.gateway ? urls[0].origin + GATEWAY_BACKCHANNEL : null };
   }

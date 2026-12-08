@@ -223,10 +223,10 @@ Each write is its own route and action. The service audits `attempted`, then `su
 | `POST /clients/delete` | `{ clientId, confirm: "CONFIRM DELETE <clientId>" }` | `{ clientId, deleted: true, origin, removed: { consents, refreshTokens, accessTokens, people, resources, application, registration, realmHostname }, note }` |
 | `POST /clients/appearance` | `{ clientId, appearance }` (the appearance object, or `null` to clear) | `{ clientId, appearance }` |
 
-**Redirect URIs** are exact and must already be in normal form: no wildcard, fragment, backslash or whitespace. The rules are those of the client's kind, the same ones that applied when it was created:
+**Redirect URIs** are exact and must already be in normal form: no wildcard, fragment, backslash or whitespace. The rules are those of the client's kind, the same ones that applied when it was created. Creation goes through Better Auth, which also refuses an HTTPS redirect on a loopback host and a back-channel logout URI on a private or reserved address. A change writes the client directly, so it applies those refusals itself: it never stores a URI that creating a client of the same kind would refuse.
 
-- Studio web clients: an HTTPS URL on a DNS host name. Native clients: an app-claimed HTTPS URL or a reverse-domain private-use scheme.
-- Gateway clients: exactly one URI, on `/__nathan/callback`. The back-channel logout URI moves with its origin.
+- Studio web clients: an HTTPS URL. Native clients: an app-claimed HTTPS URL or a reverse-domain private-use scheme. The host of an HTTPS URL is a DNS name of two or more labels: not `localhost`, not an IP address, and without a trailing dot.
+- Gateway clients: exactly one URI, on `/__nathan/callback`. The back-channel logout URI moves with its origin, so the host must also be publicly routable (not under `.localhost`, not a cloud metadata name).
 - Clients registered over MCP: the registration tool's rules (not the issuer's host; `http` only for `127.0.0.1` and `[::1]`, on public clients).
 - Admin MCP clients (linked to `<issuer>/mcp`): those rules, plus an exact callback path and no query.
 - Domain-wide SSO clients: exactly one callback, on the registered hostname, with a literal path. The realm registration is updated with it. Another hostname is another registration.

@@ -122,9 +122,12 @@ const WEB_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z
 
 /**
  * One redirect URI under the rules Identity Studio applies when it creates a client
- * (createOAuthClient). A redirect change reuses them, so a URI that could not be registered cannot
- * be edited in. `native`: an app-claimed HTTPS or reverse-domain private-use callback, in normal
- * form. Otherwise an exact HTTPS URL on a DNS host name. A gateway's callback path is fixed.
+ * (createOAuthClient). Better Auth then applies its own to the creation: no HTTPS redirect on a
+ * loopback host, and no back-channel logout URI on a private or reserved address. A redirect
+ * change reuses these rules and, because it does not go through Better Auth, adds those refusals
+ * itself (planRedirects in ./client-lifecycle.ts), so a URI that could not be registered cannot be
+ * edited in. `native`: an app-claimed HTTPS or reverse-domain private-use callback, in normal
+ * form. Otherwise an exact HTTPS URL on a host name. A gateway's callback path is fixed.
  */
 export function studioRedirect(raw: unknown, rule: { native?: boolean; gateway?: boolean } = {}): URL {
   if (typeof raw !== "string") throw Error("Invalid redirect URI");

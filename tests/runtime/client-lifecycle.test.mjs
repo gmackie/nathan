@@ -435,6 +435,70 @@ test("what the matrix allows works against Better Auth: realm and gateway redire
   assert.match(repoint.text, /Identity Studio/);
 });
 
+// ---- A change never stores what creation refuses ---------------------------------------------------
+
+test("a redirect change never stores a redirect URI that creating a client of the same kind refuses", async () => {
+  const { sealTo } = await makeKey({ keyDir: await mkdtemp(join(tmpdir(), "nathan-rt-parity-")) });
+  let stage = 0;
+  const studio = (path, body) => async uri => {
+    const made = await post(path, { ...body, redirectUris: [uri] });
+    return made.status === 200 ? made.data.client_id ?? made.data.clientId : null;
+  };
+  const overMcp = extra => async uri => {
+    const key = "parity/s" + (++stage);
+    const made = await mcpCall("nathan_client_register", { app: "parity", stage: "s" + stage, name: "Parity " + key, redirectUris: [uri], confirm: "CONFIRM REGISTER " + key, ...extra });
+    return made.isError ? null : made.value.clientId;
+  };
+  /** Each kind the lifecycle tells apart, made the way that kind is made: Better Auth validates every one of these creations. */
+  const KINDS = {
+    web: { start: "https://parity-web.example.org/cb", create: studio("/clients", { name: "Parity web", kind: "external" }) },
+    spa: { start: "https://parity-spa.example.org/cb", create: studio("/clients", { name: "Parity SPA", kind: "external", publicClient: true }) },
+    native: { start: "org.example.parity:/oauth", create: studio("/clients", { name: "Parity mobile", kind: "native", publicClient: true }) },
+    gateway: { start: "https://parity-gw.example.org/__nathan/callback", path: "/__nathan/callback", create: studio("/clients", { name: "Parity gateway", kind: "gateway" }) },
+    adminMcp: { start: "https://parity-agent.example.org/cb", create: studio("/clients/admin-mcp", { name: "Parity agent" }) },
+    adminMcpConfidential: { start: "https://parity-agent2.example.org/cb", create: studio("/clients", { name: "Parity agent 2", kind: "mcp" }) },
+    mcpPublic: { start: "https://parity-mcp.example.org/cb", create: overMcp({ clientType: "public" }) },
+    mcpConfidential: { start: "https://parity-mcp2.example.org/cb", create: overMcp({ sealTo }) }
+  };
+  const OK = "https://parity.example.org/cb", LOOPBACK = "http://127.0.0.1:7777/cb", PRIVATE_USE = "org.example.parity2:/oauth";
+  const CANDIDATES = [OK, "https://localhost:8443/cb", "https://localhost/cb", "https://127.0.0.1/cb", "https://127.0.0.1:8443/cb", "https://[::1]/cb",
+    "https://10.0.0.5/cb", "https://192.168.1.10/cb", "https://169.254.169.254/cb", "https://intranet/cb", "https://app.localhost/cb",
+    "https://metadata.google.internal/cb", "https://parity.example.org./cb", LOOPBACK, "http://[::1]:7777/cb", "http://localhost:7777/cb",
+    "http://parity.example.org/cb", PRIVATE_USE, "parity://host/cb"];
+
+  const outcome = {};
+  for (const [kind, { start, path, create }] of Object.entries(KINDS)) {
+    // The admin MCP's per-minute write limit is not what this test is about.
+    await db.prepare("DELETE FROM nathan_mcp_limits").run();
+    const id = await create(start);
+    assert.ok(id, kind + " base client");
+    outcome[kind] = {};
+    for (const candidate of CANDIDATES) {
+      const uri = path ? candidate.replace(/\/cb$/, path) : candidate;
+      const createdId = await create(uri);
+      const before = await row(id);
+      const changed = await post("/clients/redirects", { clientId: id, redirectUris: [uri], confirm: "CONFIRM REDIRECTS " + id });
+      outcome[kind][candidate] = [createdId !== null, changed.status === 200];
+      if (createdId === null) {
+        assert.equal(changed.status, 409, kind + ": creation refuses " + uri + ", and a change stored it: " + changed.text);
+        assert.equal(JSON.stringify(await row(id)), JSON.stringify(before), kind + " " + uri);
+      }
+    }
+  }
+  const expect = (kind, candidate, createdToo, changedToo) => assert.deepEqual(outcome[kind][candidate], [createdToo, changedToo], kind + " " + candidate);
+  // Every kind still takes an ordinary HTTPS redirect both ways.
+  for (const kind of Object.keys(KINDS)) expect(kind, OK, true, true);
+  // HTTPS on a loopback host: refused both ways for every kind.
+  for (const kind of Object.keys(KINDS)) for (const uri of ["https://localhost:8443/cb", "https://127.0.0.1/cb", "https://[::1]/cb"]) expect(kind, uri, false, false);
+  // A gateway's back-channel logout URI follows its callback: no private, link-local or metadata host.
+  for (const uri of ["https://10.0.0.5/cb", "https://192.168.1.10/cb", "https://169.254.169.254/cb", "https://app.localhost/cb", "https://metadata.google.internal/cb"])
+    expect("gateway", uri, false, false);
+  // The loopback rules that are legitimate: http on the loopback IP literals for public MCP clients only; a private-use scheme for native clients only.
+  for (const kind of Object.keys(KINDS)) expect(kind, LOOPBACK, kind === "adminMcp" || kind === "mcpPublic", kind === "adminMcp" || kind === "mcpPublic");
+  for (const kind of Object.keys(KINDS)) expect(kind, PRIVATE_USE, kind === "native", kind === "native");
+  for (const kind of Object.keys(KINDS)) expect(kind, "http://localhost:7777/cb", false, false);
+});
+
 // ---- Admin MCP client registered in Studio --------------------------------------------------------
 
 test("an admin MCP client registered in Studio is public, PKCE, disabled until Studio enables it, and always shows consent", async () => {

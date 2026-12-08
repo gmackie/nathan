@@ -363,6 +363,53 @@ test("redirect URIs are 1 to 5 exact URLs under the rules of the client's kind",
   assert.deepEqual(t.rows('SELECT "resourceId" FROM "oauthClientResource" WHERE "clientId"=\'admin-mcp\''), [{ resourceId: ISSUER + "/mcp" }], "still linked to /mcp only");
 });
 
+test("a redirect change refuses the hosts creation refuses: loopback, IP and single-label hosts, and a gateway that is not publicly routable", async () => {
+  const t = await setup();
+  await t.client("web");
+  await t.client("native", { secret: null, authMethod: "none", applicationType: "native", redirectUris: ["io.example.mobile:/oauth"] });
+  await t.client("gateway", { redirectUris: ["https://gw.example.test/__nathan/callback"], backchannel: "https://gw.example.test/__nathan/backchannel", endSession: 1 });
+  await t.client("admin-mcp", { secret: null, authMethod: "none", applicationType: "native", redirectUris: ["https://agent.example.test/callback"], resources: [ISSUER + "/mcp"] });
+  await t.client("mcp-public", { secret: null, authMethod: "none", redirectUris: ["https://app.example.test/cb"] });
+  t.run("INSERT INTO nathan_mcp_client_registrations(registration_key,client_id,claim_token,requested_by,purpose) VALUES ('app/mobile','mcp-public','t','u-admin','sign-in')");
+  const change = (clientId, uri) => t.api("/clients/redirects", { clientId, redirectUris: [uri], confirm: "CONFIRM REDIRECTS " + clientId });
+  const refused = async (clientId, uri, why) => {
+    const before = JSON.stringify(t.row(clientId));
+    const result = await change(clientId, uri);
+    assert.equal(result.status, 409, clientId + " " + uri + " " + result.text);
+    if (why) assert.match(result.error.message, why, clientId + " " + uri);
+    assert.equal(JSON.stringify(t.row(clientId)), before, clientId + " " + uri + " changed the client");
+  };
+
+  // Better Auth refuses an HTTPS loopback redirect on a web client and on a native one. The
+  // lifecycle writes the row itself, so it refuses them too, with every other host that is not a DNS name.
+  for (const uri of ["https://localhost:8443/cb", "https://127.0.0.1/cb", "https://[::1]/cb", "https://10.0.0.5/cb", "https://intranet/cb", "https://0x7f.1/cb"])
+    for (const clientId of ["web", "native"]) await refused(clientId, uri);
+  await refused("web", "https://localhost:8443/cb", /DNS host name/);
+  await refused("native", "https://127.0.0.1/cb", /DNS host name/);
+  // What each kind legitimately has still goes in.
+  assert.equal((await change("web", "https://web2.example.test/cb")).status, 200);
+  assert.equal((await change("native", "https://app.example.test/.well-known/callback")).status, 200);
+  assert.equal((await change("native", "io.example.mobile:/oauth2")).status, 200);
+
+  // A gateway's back-channel logout URI follows its callback, and Nathan posts signed logout
+  // tokens there: Better Auth refuses a private or reserved address at creation, and so does a change.
+  for (const host of ["10.0.0.5", "127.0.0.1", "192.168.1.10", "169.254.169.254", "100.64.0.1", "localhost", "gw.localhost", "metadata.google.internal", "instance-data.ec2.internal"])
+    await refused("gateway", "https://" + host + "/__nathan/callback");
+  await refused("gateway", "https://gw.localhost/__nathan/callback", /publicly routable/);
+  assert.equal(t.row("gateway").backchannelLogoutUri, "https://gw.example.test/__nathan/backchannel");
+  assert.equal((await change("gateway", "https://gw2.example.test/__nathan/callback")).status, 200);
+  assert.equal(t.row("gateway").backchannelLogoutUri, "https://gw2.example.test/__nathan/backchannel");
+
+  // The loopback redirects that public MCP clients legitimately have are http on the IP literals, never https.
+  for (const clientId of ["admin-mcp", "mcp-public"]) {
+    for (const uri of ["https://localhost:3773/oauth/callback", "https://127.0.0.1:3773/oauth/callback", "https://[::1]:3773/oauth/callback"]) await refused(clientId, uri);
+    for (const uri of ["http://127.0.0.1:3773/oauth/callback", "http://[::1]:3773/oauth/callback"]) {
+      assert.equal((await change(clientId, uri)).status, 200, clientId + " " + uri);
+      assert.equal(t.row(clientId).applicationType, "native", clientId + " " + uri);
+    }
+  }
+});
+
 test("hosts in a verified realm go through the realm flow; a realm client keeps one callback on its own hostname", async () => {
   const t = await setup({ realm: true });
   await t.client("outside", { redirectUris: ["https://outside.example.test/cb"] });
