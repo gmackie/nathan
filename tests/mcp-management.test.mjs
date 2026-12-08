@@ -293,6 +293,7 @@ test("the tool catalog is bounded, flags tools that cannot be called, and is aut
   assert.deepEqual(Object.keys(off).sort(), ["active", "clientId", "exp", "grantId", "principalKind", "resource", "scope", "scopes", "sub", "tools"], "everything the check answered before is still there");
 
   await s.refused(...tools("", { op: "enforcement.set", enabled: true, confirm: "CONFIRM STOP ENFORCING MCP TOOLS " + R }), /Explicit confirmation required/);
+  assert.deepEqual(s.audits("mcp_tool_enforcement"), [{ actor: ADMIN.id, action: "mcp_tool_enforcement", target: R, outcome: "rejected" }], "a refusal is logged under the action its success would have");
   const on = await s.ok(...tools("", { op: "enforcement.set", enabled: true, confirm: "CONFIRM ENFORCE MCP TOOLS " + R }));
   assert.deepEqual(on.enforcement, { enabled: true, gate: "never", gateSeenAt: null, state: "unverified" }, "on, but no gate has checked in yet");
   assert.deepEqual((await s.status(reader.token)).tools, { enforced: true, allowed: ["notes_list"], needScopes: { notes_write: ["notes:read", "notes:write"] } });

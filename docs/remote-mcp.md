@@ -165,7 +165,7 @@ A server holds at most 200 tools.
 - A tool that requires a scope that no longer exists is not allowed. Studio flags it `missing_scope`. Deleting a scope therefore never leaves a tool callable without it: the requirement stays on the tool until an administrator changes it.
 - A tool that is switched off is not allowed (`off`).
 
-**Enforcement is a per-server switch**, off for every server that existed before the catalog, so nothing deployed changes behavior.
+**Enforcement is a per-server switch**, off until an administrator switches it on. It is off for every server that existed before the catalog, so nothing deployed changes behavior, and a newly registered server starts with it off too.
 
 - **Off:** the gate does not interfere. Scopes work exactly as before, and the application's own checks decide which tools exist. The catalog can be filled and reviewed in this state.
 - **On:** the gate enforces the catalog. A tool that is not in the catalog is denied.
@@ -194,7 +194,7 @@ With the grant check it already makes, the gate sends its version and the tool n
 - **when a gate last checked in** for the server, at most once every ten minutes. Studio shows `enforced` (switch on, a check-in within a week), `unverified` (switch on, no recent check-in: the application may run an SDK without the gate) or `off`.
 - **the tool names served**, only when a name is new. Studio offers the ones that are not in the catalog as "served by the application, not in the catalog", so an administrator can add them without typing.
 
-Nothing is written per request. Both are reported by the SDK, and over HTTPS by anyone who holds a token for the server, so both are display data: they grant nothing, only valid tool names are kept, and at most 200 per server. An administrator can clear the names.
+Nothing is written per request. Both are reported by the SDK, and over HTTPS by anyone who holds a token for the server, so both are display data: they grant nothing, only valid tool names are kept, and at most 200 per server. An administrator can clear the names. Two reports that arrive at the same moment can lose a name until an isolate of the application restarts and reports it again.
 
 ### Limits
 
@@ -202,6 +202,7 @@ Nothing is written per request. Both are reported by the SDK, and over HTTPS by 
 - **`tools/list` answers delivered some other way are not filtered**: on a separate GET stream (the 2024-11-05 HTTP+SSE transport, or a resumed stream) or under another route. Calls are still checked whenever the call itself goes through `mcp.handle`.
 - **The gate reads requests the way `JSON.parse` does.** An application that parses request bodies with something more lenient could disagree with it about what a request says.
 - **Token scopes remain the hard limit**, with or without a gate.
+- **Tool names are not secret from a connected client.** The grant check's answer lists the tools a token may call and, for the challenge, the tools that are on and mapped but need scopes the token lacks, with those scopes. Over HTTPS that answer goes to whoever presents the token. Tools that are off, unmapped or not in the catalog are never named.
 - An older SDK ignores the tool answer in the grant check. Its server keeps working on scopes, and Studio shows `unverified` when enforcement is switched on for it.
 
 ### Keeping tools in the repository
@@ -325,7 +326,7 @@ One scope at a time. Before anything is written the whole catalog goes through t
 
 ### Clients: `POST /mcp/servers/clients`
 
-- `client.remove` `{clientId, confirm: "CONFIRM REMOVE MCP CLIENT <clientId>"}` deletes a dynamic registration with every connection it has on every server. Its tokens fail the grant check at once, it cannot refresh, and applications refuse it within the cache window.
+- `client.remove` `{clientId, confirm: "CONFIRM REMOVE MCP CLIENT <clientId>"}` deletes a dynamic registration with every connection it has on every server. Its tokens fail the grant check at once, it cannot refresh, and applications refuse it within the cache window. It is not a ban: registration is open, so the same software can register again as a new client, and then needs a person's consent again.
 - `client.revoke` `{identifier, clientId, confirm: "CONFIRM REVOKE MCP CLIENT <clientId> ON <identifier>"}` ends all of one client's connections on one server and keeps the registration.
 
 ### Consent preview: `POST /mcp/servers/consent-preview`

@@ -292,14 +292,22 @@ async function commit(env: AuthEnv, actor: string, action: string, target: strin
   }
 }
 const bounded = (text: string) => text.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 400) || "-";
+/** The audit action of each operation: the one its success is recorded under, so a refusal sits next to it in the log. */
+const AUDIT_ACTIONS: Record<string, string> = {
+  "scope.create": "mcp_scope_create", "scope.update": "mcp_scope_update", "scope.delete": "mcp_scope_delete",
+  "alias.set": "mcp_alias_set", "alias.remove": "mcp_alias_remove", "full.set": "mcp_full_set",
+  "tool.create": "mcp_tool_create", "tool.update": "mcp_tool_update", "tool.delete": "mcp_tool_delete",
+  "enforcement.set": "mcp_tool_enforcement", "served.clear": "mcp_tools_served_clear", "sync": "mcp_tools_sync",
+  "client.remove": "mcp_client_remove", "client.revoke": "mcp_client_revoke"
+};
 /** Runs an operation and audits a refusal before commit as "rejected", like the RBAC service. */
-async function audited<T>(env: AuthEnv, actor: string, body: any, operations: readonly string[], prefix: string, run: () => Promise<T>): Promise<T> {
+async function audited<T>(env: AuthEnv, actor: string, body: any, operations: readonly string[], run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {
     if (!(error && typeof error === "object" && auditedFailures.has(error))) {
       const known = operations.includes(body?.op);
       const parts = known ? [body.identifier, body.scope ?? body.alias ?? body.name ?? body.clientId] : [body?.op];
-      await audit(env, actor, known ? prefix + String(body.op).replace(".", "_") : prefix + "unknown",
+      await audit(env, actor, known ? AUDIT_ACTIONS[body.op] : "mcp_unknown_operation",
         bounded(parts.filter(p => typeof p === "string" && p).join(" ")), "rejected").catch(() => {});
     }
     throw error;
@@ -334,7 +342,7 @@ export const MCP_SCOPE_OPERATIONS = ["scope.create", "scope.update", "scope.dele
  * a sensitive scope is never implied by an alias, the Full access marker or `requires`.
  */
 export function applyMcpScopeOperation(env: AuthEnv, body: any, actor: string) {
-  return audited(env, actor, body, MCP_SCOPE_OPERATIONS, "mcp_", () => scopeOperation(env, body, actor));
+  return audited(env, actor, body, MCP_SCOPE_OPERATIONS, () => scopeOperation(env, body, actor));
 }
 async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<Record<string, unknown>> {
   const op = body?.op;
@@ -444,7 +452,7 @@ const describeTool = (tool: { scopes: string[]; enabled: boolean; effect: string
 export const MCP_TOOL_OPERATIONS = ["tool.create", "tool.update", "tool.delete", "enforcement.set", "served.clear", "sync"] as const;
 /** POST /mcp/servers/tools: the tool catalog, its enforcement switch and the manifest import. */
 export function applyMcpToolOperation(env: AuthEnv, body: any, actor: string) {
-  return audited(env, actor, body, MCP_TOOL_OPERATIONS, "mcp_", () => toolOperation(env, body, actor));
+  return audited(env, actor, body, MCP_TOOL_OPERATIONS, () => toolOperation(env, body, actor));
 }
 async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Record<string, unknown>> {
   const op = body?.op;
@@ -543,7 +551,7 @@ export const MCP_CLIENT_OPERATIONS = ["client.remove", "client.revoke"] as const
  * grant check at once, and reach the application within the SDK's cache window.
  */
 export function applyMcpClientOperation(env: AuthEnv, body: any, actor: string) {
-  return audited(env, actor, body, MCP_CLIENT_OPERATIONS, "mcp_", () => clientOperation(env, body, actor));
+  return audited(env, actor, body, MCP_CLIENT_OPERATIONS, () => clientOperation(env, body, actor));
 }
 async function clientOperation(env: AuthEnv, body: any, actor: string): Promise<Record<string, unknown>> {
   const op = body?.op;
