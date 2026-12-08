@@ -10,7 +10,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import {
-  CheckField, Code, DataTable, ErrorBanner, Form, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
+  CheckField, Code, DataTable, ErrorBanner, Facts, Form, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, Subsection, TextField,
   useAction, useFields, useLoad, when
 } from "../kit.tsx";
 
@@ -165,7 +165,7 @@ function Lifecycle({ id }: { id: string }) {
                 <Button size="sm" variant="secondary-destructive" onClick={() => action.run(confirm => apiPost("/scim/users",
                   { op: "unlink", connection: id, scimId: r.scimId, confirm }), { confirm: confirmations.scim.unlink(r), after })}>Unlink</Button>
               </Row>) : null }]} /> : null}
-        {v?.errors?.length ? <Subsection title="Recent errors"><JsonView value={v.errors} label="Errors" /></Subsection> : null}
+        {v?.errors?.length ? <Subsection title="Recent errors"><Facts value={v.errors} label="Errors" /></Subsection> : null}
       </Subsection>
       <Subsection title="Reconciliation outbox">
         <Prose>Directory changes are applied to Nathan in order. If one can never be applied, the connection answers 503 to every later change. Review the
@@ -176,7 +176,7 @@ function Lifecycle({ id }: { id: string }) {
             { op: "skip", connection: id, kind: head.kind, id: head.resourceId, seq: head.seq, confirm }),
             { confirm: confirmations.scim.skip(head), after: () => { void outbox.reload(); } })}>Skip the failing head entry</Button>
         </Row>
-        {outbox.error ? <ErrorBanner error={outbox.error} /> : <JsonView value={outbox.data} label="Outbox head" />}
+        {outbox.error ? <ErrorBanner error={outbox.error} /> : <Facts value={outbox.data} label="Outbox head" empty="The outbox is empty." />}
       </Subsection>
       {action.view}
     </Section>
