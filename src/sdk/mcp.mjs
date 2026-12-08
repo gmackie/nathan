@@ -537,8 +537,8 @@ export function nathanMcp(env, options) {
    */
   async function gated(request, user, handler) {
     const rules = gateRules.get(user) ?? { enforced: true, allowed: new Set(), needScopes: {} };
-    // Only POST carries JSON-RPC requests. Everything else (GET streams, DELETE) passes through.
-    if (request.method !== "POST") return handler(user);
+    // A request without a body carries no JSON-RPC message (GET streams, DELETE): inspect() skips it.
+    // Any request with one is inspected, whatever its method.
     const inspected = await inspect(request, rules.enforced);
     if ("refuse" in inspected) return inspected.refuse;
     if ("skip" in inspected) return handler(user);

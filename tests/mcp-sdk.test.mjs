@@ -328,6 +328,12 @@ test("enforced: what the gate cannot inspect is refused, within a bound", async 
   assert.equal((await through(mcp, new Request(RESOURCE, { method: "POST", headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
   assert.equal((await through(mcp, new Request(RESOURCE, { method: "DELETE", headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
   assert.equal((await through(mcp, new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
+  // The method does not matter: a body that carries a disallowed call is refused however it is sent.
+  for (const method of ["PUT", "PATCH", "DELETE"]) {
+    const sent = await through(mcp, new Request(RESOURCE, { method, body: JSON.stringify(callOf("notes_export")), headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" } }));
+    assert.equal(sent.ran, 0, method);
+    assert.equal((await sent.response.json()).error.code, -32602, method);
+  }
   // A route that does not serve MCP opts out, and then nothing is inspected.
   let ran = 0;
   await mcp.handle(rpc("not json"), () => { ran++; return new Response("ok"); }, { gate: false });
