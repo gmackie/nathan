@@ -609,7 +609,9 @@ export async function mcpConsentPreview(env: AuthEnv, body: any) {
   const catalog = buildCatalog({ full: config.full, aliases: config.aliases, permissions, metadata: config.scopes });
 
   // The client is described by the rules of a real registration (name characters, exact redirect URI).
-  const client = parseRegistration({ redirect_uris: [body.redirectUri ?? "http://127.0.0.1/callback"], client_name: body.clientName ?? "Example MCP client" }, new Set());
+  let client: ReturnType<typeof parseRegistration>;
+  try { client = parseRegistration({ redirect_uris: [body.redirectUri ?? "http://127.0.0.1/callback"], client_name: body.clientName ?? "Example MCP client" }, new Set()); }
+  catch (error) { throw Error("Invalid example client: " + (error instanceof Error ? error.message : "refused")); }
   const requested = parseRequestedScopes(catalog, body.scope === undefined || body.scope === null ? catalog.entries.map(e => e.scope).join(" ") : body.scope);
   if (!requested) throw Error("Invalid scope: a requested scope is not offered by this MCP server");
 
