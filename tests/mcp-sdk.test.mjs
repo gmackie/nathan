@@ -215,10 +215,19 @@ test("while enforcement is off the gate does not interfere", async () => {
       assert.equal(JSON.parse(seenBody).params.name, name, "the handler reads the body the client sent");
     }
     const original = listed();
-    const list = await through(mcp, rpc(LIST, { "Content-Length": String(JSON.stringify(LIST).length) }), () => original);
+    const list = await through(mcp, rpc(LIST), () => original);
     assert.equal(list.response, original, "the handler's own response object goes out");
     assert.deepEqual((await list.response.json()).result.tools.map(t => t.name), TOOLS.map(t => t.name));
     for (const body of ["not json", "[]", "7", "x".repeat(2_000_000)]) assert.equal((await through(mcp, rpc(body))).ran, 1, body.slice(0, 20));
+    // Only a JSON body is looked at, and only its first few kilobytes: nothing else is read at all.
+    let pulled = 0;
+    // highWaterMark 0: the stream produces a chunk only when someone reads it.
+    const upload = () => new ReadableStream({ pull(controller) { pulled += 1024; if (pulled > 64 * 1024) controller.close(); else controller.enqueue(new Uint8Array(1024).fill(32)); } }, { highWaterMark: 0 });
+    const streamed = type => new Request(RESOURCE, { method: "POST", body: upload(), duplex: "half", headers: { Authorization: "Bearer " + TOKEN, "Content-Type": type } });
+    let ran = 0;
+    await mcp.handle(streamed("application/octet-stream"), () => { ran++; assert.equal(pulled, 0, "not a JSON request: the gate read nothing"); return new Response("ok"); });
+    await mcp.handle(streamed("application/json"), () => { ran++; assert.ok(pulled > 0 && pulled <= 16 * 1024, "at most a few kilobytes (" + pulled + ")"); return new Response("ok"); });
+    assert.equal(ran, 2);
     assert.equal((await through(mcp, rpc([callOf("a"), callOf("b", 2)]))).ran, 1, "batches pass");
     assert.equal((await through(mcp, new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
   }

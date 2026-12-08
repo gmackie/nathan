@@ -410,9 +410,9 @@ export function nathanMcp(env, options) {
     const declared = request.headers.get("Content-Length");
     const length = declared !== null && /^\d+$/.test(declared.trim()) ? Number(declared) : null;
     if (length !== null && length > limit) return tooLarge();
-    // While enforcement is off the gate only looks, and only at small requests of a known size:
-    // it never buffers a stream it has no reason to read.
-    if (!enforced && length === null) return { skip: true };
+    // While enforcement is off the gate only looks, and only at what can be an MCP request: a JSON
+    // body, of which it reads at most a few kilobytes.
+    if (!enforced && (request.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") return { skip: true };
     let bytes;
     try { bytes = await readBounded(request.clone().body, limit); }
     catch { return enforced ? { refuse: refuseRequest(400, RPC_INVALID_REQUEST, "the request body could not be read") } : { skip: true }; }
