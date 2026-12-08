@@ -187,6 +187,6 @@ test("the resource service itself refuses a move or an unexpected update under a
 });
 
 test("reserved issuer paths are refused with or without a trailing slash", () => {
-  for (const path of ["/mcp", "/mcp/", "/directory", "/directory/"])
+  for (const path of ["/mcp", "/mcp/", "/directory", "/directory/", "/people", "/people/"])
     assert.throws(() => validateAudience(ORIGIN + path, ORIGIN), /reserved/);
 });
