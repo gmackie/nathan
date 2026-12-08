@@ -1,8 +1,8 @@
 import { resolveAppearance } from "../ui/appearance.ts";
 import { ENROLLMENT_CODE_SECONDS, enrollmentCodeDigest, newEnrollmentCode } from "../shared/enrollment-code.mjs";
-import { isReverseDomainPrivateUseRedirectUri } from "@better-auth/core/utils/redirect-uri";
 import { allowsAdminTotp, managementEmail, type AuthEnv } from "./env.ts";
 import { userBanned } from "../shared/token-claims.mjs";
+import { studioRedirect, studioRedirectList, applicationLinkStatements } from "./client-lifecycle.ts";
 
 export type AdminActor = { id:string; email:string; role:"admin"; emailVerified:true };
 export function isAdminUser(user: unknown, env:AuthEnv): user is AdminActor {
@@ -30,6 +30,50 @@ export async function listApplications(env:AuthEnv) {
   const rows=await env.DB.prepare("SELECT id,hostname,enabled,access_mode AS accessMode,created_at,updated_at FROM nathan_applications ORDER BY id LIMIT 200")
     .all<{id:string;hostname:string;enabled:number;accessMode:string;created_at:number;updated_at:number}>();
   return rows.results;
+}
+const APPLICATION_ID=/^[a-z][a-z0-9-]{0,62}$/;
+const applicationRow="a.id,a.display_name AS name,a.hostname,a.enabled,a.access_mode AS accessMode,a.created_at AS createdAt,a.updated_at AS updatedAt";
+/** Refused application input or an unknown application; the message is safe to show. */
+export class ApplicationRefusal extends Error {}
+/**
+ * Applications with search and paging, and how much hangs off each one. The counts come from rows
+ * that carry the application's id (roles and grants, token audiences, MCP servers, SAML service
+ * providers) and from the explicit client link (0056). No hostname is compared anywhere.
+ */
+export async function searchApplications(env:AuthEnv,query:{q?:string;offset?:number;limit?:number}={}){
+  const q=(query.q??"").trim().slice(0,200);
+  const limit=Math.min(Math.max(Math.trunc(query.limit??50),1),100);
+  const offset=Math.min(Math.max(Math.trunc(query.offset??0),0),100000);
+  const where=" FROM nathan_applications a WHERE ?1='' OR instr(lower(a.id),lower(?1))>0 OR instr(lower(a.hostname),lower(?1))>0 "+
+    "OR instr(lower(COALESCE(a.display_name,'')),lower(?1))>0";
+  const count=(table:string,column="app_id")=>"(SELECT count(*) FROM "+table+" x WHERE x."+column+"=a.id)";
+  const [rows,total]=await env.DB.batch([
+    env.DB.prepare("SELECT "+applicationRow+","+count("nathan_application_clients")+" AS clients,"+count("nathan_token_audiences")+" AS audiences,"+
+      count("nathan_mcp_resources")+" AS mcpServers,"+count("nathan_saml_service_providers")+" AS samlServiceProviders,"+
+      count("nathan_rbac_roles")+" AS roles,"+count("nathan_rbac_grants")+" AS grants"+where+" ORDER BY a.id LIMIT ?2 OFFSET ?3").bind(q,limit,offset),
+    env.DB.prepare("SELECT count(*) AS n"+where).bind(q)
+  ]);
+  const applications=((rows.results??[]) as any[]).map(({clients,audiences,mcpServers,samlServiceProviders,roles,grants,enabled,...app})=>
+    ({...app,enabled:enabled===1,counts:{clients,audiences,mcpServers,samlServiceProviders,roles,grants}}));
+  const n=Number((total.results?.[0] as {n?:number}|undefined)?.n??0);
+  return {applications,page:{offset,limit,total:n,nextOffset:offset+applications.length<n?offset+applications.length:null}};
+}
+/** Sets or clears (null) an application's display name. Its id stays the key everywhere. */
+export async function setApplicationName(env:AuthEnv,input:any,actor:string){
+  if(typeof input?.id!=="string"||!APPLICATION_ID.test(input.id))throw new ApplicationRefusal("Invalid application id");
+  const name=input.name===null||input.name===undefined?null:typeof input.name==="string"?input.name.trim():"";
+  if(name!==null&&(!name||name.length>100||/[\x00-\x1f\x7f<>]/.test(name)))throw new ApplicationRefusal("The name must be 1-100 printable characters");
+  // The change and its audit row commit together; an unknown application writes neither.
+  const [changed]=await env.DB.batch([
+    env.DB.prepare("UPDATE nathan_applications SET display_name=?,updated_at=unixepoch() WHERE id=? RETURNING id").bind(name,input.id),
+    env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,'application_rename',?,'succeeded' WHERE changes()=1")
+      .bind(crypto.randomUUID(),actor,input.id+" name="+JSON.stringify(name))
+  ]);
+  if(!changed.results?.length){
+    await audit(env,actor,"application_rename",input.id,"refused").catch(()=>{});
+    throw new ApplicationRefusal("Unknown application");
+  }
+  return {id:input.id,name};
 }
 export async function listSso(env:AuthEnv) {
   const rows=await env.DB.prepare('SELECT "providerId" AS id, "issuer" AS issuer, "domain" AS domain, "organizationId" AS organizationId, "oidcConfig" IS NOT NULL AS oidc, "samlConfig" IS NOT NULL AS saml, "domainVerified" AS domainVerified FROM "ssoProvider" ORDER BY "providerId" LIMIT 100')
@@ -70,31 +114,46 @@ export async function setApplicationEnabled(env:AuthEnv,id:string,enabled:boolea
   await audit(env,actor,enabled?"application_enable":"application_disable",id,"succeeded");
   return {id,enabled};
 }
+/**
+ * Links a client that was just created to its application. Never throws: the client's one-time
+ * secret is already issued, so a failed link is reported in the result instead.
+ */
+async function linkCreatedClient(env:AuthEnv,client:any,application:string,actor:string){
+  if(typeof client?.client_id!=="string")return {application:null,applicationNote:"The client was created but could not be linked; link it from the application's page."};
+  try{
+    await env.DB.batch(applicationLinkStatements(env,client.client_id,application,actor));
+    return {application};
+  }catch{
+    await audit(env,actor,"client_app_link",client.client_id+" app="+application,"failed").catch(()=>{});
+    return {application:null,applicationNote:"The client was created but could not be linked; link it from the application's page."};
+  }
+}
 export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,input:any,actor:string){
   if(typeof input?.name!=="string" || !input.name.trim() || input.name.length>100)throw Error("Invalid client name");
   if(!["external","worker","gateway","mcp","native"].includes(input.kind))throw Error("Invalid client kind");
   const native = input.kind === "native";
   if(native && input.publicClient !== undefined && input.publicClient !== true)throw Error("Native clients must be public");
   if(input.publicClient && input.kind==="gateway")throw Error("Gateway must be confidential");
-  let redirect:URL;
-  try{redirect=new URL(input.redirectUri);}catch{throw Error("Invalid redirect URI");}
-  if(native) {
-    const privateUse = isReverseDomainPrivateUseRedirectUri(redirect) && redirect.protocol.length <= 254 &&
-      redirect.protocol.slice(0, -1).split(".").every(label => label.length <= 63);
-    if((redirect.protocol !== "https:" && !privateUse) || input.redirectUri !== redirect.href ||
-        input.redirectUri.length > 2048 || /[\s\\*#]|%2a/i.test(input.redirectUri) || redirect.username || redirect.password)
-      throw Error("Native clients require an exact app-claimed HTTPS or reverse-domain private-use callback");
-  } else if(typeof input.redirectUri !== "string" || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(redirect.hostname) ||
-      redirect.protocol!=="https:" || redirect.username || redirect.password || redirect.hash || redirect.origin==="null") {
-    throw Error("Clients require an exact HTTPS redirect URL");
-  }
-  if(input.kind==="gateway" && redirect.pathname!=="/__nathan/callback")throw Error("Gateway callback must use /__nathan/callback");
+  // One URI (redirectUri, as before) or 1 to 5 exact URIs (redirectUris), each under the kind's rule.
+  if(input.redirectUris!==undefined && input.redirectUri!==undefined)throw Error("Give redirectUri or redirectUris, not both");
+  const rule={native,gateway:input.kind==="gateway"};
+  const redirects=input.redirectUris!==undefined?studioRedirectList(input.redirectUris,rule):[studioRedirect(input.redirectUri,rule)];
+  const redirect=redirects[0], redirectUris=redirects.map(url=>url.href);
   if (input.appearance !== undefined) resolveAppearance(env.NATHAN_APPEARANCE ? JSON.parse(env.NATHAN_APPEARANCE) : undefined, input.appearance);
   if (input.startDisabled !== undefined && typeof input.startDisabled !== "boolean") throw Error("Invalid start-disabled setting");
+  // Optional: the application this client belongs to. Named by the administrator, never inferred.
+  let application:string|null=null;
+  if(input.application!==undefined && input.application!==null && input.application!==""){
+    if(typeof input.application!=="string" || !/^[a-z][a-z0-9-]{0,62}$/.test(input.application))throw Error("Invalid application id");
+    if(input.kind==="mcp")throw Error("An MCP administrator client belongs to Nathan itself, not to an application");
+    if(!await env.DB.prepare("SELECT 1 FROM nathan_applications WHERE id=? LIMIT 1").bind(input.application).first())throw Error("Unknown application");
+    application=input.application;
+  }
   const extras=input.kind==="gateway" ? {backchannel_logout_uri:redirect.origin+"/__nathan/backchannel",enable_end_session:true} : {};
   const resource=input.kind==="mcp" ? {resources:[new URL(env.NATHAN_ISSUER).origin+"/mcp"]} : {};
-  const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin);
-  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037).
+  const target = input.kind + ":" + (redirect.origin === "null" ? redirect.protocol : redirect.origin) +
+    (redirects.length > 1 ? " +" + (redirects.length - 1) : "");
+  // NATH-23: the reservation makes the inserted client disabled in the same statement (0037; several URIs, 0056).
   const registration = input.startDisabled === true ? crypto.randomUUID() : undefined;
   const metadata = {
     ...(input.appearance === undefined ? {} : { appearance: input.appearance }),
@@ -102,13 +161,13 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
   };
   await audit(env,actor,"client_create",target,"attempted");
   if (registration) await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
-    .bind(registration, actor, redirect.href).run();
+    .bind(registration, actor, redirects.length === 1 ? redirect.href : JSON.stringify(redirectUris)).run();
   try {
     const client=await auth.api.adminCreateOAuthClient({
       headers,body:{
         client_name:input.name.trim(),
         ...(Object.keys(metadata).length ? { metadata } : {}),
-        redirect_uris:[redirect.href],
+        redirect_uris:redirectUris,
         token_endpoint_auth_method:native || input.publicClient ? "none" : "client_secret_basic",
         application_type:native ? "native" : "web",
         grant_types:["authorization_code","refresh_token"],
@@ -130,10 +189,10 @@ export async function createOAuthClient(auth:any,env:AuthEnv,headers:Headers,inp
         throw Error("Client was not created disabled; it was disabled for review and its secret withheld");
       }
       await audit(env,actor,"client_create",target,"succeeded_disabled");
-      return { ...client, disabled: true };
+      return { ...client, disabled: true, ...(application ? await linkCreatedClient(env,client,application,actor) : {}) };
     }
     await audit(env,actor,"client_create",target,"succeeded");
-    return client;
+    return application ? { ...client, ...await linkCreatedClient(env,client,application,actor) } : client;
   } catch(e) {
     await audit(env,actor,"client_create",target,"failed");
     throw e;
