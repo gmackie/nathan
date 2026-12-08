@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nathan IAM suite: Studio refresh and MCP server management</title>
+<style>
+  :root {
+    --bg: #f6f3ec; --surface: #fffdf8; --ink: #1d1c1a; --muted: #6a665e;
+    --line: #ddd6c8; --accent: #0b6e6e; --accent-soft: #dcefec;
+    --warn: #8a5a00; --warn-soft: #fbefd0; --bad: #a3271f; --bad-soft: #fbe3df;
+    --info: #2b4f9e; --info-soft: #e3eaf8; --spark: #c2410c;
+    --display: "Avenir Next", Futura, "Segoe UI", sans-serif;
+    --body: "Iowan Old Style", Palatino, Georgia, serif;
+    --mono: "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.62 var(--body); }
+  main { max-width: 920px; margin: 0 auto; padding: 0 1.25rem 5rem; }
+
+  header.hero {
+    background:
+      repeating-linear-gradient(0deg, rgba(255,255,255,.055) 0 1px, transparent 1px 28px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,.055) 0 1px, transparent 1px 28px),
+      linear-gradient(135deg, #073f43 0%, #0b6e6e 58%, #114c7a 100%);
+    color: #f4fbfa; padding: 3.5rem 1.25rem 2.25rem; margin-bottom: 2rem; border-bottom: 4px solid var(--spark);
+  }
+  .hero-inner { max-width: 920px; margin: 0 auto; }
+  h1 { font: 800 2.35rem/1.15 var(--display); letter-spacing: -.02em; margin: 0 0 .6rem; }
+  .kicker { font: 700 .78rem var(--display); text-transform: uppercase; letter-spacing: .2em; color: #ffd9c2; margin-bottom: .75rem; }
+  .meta { color: #cfe6e3; font: .9rem var(--display); margin: 0; }
+  .meta span + span::before { content: "·"; margin: 0 .5rem; }
+  .meta code { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.2); color: #fff; }
+
+  h2 { font: 750 1.4rem var(--display); margin: 3rem 0 .75rem; padding-bottom: .35rem; border-bottom: 2px solid var(--ink); }
+  h3 { font: 700 1.05rem var(--display); margin: 1.6rem 0 .45rem; }
+  p { margin: .5rem 0 1rem; max-width: 74ch; }
+  li { max-width: 74ch; }
+  a { color: var(--accent); }
+
+  .badge { display: inline-block; padding: .12rem .6rem; border-radius: 999px; font: 700 .7rem var(--display); letter-spacing: .04em; vertical-align: middle; white-space: nowrap; }
+  .badge.draft { background: #ffe3d2; color: #8f2f07; }
+  .badge.done, .badge.have { background: var(--accent-soft); color: var(--accent); }
+  .badge.todo { background: #ebe6da; color: var(--muted); }
+  .badge.risk, .badge.partial { background: var(--warn-soft); color: var(--warn); }
+  .badge.blocked, .badge.missing { background: var(--bad-soft); color: var(--bad); }
+  .badge.info { background: var(--info-soft); color: var(--info); }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .75rem; margin: 1.5rem 0; }
+  .stat { background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--accent); border-radius: 10px; padding: .9rem 1rem; }
+  .stat b { display: block; font: 800 1.9rem/1.1 var(--display); color: var(--accent); }
+  .stat span { color: var(--muted); font: .76rem var(--display); text-transform: uppercase; letter-spacing: .07em; }
+
+  .progress { display: flex; gap: 4px; height: 10px; margin: .75rem 0 2rem; }
+  .progress i { flex: 1; border-radius: 5px; background: var(--line); }
+  .progress i.done { background: var(--accent); }
+  .progress i.active { background: var(--spark); }
+
+  .timeline { list-style: none; margin: 1rem 0; padding: 0 0 0 1.4rem; border-left: 2px solid var(--line); }
+  .timeline li { position: relative; padding: 0 0 1.1rem; }
+  .timeline li::before { content: ""; position: absolute; left: -1.78rem; top: .4rem; width: .65rem; height: .65rem; border-radius: 50%; background: var(--bg); border: 2px solid var(--muted); }
+  .timeline li.active::before { border-color: var(--spark); background: #ffe3d2; }
+  .timeline b { font-family: var(--display); }
+
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: .75rem 0 1.25rem; font-size: .9rem; }
+  th { text-align: left; color: var(--muted); font: 700 .72rem var(--display); text-transform: uppercase; letter-spacing: .06em; }
+  th, td { padding: .5rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  code { background: #efeadf; border: 1px solid var(--line); border-radius: 4px; padding: .05rem .3rem; font: .82em var(--mono); }
+  pre { background: #efeadf; border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; font: .82rem/1.5 var(--mono); }
+  pre code { border: none; background: none; padding: 0; }
+  ul { padding-left: 1.3rem; }
+
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.25rem; margin: 1rem 0; }
+  .goals { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 680px) { .goals { grid-template-columns: 1fr; } h1 { font-size: 1.8rem; } }
+  .goals h3 { margin-top: 0; }
+  details { border: 1px solid var(--line); border-radius: 10px; padding: .6rem .9rem; margin: .6rem 0; background: var(--surface); }
+  summary { cursor: pointer; font: 700 .98em var(--display); }
+  .callout { border-left: 4px solid var(--spark); background: #fff1e6; border-radius: 0 10px 10px 0; padding: .75rem 1rem; margin: 1rem 0; }
+  .callout.calm { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout p { margin: .25rem 0; }
+
+  figure.diagram { margin: 1.25rem 0 .25rem; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; overflow-x: auto; text-align: center; }
+  figure.diagram svg { max-width: 100%; height: auto; min-width: 560px; }
+  figure.diagram figcaption, figure.wire figcaption { color: var(--muted); font: .84rem var(--display); margin-top: .7rem; text-align: center; }
+
+  /* Wireframes: grey boxes only, to show layout and not visual design. */
+  figure.wire { margin: 1.25rem 0; }
+  .frame { display: grid; grid-template-columns: 170px 1fr; border: 2px solid var(--ink); border-radius: 10px; overflow: hidden; background: var(--surface); font: .78rem/1.35 var(--display); }
+  @media (max-width: 680px) { .frame { grid-template-columns: 1fr; } .frame .side { border-right: none; border-bottom: 1px solid var(--line); } }
+  .frame .side { background: #f0ece2; border-right: 1px solid var(--line); padding: .7rem .6rem; }
+  .frame .side b { display: block; margin-bottom: .5rem; }
+  .frame .side span { display: block; padding: .28rem .5rem; border-radius: 6px; color: var(--muted); }
+  .frame .side span.on { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+  .frame .body { padding: .8rem .9rem; min-width: 0; }
+  .crumb { color: var(--muted); margin-bottom: .3rem; }
+  .wtitle { font-weight: 800; font-size: 1.05rem; margin-bottom: .5rem; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .25rem; border-bottom: 1px solid var(--line); margin-bottom: .6rem; }
+  .tabs span { padding: .28rem .6rem; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs span.on { color: var(--accent); border-bottom-color: var(--accent); font-weight: 700; }
+  .wrow { display: grid; grid-template-columns: 1.3fr 1.6fr .8fr auto; gap: .5rem; align-items: center; padding: .38rem .5rem; border: 1px solid var(--line); border-radius: 6px; margin-bottom: .3rem; }
+  .wrow.head { border: none; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-size: .68rem; padding-bottom: 0; }
+  .wrow code { font-size: .92em; }
+  .btn { display: inline-block; border: 1px solid var(--ink); border-radius: 6px; padding: .1rem .5rem; white-space: nowrap; }
+  .btn.pri { background: var(--ink); color: #fff; }
+  .wcards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .5rem; margin-bottom: .6rem; }
+  .wcards div { border: 1px solid var(--line); border-radius: 6px; padding: .5rem; }
+  .wcards b { display: block; }
+  .wnote { color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="hero-inner">
+    <div class="kicker">Implementation plan</div>
+    <h1>Nathan IAM suite: Studio refresh and MCP server management <span class="badge draft">Draft</span></h1>
+    <p class="meta">
+      <span>2026-12-08</span>
+      <span>repo: <code>nathan</code> @ <code>main</code></span>
+      <span>author: Claude</span>
+    </p>
+  </div>
+</header>
+<main>
+
+  <div class="stats">
+    <div class="stat"><b>23 → 7</b><span>Top-level sidebar entries</span></div>
+    <div class="stat"><b>6</b><span>Phases</span></div>
+    <div class="stat"><b>34</b><span>Admin MCP tools, none manageable in Studio today</span></div>
+    <div class="stat"><b>15+</b><span>Fields that ask for a typed record ID</span></div>
+  </div>
+  <div class="progress" aria-label="Phase progress"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+
+  <h2>Overview</h2>
+  <p>Nathan's backend already covers most of an identity and access suite: an OIDC provider, a SAML identity provider, inbound SAML and SCIM, per-application roles, token audiences, and an OAuth authorization server for remote MCP servers with per-scope consent. Identity Studio has not kept up. It is 23 flat panels of stacked forms, several core tasks cannot be done in it at all, and MCP management is one form with a JSON text area plus a read-only inventory.</p>
+  <p>This plan does three things, in order:</p>
+  <ul>
+    <li><strong>Rebuilds Studio's structure</strong> around the jobs an administrator does most: connect an application, decide who gets in, manage a person, add an MCP server, connect a directory, and see what happened.</li>
+    <li><strong>Makes MCP servers a managed resource</strong>: a page per server with its scopes, tools, clients and connections, a structured scope editor, and a tool catalog with switches that the server SDK enforces.</li>
+    <li><strong>Closes the backend gaps the new screens expose</strong>: editing and deleting OAuth clients, rotating secrets, sessions and consents per person, and a searchable audit log.</li>
+  </ul>
+  <div class="callout calm">
+    <p><strong>Reading of "MCP server management".</strong> This plan reads it as managing the MCP servers that use Nathan for sign-in and consent, plus Nathan's own admin MCP server. It does not make Nathan a gateway that proxies tool calls to third-party MCP servers. The existing docs give that role to Gatekeeper. If a gateway is what you meant, see Open Question 1 before anything is built.</p>
+  </div>
+
+  <h2>Where Nathan is today</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Area</th><th>Backend</th><th>In Studio</th></tr></thead>
+    <tbody>
+      <tr><td>People, org, groups</td><td><span class="badge have">Have</span> Directory, reporting lines, static, rule and generated groups, attestation</td><td><span class="badge have">Good</span> The only areas with search and a routed page per record</td></tr>
+      <tr><td>Sign-in methods</td><td><span class="badge have">Have</span> Passkeys, TOTP, six social providers, email code, enterprise OIDC, inbound SAML, upstream Nathan</td><td><span class="badge partial">Form-heavy</span> Enterprise OIDC and SAML act on a typed connection ID</td></tr>
+      <tr><td>OIDC clients</td><td><span class="badge partial">Partial</span> Create, enable, disable. Edit, rotate and delete exist only as admin MCP tools, and only for clients registered over MCP</td><td><span class="badge missing">Thin</span> One redirect URI at creation, nothing editable afterwards</td></tr>
+      <tr><td>Access (RBAC)</td><td><span class="badge have">Have</span> Permissions, roles, grants to users and groups, two access modes, permissions as code</td><td><span class="badge partial">Form-heavy</span> Nine forms on one page, starting with a typed application ID</td></tr>
+      <tr><td>API tokens</td><td><span class="badge partial">Partial</span> Audiences, machine and agent clients. Scopes are a fixed list; no custom claims</td><td><span class="badge partial">Form-heavy</span> Four forms sharing one typed audience and client ID</td></tr>
+      <tr><td>Remote MCP servers</td><td><span class="badge have">Have</span> Authorization server, dynamic client registration, per-scope consent, grants capped by current permissions, Worker SDK</td><td><span class="badge missing">Thin</span> Scope metadata as pasted JSON; clients not listed; no page per server; tools unknown to Nathan</td></tr>
+      <tr><td>Admin MCP server</td><td><span class="badge have">Have</span> 18 read tools, 15 write tools, 1 optional observation tool; writes off by default</td><td><span class="badge partial">Read-only</span> Inventory only; every switch is a deployment variable</td></tr>
+      <tr><td>Sessions, consents, factors</td><td><span class="badge missing">Missing</span> No admin list or revoke for sessions or OIDC consents; no view of a person's sign-in methods</td><td><span class="badge missing">Missing</span></td></tr>
+      <tr><td>Audit</td><td><span class="badge partial">Partial</span> Every privileged write is recorded; the read returns the newest 75 rows</td><td><span class="badge missing">Thin</span> No filter, paging or export</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>What makes Studio hard to use</h3>
+  <ul>
+    <li><strong>One application is spread over six panels.</strong> Its sign-in client, access policy, roles, token audience, MCP server and SAML registration are separate panels, connected only by IDs the administrator retypes.</li>
+    <li><strong>Records are acted on by typing their ID.</strong> More than 15 fields ask the administrator to type the ID of a record that already exists: a client, grant, group, application, connection or key. Roles and access shows nothing until an application ID is typed.</li>
+    <li><strong>Structured data is entered as JSON.</strong> The MCP scope catalog and the role manifest are text areas. A successful change is reported by printing the raw API response.</li>
+    <li><strong>Pages are long stacks of forms.</strong> Only People, Organization and Groups have a routed page per record. Roles and access is nine forms on one page. SAML applications is one 13-field form with four buttons, all keyed on a typed ID.</li>
+    <li><strong>Step-up leaves the app.</strong> When a write needs a fresh passkey check, Studio links out to the security page and the administrator loses their place. The group owners' page already does this in place.</li>
+    <li><strong>Search covers people and groups only.</strong> Applications, clients, MCP servers and settings pages cannot be found from it.</li>
+    <li><strong>Two admin surfaces overlap.</strong> The separate account administration page repeats the grant-administrator and invitation actions that Studio also has.</li>
+  </ul>
+
+  <h2>Design principles</h2>
+  <ul>
+    <li><strong>Organise by job.</strong> The sidebar names things an administrator wants to do, and each resource has one home.</li>
+    <li><strong>List, then detail, then tabs.</strong> Every resource type gets a searchable list and a routed page per record. Actions live on the row or the record, never in a form that asks for an ID.</li>
+    <li><strong>Pick, don't type.</strong> Applications, people, groups, roles and scopes are chosen from pickers that search existing records.</li>
+    <li><strong>Forms first, code on request.</strong> Structured editors replace JSON text areas. "View as code" stays for export, import and teams that keep configuration in a repository.</li>
+    <li><strong>Create with a short wizard</strong> that ends with what to do next: the credentials shown once and a ready-to-paste integration snippet.</li>
+    <li><strong>Studio can tighten, never loosen, what the deployment sets.</strong> Switches that weaken a deployment baseline stay deployment variables. This is the rule the MFA policy already follows.</li>
+    <li><strong>Stock Kumo throughout.</strong> No Studio theme and no new colours, as DESIGN.md requires. The refresh is structure and interaction.</li>
+  </ul>
+
+  <h2>Target information architecture</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>New area</th><th>Pages inside it</th><th>Replaces these panels</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Home</strong></td><td>What needs attention, setup checklist, the five most common starting points</td><td>Overview (status parts)</td></tr>
+      <tr><td><strong>People</strong></td><td>Directory, Organization, Groups, Invitations</td><td>People directory, Organization, Groups, Admission and invitations, the account administration page</td></tr>
+      <tr><td><strong>Applications</strong></td><td>List, then one page per application: Sign-in, Access, API, MCP, SAML, Branding, Activity</td><td>Applications, Roles and access, Protected apps and domains, Access tokens, SAML applications</td></tr>
+      <tr><td><strong>MCP</strong></td><td>Servers (yours and Nathan's own), then one page per server: Overview, Scopes, Tools, Clients, Connections, Activity</td><td>MCP workspace, Remote MCP servers</td></tr>
+      <tr><td><strong>Sign-in</strong></td><td>Methods, Enterprise connections, Directory sync, Domains</td><td>Social providers, Enterprise SSO (OIDC), Enterprise SAML, SCIM directories, Directory sources, domain-wide SSO</td></tr>
+      <tr><td><strong>Activity</strong></td><td>Audit log with filters and export</td><td>Audit log</td></tr>
+      <tr><td><strong>Settings</strong></td><td>Administrators, Instance, Security policy, Directory, Employee directory, Fleet</td><td>Administrators, Overview (configuration parts), Directory settings, Employee directory settings, Fleet enrollment, Parent connection</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>The sidebar shows the seven areas. An area's pages are a second level inside it, and a record's sections are tabs on its page. Every current hash route keeps working as an alias, including the group review links that the MCP tools hand out.</p>
+
+  <figure class="wire">
+    <div class="frame">
+      <div class="side"><b>Nathan</b><span class="on">Home</span><span>People</span><span>Applications</span><span>MCP</span><span>Sign-in</span><span>Activity</span><span>Settings</span></div>
+      <div class="body">
+        <div class="crumb">Home</div>
+        <div class="wtitle">Needs attention</div>
+        <div class="wcards">
+          <div><b>2 groups frozen</b><span class="wnote">Review held changes</span></div>
+          <div><b>1 certificate expires in 12 days</b><span class="wnote">Enterprise SAML</span></div>
+          <div><b>1 sign-in provider unavailable</b><span class="wnote">Credential could not be read</span></div>
+        </div>
+        <div class="wtitle">Start here</div>
+        <div class="wcards">
+          <div><b>Add an application</b></div><div><b>Invite someone</b></div><div><b>Add an MCP server</b></div><div><b>Connect a directory</b></div>
+        </div>
+        <span class="wnote">Search or jump anywhere: ⌘K</span>
+      </div>
+    </div>
+    <figcaption>Wireframe 1. The shell and Home. Layout only; the real screens are stock Kumo.</figcaption>
+  </figure>
+
+  <h2>Architecture: one page per application</h2>
+  <figure class="diagram">
+    <svg id="plan-app" viewBox="0 0 760 330" width="760" height="330" role="img" aria-label="Six current panels map to the tabs of one application page">
+      <defs><marker id="plan-app-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#0b6e6e"/></marker></defs>
+      <g font-family="Avenir Next, Futura, Segoe UI, sans-serif" font-size="13">
+        <text x="20" y="24" font-weight="700" fill="#6a665e">Today: six panels, joined by typed IDs</text>
+        <text x="470" y="24" font-weight="700" fill="#0b6e6e">Target: one application page</text>
+        <g fill="#f0ece2" stroke="#8d877b">
+          <rect x="20" y="40" width="230" height="34" rx="6"/><rect x="20" y="86" width="230" height="34" rx="6"/>
+          <rect x="20" y="132" width="230" height="34" rx="6"/><rect x="20" y="178" width="230" height="34" rx="6"/>
+          <rect x="20" y="224" width="230" height="34" rx="6"/><rect x="20" y="270" width="230" height="34" rx="6"/>
+        </g>
+        <g fill="#1d1c1a">
+          <text x="34" y="62">Applications</text><text x="34" y="108">Protected apps and domains</text>
+          <text x="34" y="154">Roles and access</text><text x="34" y="200">Access tokens</text>
+          <text x="34" y="246">Remote MCP servers</text><text x="34" y="292">SAML applications</text>
+        </g>
+        <g fill="#dcefec" stroke="#0b6e6e">
+          <rect x="470" y="40" width="270" height="46" rx="6"/><rect x="470" y="98" width="270" height="46" rx="6"/>
+          <rect x="470" y="156" width="270" height="46" rx="6"/><rect x="470" y="214" width="270" height="46" rx="6"/>
+          <rect x="470" y="272" width="270" height="46" rx="6"/>
+        </g>
+        <g fill="#1d1c1a" font-weight="700">
+          <text x="484" y="59">Sign-in</text><text x="484" y="117">Access</text><text x="484" y="175">API</text><text x="484" y="233">MCP</text><text x="484" y="291">SAML</text>
+        </g>
+        <g fill="#4b4840" font-size="11.5">
+          <text x="484" y="76">Clients, redirect URIs, secrets, logout</text>
+          <text x="484" y="134">Mode, permissions, roles, grants</text>
+          <text x="484" y="192">Audiences, machine and agent clients</text>
+          <text x="484" y="250">Scopes, tools, clients, connections</text>
+          <text x="484" y="308">Service provider, attributes</text>
+        </g>
+        <g fill="none" stroke="#0b6e6e" stroke-width="1.6" marker-end="url(#plan-app-ah)">
+          <path d="M250 57C360 57 360 63 468 63"/><path d="M250 103C360 103 360 117 468 117"/>
+          <path d="M250 149C360 149 360 125 468 125"/><path d="M250 195C360 195 360 179 468 179"/>
+          <path d="M250 241C360 241 360 237 468 237"/><path d="M250 287C360 287 360 295 468 295"/>
+        </g>
+      </g>
+    </svg>
+    <figcaption>Six panels become the tabs of one application page. The MCP tab links to the same server page as the MCP area.</figcaption>
+  </figure>
+  <details class="mermaid-source">
+    <summary>Diagram source (mermaid)</summary>
+    <pre><code>flowchart LR
+  subgraph today["Today: six panels, joined by typed IDs"]
+    P1["Applications"]
+    P2["Protected apps and domains"]
+    P3["Roles and access"]
+    P4["Access tokens"]
+    P5["Remote MCP servers"]
+    P6["SAML applications"]
+  end
+  subgraph target["Target: one application page"]
+    T1["Sign-in&lt;br/&gt;clients, redirect URIs, secrets, logout"]
+    T2["Access&lt;br/&gt;mode, permissions, roles, grants"]
+    T3["API&lt;br/&gt;audiences, machine and agent clients"]
+    T4["MCP&lt;br/&gt;scopes, tools, clients, connections"]
+    T5["SAML&lt;br/&gt;service provider, attributes"]
+  end
+  P1 --> T1
+  P2 --> T2
+  P3 --> T2
+  P4 --> T3
+  P5 --> T4
+  P6 --> T5</code></pre>
+  </details>
+  <p>The join already exists for most of this. Roles, token audiences, MCP servers and SAML service providers all carry an application ID. The gap is sign-in clients: a client is tied to an application only indirectly, through an application-bound audience or a gateway hostname, so most clients created from today's Applications panel belong to no application. Phase 3 adds an explicit link and lists unlinked clients separately. It never links a client to an application by hostname suffix.</p>
+
+  <figure class="wire">
+    <div class="frame">
+      <div class="side"><b>Nathan</b><span>Home</span><span>People</span><span class="on">Applications</span><span>MCP</span><span>Sign-in</span><span>Activity</span><span>Settings</span></div>
+      <div class="body">
+        <div class="crumb">Applications / Billing</div>
+        <div class="wtitle">Billing <span class="badge have">Enabled</span></div>
+        <div class="tabs"><span>Sign-in</span><span class="on">Access</span><span>API</span><span>MCP</span><span>SAML</span><span>Branding</span><span>Activity</span></div>
+        <div class="wrow head"><span>Who</span><span>Role</span><span>Through</span><span></span></div>
+        <div class="wrow"><span>Finance team</span><span>Approver</span><span>Group</span><span class="btn">⋯</span></div>
+        <div class="wrow"><span>A. Rivera</span><span>Viewer</span><span>Direct</span><span class="btn">⋯</span></div>
+        <span class="btn pri">Give access</span> <span class="btn">Roles and permissions</span> <span class="btn">View as code</span>
+      </div>
+    </div>
+    <figcaption>Wireframe 2. An application's Access tab. "Give access" opens a person or group picker; the row menu holds Revoke.</figcaption>
+  </figure>
+
+  <h2>MCP server management</h2>
+  <p>The MCP area lists two kinds of server on one screen.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th></th><th>Your MCP servers</th><th>Nathan's admin MCP server</th></tr></thead>
+    <tbody>
+      <tr><td><strong>What it is</strong></td><td>A Worker that uses Nathan as its OAuth authorization server</td><td>Nathan's own endpoint for administering the instance</td></tr>
+      <tr><td><strong>Scopes</strong></td><td>The application's permissions, with consent metadata. Edited in a table: label, description, group, requires, sensitive, admin-only, aliases, Full access</td><td>Fixed: read and admin</td></tr>
+      <tr><td><strong>Tools</strong></td><td>New. A catalog the server declares; Studio can require more scopes for a tool or switch it off</td><td>The 34 built-in tools; Studio can switch each one off</td></tr>
+      <tr><td><strong>Clients</strong></td><td>New. The dynamically registered clients, with their connection counts and a Remove action</td><td>The built-in client and registered admin clients: enable, disable, register</td></tr>
+      <tr><td><strong>Connections</strong></td><td>Grants for this server, searchable, with Revoke on the row and "revoke all for this client"</td><td>Not applicable: tokens are bound to a live administrator session</td></tr>
+      <tr><td><strong>What Studio cannot do</strong></td><td>Run tools, or proxy calls</td><td>Turn on writes, tasks or events. Those stay deployment variables and are shown as read-only facts</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>The tool catalog</h3>
+  <p>Nathan knows a server's scopes today but nothing about its tools, so an administrator cannot see what a scope lets a client do, and cannot stop one tool without removing a permission from everyone. The catalog fixes both.</p>
+  <ul>
+    <li><strong>The server declares its tools.</strong> Each has a name, a title and the scope it needs. The declaration lives next to the server's code and is pushed with <code>nathan mcp sync</code>, the same way <code>nathan rbac sync</code> pushes permissions and roles.</li>
+    <li><strong>Studio sets policy on top, and only tightens.</strong> An administrator can require additional scopes for a tool or switch it off. They cannot remove a scope the code requires.</li>
+    <li><strong>The SDK enforces it.</strong> The grant check that the SDK already makes for every token returns the tools allowed for that token now: the tool is on, and the token's effective scopes cover everything the tool requires. A new <code>user.canCall(name)</code> answers from it. A Studio change reaches the Worker within the existing 60 seconds.</li>
+    <li><strong>Studio says whether it is enforced.</strong> A server that has never synced a catalog shows "Tools unknown, scopes only". A server on an older SDK shows that its tool switches are not enforced.</li>
+  </ul>
+
+  <figure class="diagram">
+    <svg id="plan-mcp" viewBox="0 0 860 450" width="860" height="450" role="img" aria-label="Sequence: tool catalog sync, Studio policy, consent, grant check with allowed tools">
+      <defs><marker id="plan-mcp-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d1c1a"/></marker></defs>
+      <g font-family="Avenir Next, Futura, Segoe UI, sans-serif" font-size="12">
+        <g stroke="#b9b2a3" stroke-dasharray="4 4"><path d="M70 50V436"/><path d="M240 50V436"/><path d="M430 50V436"/><path d="M620 50V436"/><path d="M790 50V436"/></g>
+        <g fill="#dcefec" stroke="#0b6e6e">
+          <rect x="5" y="10" width="130" height="40" rx="6"/><rect x="175" y="10" width="130" height="40" rx="6"/>
+          <rect x="365" y="10" width="130" height="40" rx="6"/><rect x="555" y="10" width="130" height="40" rx="6"/>
+          <rect x="725" y="10" width="130" height="40" rx="6"/>
+        </g>
+        <g fill="#1d1c1a" font-weight="700" text-anchor="middle">
+          <text x="70" y="35">Developer or CI</text><text x="240" y="35">Studio admin</text><text x="430" y="35">Nathan</text>
+          <text x="620" y="28">MCP server</text><text x="620" y="43" font-weight="400" font-size="10.5">Worker with the SDK</text><text x="790" y="35">MCP client</text>
+        </g>
+        <g stroke="#1d1c1a" stroke-width="1.4" fill="none" marker-end="url(#plan-mcp-ah)">
+          <path d="M70 92H428"/><path d="M240 132H428"/><path d="M790 172H432"/>
+          <path d="M430 212H788" stroke-dasharray="6 4"/><path d="M790 252H622"/><path d="M620 292H432"/>
+          <path d="M430 332H618" stroke-dasharray="6 4"/><path d="M620 372H788" stroke-dasharray="6 4"/>
+        </g>
+        <g fill="#1d1c1a" paint-order="stroke" stroke="#fffdf8" stroke-width="4" stroke-linejoin="round">
+          <text x="78" y="85">1. nathan mcp sync</text>
+          <text x="248" y="85">tool names and scopes</text>
+          <text x="248" y="125">2. Tighten, or switch a tool off</text>
+          <text x="438" y="165">3. Authorize and consent</text>
+          <text x="438" y="205">4. Access token (300 s)</text>
+          <text x="628" y="205">effective scopes</text>
+          <text x="628" y="245">5. tools/list, tools/call</text>
+          <text x="438" y="285">6. Grant check (token, resource)</text>
+          <text x="438" y="325">7. Scopes and allowed tools</text>
+          <text x="628" y="365">8. Only allowed tools</text>
+        </g>
+        <rect x="395" y="394" width="260" height="32" rx="6" fill="#fbefd0" stroke="#8a5a00"/>
+        <text x="525" y="414" text-anchor="middle" fill="#5c3d00">A Studio change arrives within 60 s</text>
+      </g>
+    </svg>
+    <figcaption>The catalog comes from the server's code, policy from Studio, and enforcement from the SDK's existing grant check.</figcaption>
+  </figure>
+  <details class="mermaid-source">
+    <summary>Diagram source (mermaid)</summary>
+    <pre><code>sequenceDiagram
+  autonumber
+  participant Dev as Developer or CI
+  participant Adm as Studio administrator
+  participant N as Nathan
+  participant W as MCP server Worker (SDK)
+  participant C as MCP client
+  Dev->>N: nathan mcp sync (tool catalog: name, declared scope)
+  Adm->>N: Tighten: add a required scope, switch a tool off
+  C->>N: Authorize and consent (scopes)
+  N-->>C: Access token (300 s, effective scopes)
+  C->>W: tools/list, tools/call
+  W->>N: Grant check (token, resource)
+  N-->>W: Active, effective scopes, allowed tools
+  W-->>C: Only allowed tools are listed and callable
+  Note over N,W: A Studio change reaches the Worker within 60 s (30 s cache)</code></pre>
+  </details>
+
+  <figure class="wire">
+    <div class="frame">
+      <div class="side"><b>Nathan</b><span>Home</span><span>People</span><span>Applications</span><span class="on">MCP</span><span>Sign-in</span><span>Activity</span><span>Settings</span></div>
+      <div class="body">
+        <div class="crumb">MCP / Notes</div>
+        <div class="wtitle">Notes <span class="badge have">Enabled</span> <span class="badge info">Tool switches enforced</span></div>
+        <div class="tabs"><span>Overview</span><span>Scopes</span><span class="on">Tools</span><span>Clients</span><span>Connections</span><span>Activity</span></div>
+        <div class="wrow head"><span>Tool</span><span>Needs</span><span>State</span><span></span></div>
+        <div class="wrow"><span><code>notes_list</code></span><span>notes:read</span><span>On</span><span class="btn">⋯</span></div>
+        <div class="wrow"><span><code>notes_write</code></span><span>notes:write</span><span>On</span><span class="btn">⋯</span></div>
+        <div class="wrow"><span><code>notes_export</code></span><span>notes:export <span class="badge risk">Sensitive</span></span><span>Off</span><span class="btn">⋯</span></div>
+        <span class="wnote">Catalog synced 2 hours ago from the server's code. 3 tools, 1 switched off.</span>
+      </div>
+    </div>
+    <figcaption>Wireframe 3. An MCP server's Tools tab. The row menu holds "Require another scope" and "Switch off".</figcaption>
+  </figure>
+
+  <details>
+    <summary>Why push the catalog instead of having Nathan read it from the server</summary>
+    <p>Reading <code>tools/list</code> from a running server would need a token that carries every scope and belongs to no user, and older SDK versions would treat it as an ordinary all-powerful token. It also makes the identity provider fetch an administrator-supplied URL. A push from the server's own repository needs neither, matches how permissions already reach Nathan, and gives a reviewable diff. A signed, pull-based refresh can be added later if it is wanted (Open Question 3).</p>
+  </details>
+  <details>
+    <summary>Limits to state plainly in the UI and the docs</summary>
+    <ul>
+      <li>Nathan authorizes; it does not sit in the request path. A server that ignores <code>canCall</code> ignores the switch. The scope cap on the token still holds, because that is enforced when the token is issued and checked.</li>
+      <li>Tool titles come from the application's code. They are shown in Studio. Showing them on the consent page is a separate, reviewed step (Phase 2, last task).</li>
+      <li>Conditions and approvals on a tool call stay with Gatekeeper.</li>
+    </ul>
+  </details>
+
+  <h2>Goals &amp; Non-goals</h2>
+  <div class="goals">
+    <div class="card">
+      <h3>Goals</h3>
+      <ul>
+        <li>An administrator can connect an application end to end from one page, without typing an ID Nathan already knows.</li>
+        <li>Every MCP server has a page showing its scopes, tools, clients and connections, and each of those can be changed there.</li>
+        <li>OAuth clients can be edited, rotated and deleted in Studio.</li>
+        <li>A person's page shows their sessions, sign-in methods, connected apps and effective access, with revoke actions.</li>
+        <li>The audit log can be filtered, paged and exported, and each record page shows its own activity.</li>
+        <li>Every new write keeps the current guarantees: administrator, step-up, same-origin, schema check and an audit row.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Non-goals</h3>
+      <ul>
+        <li>Nathan as an MCP gateway or proxy for third-party servers.</li>
+        <li>Running a tool from Studio.</li>
+        <li>Policy conditions, approvals or a flow designer. Those remain with Gatekeeper.</li>
+        <li>Theming Studio or adding Nathan colours.</li>
+        <li>Letting Studio enable admin MCP writes, tasks or events beyond the deployment's setting.</li>
+        <li>Impersonating a user.</li>
+        <li>New admin MCP write tools for the features added here.</li>
+        <li>Calling any of this production-ready before the release policy's staging and security review gates.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>Milestones</h2>
+  <ul class="timeline">
+    <li><b>Phase 1. Studio foundations</b> (medium)<br>New shell, routing, shared list and detail components, in-place step-up, command palette. Existing panels move into the new areas unchanged.</li>
+    <li><b>Phase 2. MCP server management</b> (large)<br>The headline feature, and the smallest area to prove the new patterns on: two panels become one managed resource.</li>
+    <li><b>Phase 3. Applications</b> (large)<br>One page per application, client editing, the create wizard.</li>
+    <li><b>Phase 4. People, sessions and audit</b> (medium)<br>Account tab on a person, searchable audit log, retire the separate account administration page.</li>
+    <li><b>Phase 5. Sign-in and connections</b> (medium)<br>Providers, enterprise OIDC and SAML, SCIM and domains rebuilt as list and detail.</li>
+    <li><b>Phase 6. OAuth suite depth</b> (each item needs its own plan)<br>Scope catalogs for ordinary APIs, custom claims, personal access tokens, webhooks, more grant types.</li>
+  </ul>
+  <p>Each phase ships as draft pull requests, one vertical slice each, per the repository's release policy.</p>
+
+  <h2>Phase 1 — Studio foundations <span class="badge todo">Todo</span></h2>
+  <p>Changes structure and interaction only. No authentication, policy or API behavior changes.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Spike: do Kumo Dropdown, Combobox, Toast, Popover and CommandPalette work under the current CSP with style injection disabled? Decide fallbacks for any that do not</td><td><code>src/ui/client/hydrate.tsx</code>, <code>src/ui/layout.css</code>, <code>scripts/build-ui.mjs</code></td><td><code>tests/ui-render.test.mjs</code> CSP assertions unchanged; build guard still refuses echarts and shiki; checked in workerd</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Shared components: resource list (search, paging, row menu), detail page (breadcrumbs, tabs), pickers for application, person, group, role and scope, wizard dialog, empty state, toast</td><td><code>src/ui/pages/studio/kit.tsx</code> (split into a folder)</td><td>Render tests per component; keyboard-only pass</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Routing: <code>#/area/page/id/tab</code>, with every current hash kept as an alias</td><td><code>src/ui/pages/studio/routing.ts</code>, <code>StudioApp.tsx</code></td><td><code>tests/studio-ui.test.mjs</code>: each legacy hash resolves; group review links from <code>src/ui/pages/groups/routes.ts</code> still open the same record</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>New seven-area sidebar and Home; existing panels re-homed as they are</td><td><code>StudioApp.tsx</code>, <code>panels/Overview.tsx</code>, <code>src/ui/workspace.css</code></td><td>Navigation tests updated on purpose in the same change: <code>studio-ui</code>, <code>people-ui</code>, <code>groups-ui</code>, <code>mcp-workspace-ui</code>, <code>runtime/studio-ui</code>. CSP, fetch and confirmation assertions untouched</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>In-place step-up: on <code>step_up_required</code>, verify with a passkey and retry once, as the group owners' page does. Keep the link out as the fallback, including for TOTP</td><td><code>kit.tsx</code>, <code>src/ui/pages/security/security-client.ts</code></td><td>Runtime test: a write with a stale step-up completes without leaving <code>/studio</code></td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Command palette over pages, people, groups, applications, clients and MCP servers</td><td><code>WorkspaceSearch.tsx</code></td><td>Every sidebar page reachable by name; results open the record page</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Results as toasts and inline errors; stop printing raw API responses. One-time secrets keep their dedicated view</td><td><code>kit.tsx</code> (<code>OutcomeView</code>, <code>SecretOnce</code>)</td><td>No panel renders an API response as JSON; secret-shown-once tests pass</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 2 — MCP server management <span class="badge todo">Todo</span></h2>
+  <p>Turns the two MCP panels into one area with a page per server, then adds the tool catalog.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Server list and server page (Overview, Scopes, Tools, Clients, Connections, Activity). Split the single overview read into a list and a per-server read</td><td><code>src/ui/pages/studio/panels/Mcp.tsx</code> (to a folder), <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/studio-api/mcp.ts</code>, <code>schemas.ts</code></td><td><code>tests/studio-api.test.mjs</code>; reads bounded and paged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Scope editor: a table with one row per scope, an alias editor and the Full access marker. Adding a scope creates the application permission and its metadata in one batch. Validation stays in <code>validateResourceConfig</code></td><td><code>src/shared/mcp-scopes.mjs</code>, <code>src/auth/mcp-oauth.ts</code>, <code>src/auth/rbac.ts</code></td><td><code>tests/mcp-scopes.test.mjs</code>: sensitive scopes still never implied by an alias, Full access or requires</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Consent preview: show the consent page for the draft catalog, built from the same view model the real page uses</td><td><code>src/auth/mcp-oauth.ts</code> (<code>consentView</code>), <code>src/auth/mcp-pages.tsx</code></td><td>Preview and real page render from one function; preview issues no ticket</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Clients tab: registered clients with first-use date and connection count; Remove ends the client's connections</td><td><code>src/auth/mcp-oauth.ts</code>, <code>confirmations.ts</code></td><td>Runtime: a removed client's tokens fail the grant check; audit row written</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Connections tab: search by person or client, paging, Revoke on the row, "revoke all for this client"</td><td><code>src/auth/mcp-oauth.ts</code></td><td><code>tests/runtime/remote-mcp.test.mjs</code>: revoked within the cache window</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Add-server wizard: choose or create the application, enter the endpoint, pick scopes, then show the SDK and Wrangler snippet filled in</td><td><code>panels/Mcp</code>, <code>docs/remote-mcp.md</code></td><td>The snippet runs unmodified against the runtime fixture server</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Admin server page: the current inventory moves under MCP. Each tool gets a switch that can only turn it off. Deployment settings are shown read-only</td><td>New migration (tool settings), <code>src/auth/mcp.ts</code> (<code>listTools</code>, <code>callTool</code>, <code>mcpServerInventory</code>), <code>src/auth/studio-api/mcp-server.ts</code>, <code>panels/McpServer.tsx</code></td><td><code>tests/mcp.test.mjs</code>: a switched-off tool is not listed and refuses calls; a write tool stays unavailable when the deployment has writes off, whatever Studio says</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Admin clients: list the clients linked to the admin endpoint, enable and disable them, register a public PKCE client with exact redirect URIs</td><td><code>src/auth/mcp-clients.ts</code>, <code>src/mcp/client-registration.mjs</code>, <code>src/auth/studio-api/clients.ts</code></td><td><code>tests/mcp-clients.test.mjs</code>: forced consent and Studio-only enabling unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Tool catalog storage and validation (pure module, like the scope catalog): names, titles, declared scope, Studio's added scopes, on or off</td><td>New migration (tools), new <code>src/shared/mcp-tools.mjs</code></td><td>New <code>tests/mcp-tools.test.mjs</code>: Studio policy can only add requirements; unknown scopes refused; bounds on count and length</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td><code>nathan mcp plan</code> and <code>nathan mcp sync</code>, audited "attempted" first like the RBAC sync</td><td><code>scripts/nathan.mjs</code>, <code>scripts/lib/</code></td><td>CLI test in the style of <code>tests/rbac-cli.test.mjs</code>: plan shows the diff, sync is idempotent</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Grant check returns allowed tools; SDK gains <code>user.canCall(name)</code>; Studio Tools tab with the row actions</td><td><code>src/auth/mcp-oauth.ts</code> (<code>mcpGrantStatus</code>), <code>src/sdk/mcp.mjs</code>, <code>docs/remote-mcp.md</code></td><td><code>tests/mcp-sdk.test.mjs</code> and runtime: switching a tool off hides it and blocks its call within the cache window, on both the service binding and HTTPS paths</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Optional: list the tools a scope unlocks on the consent page (names only, same character rules as client names)</td><td><code>src/auth/mcp-pages.tsx</code></td><td>Security review of the credential page change; page still script-free</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 3 — Applications <span class="badge todo">Todo</span></h2>
+  <p>One list and one page per application, and the client operations Studio lacks.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Application list and detail read that gathers the application's clients, access summary, audiences, MCP server and SAML registration. Explicit client-to-application link; unlinked clients listed separately</td><td>New <code>src/auth/studio-api/applications.ts</code>, new migration (link), <code>src/auth/admin-service.ts</code></td><td><code>tests/studio-api.test.mjs</code>; no link is ever created from a hostname match</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Client operations in Studio: rename, replace redirect URIs (1 to 5, exact), post-logout URIs, rotate secret (shown once), delete. Share one service with the MCP client tools. A redirect change ends the client's consents and tokens, and the dialog says how many first</td><td><code>src/auth/mcp-clients.ts</code> (extract shared service), <code>src/auth/studio-api/clients.ts</code>, <code>schemas.ts</code>, <code>confirmations.ts</code></td><td>Runtime: old secret refused after rotation; old redirect refused; consents gone; no secret in any response body other than the one-time view, in the audit log or in errors</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Create wizard: choose the kind (web app, single-page or native app, gateway-protected app, API or machine client, MCP server, SAML app), enter details, choose who gets access, then show credentials once with an integration snippet. New clients still start disabled by default</td><td><code>panels/Applications.tsx</code> (to a folder), <code>docs/app-oidc.md</code></td><td><code>tests/runtime/</code> OIDC flow with a wizard-created client; start-disabled guarantee unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Access tab: access mode, a role by permission grid, grants through person and group pickers, a "who has access" list. Manifest import and export stay under "View as code"</td><td><code>panels/Roles.tsx</code>, <code>src/auth/studio-api/rbac.ts</code></td><td><code>tests/runtime/rbac.test.mjs</code> unchanged; grants still never stored in code</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>API tab: audiences, linked clients, machine and agent clients, all acted on from the row</td><td><code>panels/Tokens.tsx</code>, <code>src/auth/tokens.ts</code></td><td><code>tests/token-claims.test.mjs</code> unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>SAML tab: metadata import first, then a detail form; enable, disable and key actions on the record. Typed confirmations stay</td><td><code>panels/Sso.tsx</code> (<code>SamlIdp</code>)</td><td><code>tests/saml-idp.test.mjs</code> unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Branding tab: edit the per-application appearance object with a preview. First confirm that the hosted pages read the stored value; wire it if they do not</td><td><code>src/ui/appearance.ts</code>, <code>src/auth/hosted-pages.tsx</code>, <code>src/auth/admin-service.ts</code></td><td><code>tests/ui-appearance.test.mjs</code>; contrast rules still reject bad colours; no free-form CSS accepted</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 4 — People, sessions and audit <span class="badge todo">Todo</span></h2>
+  <p>Gives a person's page the account controls an administrator expects, and makes the audit log usable.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Account tab on a person: sessions with Revoke, sign-in methods (view only), connected apps covering OIDC consents and MCP connections with Revoke, and effective access per application with the reason</td><td><code>src/auth/studio-api/users.ts</code>, <code>src/shared/rbac-store.mjs</code> (reuse the principal view), <code>src/ui/pages/studio/people/PersonDetail.tsx</code></td><td>Runtime: a revoked session cannot refresh a token; another administrator's sessions need the same step-up</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Block and unblock an account through one service that keeps the SCIM rules: a directory ban is never lifted by an administrator's unblock unless recorded as an override</td><td><code>src/auth/scim/lifecycle.ts</code>, <code>src/auth/scim/session-guard.ts</code>, <code>src/auth/admin-service.ts</code></td><td><code>tests/runtime/scim-lifecycle.test.mjs</code> unchanged; the last administrator cannot be blocked</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Audit log: filter by actor, action, target, outcome and time; cursor paging; CSV and JSON export; an Activity tab on every record page</td><td><code>src/auth/admin-service.ts</code> (<code>recentAudit</code>), <code>src/auth/studio-api/audit.ts</code>, new migration (indexes)</td><td>Bounded page size; export is itself audited</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Move grant-administrator and invitation actions fully into People and Settings; the old account administration URL redirects</td><td><code>src/ui/pages/users/UsersPage.tsx</code>, <code>src/auth/worker.ts</code></td><td>Management-host sign-in still lands on a working page</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Resetting a person's sign-in methods: write a separate security design first (who may reset whom, notification, recovery abuse)</td><td>Design only</td><td>Reviewed before any code</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 5 — Sign-in and connections <span class="badge todo">Todo</span></h2>
+  <p>Applies the list and detail pattern to the remaining form-heavy panels. No protocol changes.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>Methods page: providers as a list with a detail page that keeps the guided setup; email code; MFA policy with its tighten-only controls</td><td><code>panels/Providers.tsx</code>, <code>panels/Overview.tsx</code></td><td><code>tests/social-providers.test.mjs</code> unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Enterprise connections: OIDC and SAML in one list; a detail page with Setup, Domains, Certificates and Provisioning; actions on the record</td><td><code>panels/Sso.tsx</code></td><td><code>tests/saml-policy.test.mjs</code>, <code>tests/saml-metadata.test.mjs</code> unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Directory sync: SCIM connections as a list with a routed detail page (Settings, Group mappings, Reviews, Users, Outbox); a group picker for mappings</td><td><code>panels/Scim.tsx</code>, <code>panels/DirectorySources.tsx</code></td><td><code>tests/scim-ui.test.mjs</code> updated; lifecycle tests unchanged</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Domains page for the verified realm and its registered hostnames, with enable on the row</td><td><code>panels/Domains.tsx</code></td><td><code>tests/realm.test.mjs</code> unchanged; clients still disabled by default and registered one exact hostname at a time</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Phase 6 — OAuth suite depth <span class="badge todo">Todo</span></h2>
+  <p>Candidates only. Each changes token or protocol behavior and needs its own plan and security review. Order them once Phases 1 to 5 show what is missed most.</p>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>API resources with their own scope catalogs for ordinary (non-MCP) APIs, and a scope allowlist per client. Likely a generalisation of the MCP grant layer, since Better Auth's scope list is static</td><td><code>src/auth/mcp-oauth.ts</code>, <code>src/auth/tokens.ts</code>, <code>src/auth/instance.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Custom claims mapped from directory attributes, from an allowlist</td><td><code>src/shared/token-claims.mjs</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Personal access tokens or API keys</td><td>New</td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Signed webhooks built on the existing change feeds</td><td><code>src/auth/logout-queue.ts</code> (delivery pattern)</td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>MCP registration policy (allowed redirect origins) and Client ID Metadata Documents</td><td><code>src/auth/mcp-oauth.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Device authorization and token exchange grants</td><td><code>src/auth/instance.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+      <tr><td>Import scope metadata from a Gatekeeper action catalog (shape already designed in <code>docs/remote-mcp.md</code>)</td><td><code>src/auth/mcp-oauth.ts</code></td><td>Own plan</td><td><span class="badge todo">Todo</span></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Security rules this plan keeps</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Rule in AGENTS.md</th><th>How the plan keeps it</th></tr></thead>
+    <tbody>
+      <tr><td>Every privileged operation is audited</td><td>Each new write is a Studio API route with an action name, schema, step-up and an audit row. Refused input is audited by the router as it is today</td></tr>
+      <tr><td>Admin MCP writes are off by default</td><td>Studio's tool switches only turn tools off. Enabling writes, tasks or events remains a deployment variable</td></tr>
+      <tr><td>Exact redirect URIs, PKCE required</td><td>Client editing reuses the existing validators. No wildcard field anywhere in the wizard</td></tr>
+      <tr><td>Secrets stay out of logs, source and configuration</td><td>New and rotated secrets use the existing shown-once view. Tests assert no secret in responses, errors or audit rows</td></tr>
+      <tr><td>Subdomains become clients only by explicit registration, disabled by default</td><td>The application link is never inferred from a hostname. Wizard-created clients start disabled</td></tr>
+      <tr><td>Hosted pages restyled only through the validated appearance object</td><td>The Branding tab edits that object and nothing else. Studio stays stock Kumo</td></tr>
+      <tr><td>Fail closed</td><td>A server with no tool catalog gets scopes only. If the grant check cannot answer, the SDK still returns 503</td></tr>
+      <tr><td>Draft pull requests until staging and security review</td><td>Every phase ships as draft pull requests. Phases 2 and 3 change credential and token paths and need the independent review before merge</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Risks &amp; Mitigations</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Risk</th><th>Severity</th><th>Mitigation</th></tr></thead>
+    <tbody>
+      <tr><td>Kumo's menu, picker and toast components may need injected styles that the CSP forbids</td><td><span class="badge risk">Medium</span></td><td>Spike is the first task of Phase 1. Fallbacks: the Dialog and Tabs components already proven in the bundle. The CSP is not relaxed</td></tr>
+      <tr><td>The navigation change breaks deep links, docs and the review links MCP tools return</td><td><span class="badge risk">Medium</span></td><td>Alias table for every current hash, tested. Docs updated in the same change</td></tr>
+      <tr><td>A tool switch gives false assurance when a server ignores it</td><td><span class="badge risk">Medium</span></td><td>Studio shows the enforcement state per server. The docs say scopes are the hard limit and switches need the SDK</td></tr>
+      <tr><td>Editing a live client from Studio redirects sign-ins to a wrong destination</td><td><span class="badge blocked">High</span></td><td>Step-up, exact confirmation naming the client, the same URI validation as today, consents and tokens ended on a redirect change, audit row with the old and new values</td></tr>
+      <tr><td>Application-supplied tool titles mislead on the consent page</td><td><span class="badge risk">Medium</span></td><td>Titles appear in Studio only at first. The consent-page task is optional, names only, and reviewed separately</td></tr>
+      <tr><td>The aggregate application read and audit filters are slow on D1</td><td><span class="badge risk">Low</span></td><td>Bounded pages, cursor paging, indexes added with the feature</td></tr>
+      <tr><td>Unblocking an account undoes a directory deprovisioning</td><td><span class="badge blocked">High</span></td><td>One service for bans, reusing the SCIM override rules and their tests</td></tr>
+      <tr><td>Scope grows until nothing ships</td><td><span class="badge risk">Medium</span></td><td>Phase 1 changes no behavior. Each later task is one draft pull request. Phase 6 items are not started without their own plan</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Verification</h2>
+  <ul>
+    <li><strong>Every pull request:</strong> <code>npm test</code>, <code>npm run typecheck</code>, <code>npm run build:auth</code>, <code>npm run build:gateway</code>, <code>npm run build:installer</code>, <code>npm run pack:release</code>, <code>npm run verify:release</code> and <code>npm run test:runtime</code>.</li>
+    <li><strong>Phase 1:</strong> the page still renders with the exact CSP string the tests pin; every legacy hash opens the right page; Studio is usable by keyboard and at phone width.</li>
+    <li><strong>Phase 2:</strong> the workerd remote-MCP suite passes on both the service binding and HTTPS paths, with new cases for tool switches, client removal and the catalog sync. Then a real MCP client against a staging server.</li>
+    <li><strong>Phase 3:</strong> a staging OIDC flow with a wizard-created client, including rotation and a redirect change while signed in.</li>
+    <li><strong>Before any phase is called ready:</strong> the release policy's staging OIDC flows, self-hosted installation and gateway bypass tests, and an independent security review.</li>
+  </ul>
+
+  <h2>Open Questions</h2>
+  <div class="callout">
+    <p><strong>1. What does "MCP server management" cover?</strong> Recommended: the servers that use Nathan for authorization, plus Nathan's admin server, as planned here. The alternative is an MCP gateway where administrators add third-party servers and Nathan proxies their tools. That is a different product with Nathan in the request path, and the current docs assign it to Gatekeeper. The tool catalog in Phase 2 would be reusable either way.</p>
+  </div>
+  <div class="callout">
+    <p><strong>2. Which comes first after the foundations: MCP or Applications?</strong> Recommended: MCP. You named it, and it is the smallest area on which to prove the new patterns. Applications first is better if connecting ordinary apps is the more frequent pain.</p>
+  </div>
+  <div class="callout">
+    <p><strong>3. Where does the tool catalog come from?</strong> Recommended: the server's code, pushed with <code>nathan mcp sync</code>, with Studio tightening on top. Alternatives: Studio-authored only (simplest, drifts from the code), or a signed pull from the running server (most automatic, makes the identity provider fetch a URL and needs SDK support first).</p>
+  </div>
+  <div class="callout">
+    <p><strong>4. May Studio turn admin MCP writes on?</strong> Recommended: no. Studio switches tools off only; the deployment variable stays the ceiling.</p>
+  </div>
+  <div class="callout">
+    <p><strong>5. What is the landing page?</strong> Recommended: a new Home showing what needs attention, with People one click away. Studio opens on the People directory today.</p>
+  </div>
+  <div class="callout">
+    <p><strong>6. Are blocking an account and resetting sign-in methods in scope?</strong> Recommended: block and unblock in Phase 4; resetting sign-in methods only after its own security design.</p>
+  </div>
+  <div class="callout">
+    <p><strong>7. Should the consent page list the tools a scope unlocks?</strong> Recommended: later, after the catalog has been in use and the change to a credential page has been reviewed.</p>
+  </div>
+</main>
+</body>
+</html>
