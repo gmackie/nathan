@@ -35,7 +35,7 @@ const CATALOG = {
   }
 };
 
-let mf, db, auth, authDirect, mcp, mcpHttps, mcpOtherApp, mcpUnpinned;
+let mf, db, auth, authDirect, mcp, mcpHttps, mcpOtherApp, mcpUnpinned, mcpOpen, mcpOpenHttps;
 after(() => mf?.dispose());
 const sql = (statement, ...params) => db.prepare(statement).bind(...params).run();
 const now = () => new Date().toISOString();
@@ -153,6 +153,11 @@ before(async () => {
     ENABLE_PASSWORD: "false", ENTERPRISE_SSO: "false", NATHAN_ADMIN_STEPUP_REQUIRED: "true", BETTER_AUTH_SECRET: SECRET, NATHAN_CONFIG_KEY: randomKey()
   };
   const mcpBindings = { NATHAN_ISSUER: PROVIDER.issuer, MCP_RESOURCE: RESOURCE, MCP_CACHE_SECONDS: "1" };
+  const toNathan = async request => {
+    const url = new URL(request.url);
+    if (url.origin !== ORIGIN) return new Response("unexpected outbound " + url.href, { status: 599 });
+    return (await mf.getWorker("auth")).fetch(request);
+  };
   mf = await start({
     workers: [
       { name: "auth", modules: authFixtureModules(), ...COMPAT, d1Databases: { DB: "mcp-auth-db" },
@@ -165,12 +170,12 @@ before(async () => {
       { name: "mcp-unpinned", modules: true, ...COMPAT, scriptPath: ".nathan/build-mcp/mcp-server.js",
         serviceBindings: { NATHAN: { name: "auth", entrypoint: "NathanVerifier" } }, bindings: mcpBindings },
       // Same server without a service binding: JWKS and the grant check go over HTTPS to Nathan.
-      { name: "mcp-https", modules: true, ...COMPAT, scriptPath: ".nathan/build-mcp/mcp-server.js", bindings: mcpBindings,
-        outboundService: async request => {
-          const url = new URL(request.url);
-          if (url.origin !== ORIGIN) return new Response("unexpected outbound " + url.href, { status: 599 });
-          return (await mf.getWorker("auth")).fetch(request);
-        } }
+      { name: "mcp-https", modules: true, ...COMPAT, scriptPath: ".nathan/build-mcp/mcp-server.js", bindings: mcpBindings, outboundService: toNathan },
+      // An application that checks nothing itself (it registers every tool for every caller), with
+      // and without the service binding: what is hidden or refused there is the gate's work alone.
+      { name: "mcp-open", modules: true, ...COMPAT, scriptPath: ".nathan/build-mcp/mcp-server.js",
+        serviceBindings: { NATHAN: { name: "auth", entrypoint: "NathanVerifier", props: { applicationId: "notes" } } }, bindings: { ...mcpBindings, MCP_APP_CHECKS: "off" } },
+      { name: "mcp-open-https", modules: true, ...COMPAT, scriptPath: ".nathan/build-mcp/mcp-server.js", bindings: { ...mcpBindings, MCP_APP_CHECKS: "off" }, outboundService: toNathan }
     ]
   });
   db = await mf.getD1Database("DB", "auth");
@@ -182,6 +187,8 @@ before(async () => {
   mcpHttps = await mf.getWorker("mcp-https");
   mcpOtherApp = await mf.getWorker("mcp-other-app");
   mcpUnpinned = await mf.getWorker("mcp-unpinned");
+  mcpOpen = await mf.getWorker("mcp-open");
+  mcpOpenHttps = await mf.getWorker("mcp-open-https");
 
   await user("admin-1", "admin@example.test", "admin");
   await sql("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf','admin@example.test','admin-1','complete')");
@@ -913,4 +920,264 @@ test("NATH-56: no grace for a revoked grant, a disconnected user or a marker wit
     assert.equal((await refresh(tokens.refresh_token)).body.error, "invalid_grant");
     assert.equal((await grantStatus(rotated.body.access_token)).active, false);
   }
+});
+
+// ---- MCP server management: the tool catalog in Nathan and the gate in the SDK -----------------------
+
+const V1 = "/studio/api/v1";
+/** A Studio API v1 write as the administrator; returns the data, or fails with the refusal. */
+async function manage(path, body) {
+  const response = await studioAt(V1 + path, body, admin);
+  const json = await response.json();
+  assert.equal(response.status, 200, path + " " + JSON.stringify(json));
+  return json.data;
+}
+const serverDetail = async () => (await (await auth.fetch(ORIGIN + V1 + "/mcp/servers/detail?identifier=" + encodeURIComponent(RESOURCE), { headers: { Cookie: admin.cookie } })).json()).data;
+const toolOp = body => manage("/mcp/servers/tools", { identifier: RESOURCE, ...body });
+const enforce = enabled => toolOp({ op: "enforcement.set", enabled, confirm: "CONFIRM " + (enabled ? "ENFORCE" : "STOP ENFORCING") + " MCP TOOLS " + RESOURCE });
+let rpcId = 100;
+/** One JSON-RPC POST to the sample server's MCP endpoint, as a Streamable HTTP client sends it. */
+const rpc = (worker, accessToken, message, { sse = false } = {}) => worker.fetch(RESOURCE, {
+  method: "POST", body: JSON.stringify(message),
+  headers: { Authorization: "Bearer " + accessToken, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-06-18", ...(sse ? { "X-Test-Sse": "1" } : {}) }
+});
+const callMessage = name => ({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: {} } });
+/** The JSON-RPC answers of a JSON or event-stream response. */
+async function answers(response) {
+  const text = await response.text();
+  if ((response.headers.get("Content-Type") ?? "").startsWith("text/event-stream"))
+    return [...text.matchAll(/^data: (.*)$/gm)].map(m => m[1].trim()).filter(Boolean).map(line => JSON.parse(line));
+  return [JSON.parse(text)].flat();
+}
+async function listedTools(worker, accessToken, options) {
+  const response = await rpc(worker, accessToken, { jsonrpc: "2.0", id: ++rpcId, method: "tools/list" }, options);
+  assert.equal(response.status, 200);
+  if (options?.sse) assert.match(response.headers.get("Content-Type"), /^text\/event-stream/);
+  const [answer] = await answers(response);
+  return answer.result.tools.map(t => t.name).sort();
+}
+const ranOn = async (worker, reset = false) => (await worker.fetch("https://" + MCP_HOST + "/__test/calls" + (reset ? "?reset" : ""))).json();
+const ALL_SERVED = ["notes_export", "notes_list", "notes_purge", "notes_write", "whoami"];
+let erin, reader, writer;
+
+test("tool catalog: with enforcement off an existing server behaves exactly as before, and the gate only reports", async () => {
+  await user("u-erin", "erin@example.test");
+  erin = await session("u-erin");
+  await sql("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('g-erin','notes','editor','user','u-erin','test')");
+  reader = await connect(erin, ["notes:read"], { scope: "notes:read" });
+  writer = await connect(erin, ["notes:write"]);
+  assert.equal(reader.tokens.scope, "notes:read");
+  assert.equal(writer.tokens.scope, "notes:read notes:write");
+
+  // The catalog: notes_export is switched off, whoami is not mapped to a scope, notes_purge is not in it.
+  await toolOp({ op: "tool.create", name: "notes_list", title: "List notes", effect: "read", scopes: ["notes:read"] });
+  await toolOp({ op: "tool.create", name: "notes_write", title: "Write a note", effect: "write", scopes: ["notes:write"] });
+  await toolOp({ op: "tool.create", name: "notes_export", title: "Export every note", effect: "destructive", scopes: ["notes:export"], enabled: false });
+  await toolOp({ op: "tool.create", name: "whoami", title: "Who am I" });
+  const detail = await serverDetail();
+  assert.deepEqual(detail.tools.map(t => [t.name, t.state]), [["notes_export", "off"], ["notes_list", "ok"], ["notes_write", "ok"], ["whoami", "unmapped"]]);
+  assert.equal(detail.enforcement.enabled, false, "off for a server that existed before the catalog");
+  assert.equal(detail.address.protectedResourceMetadataUrl, "https://" + MCP_HOST + "/.well-known/oauth-protected-resource/mcp");
+
+  // Nathan answers the catalog's view, and says it is not enforced, on both paths.
+  const status = await grantStatus(reader.tokens.access_token);
+  assert.deepEqual(status.tools, { enforced: false, allowed: ["notes_list"], needScopes: { notes_write: ["notes:write"] } });
+  // The careful application: its own scope checks decide, exactly as before the gate existed.
+  for (const worker of [mcp, mcpHttps]) {
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ["notes_list", "whoami"]);
+    assert.deepEqual(await listedTools(worker, writer.tokens.access_token), ["notes_list", "notes_write", "whoami"]);
+    const called = await rpc(worker, reader.tokens.access_token, callMessage("whoami"));
+    assert.equal(called.status, 200);
+    assert.equal((await answers(called))[0].result.isError, undefined, "a tool that is unmapped in the catalog still runs while enforcement is off");
+    const who = await (await call(worker, "/whoami", reader.tokens.access_token)).json();
+    assert.deepEqual([who.scopes, who.tools, who.canCallList, who.canCallExport], [["notes:read"], { enforced: false, allowed: ["notes_list"] }, true, true]);
+  }
+  // The careless application: everything it serves is listed and runs, off, unmapped, or unknown to the catalog.
+  for (const worker of [mcpOpen, mcpOpenHttps]) {
+    await ranOn(worker, true);
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ALL_SERVED);
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token, { sse: true }), ALL_SERVED);
+    for (const name of ALL_SERVED) {
+      const called = await rpc(worker, reader.tokens.access_token, callMessage(name));
+      assert.equal(called.status, 200, name);
+      assert.equal((await answers(called))[0].result.isError, undefined, name);
+    }
+    const batch = await rpc(worker, reader.tokens.access_token, { jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name: "notes_purge", arguments: {} } }, { sse: true });
+    assert.equal((await answers(batch))[0].result.content[0].text, "purged");
+    assert.deepEqual((await ranOn(worker)).executed, [...ALL_SERVED, "notes_purge"]);
+  }
+  // The gate checked in, and (with its next grant check) told Nathan what it saw served.
+  await sleep(1200);
+  for (const worker of [mcpOpen, mcpOpenHttps]) assert.equal((await call(worker, "/whoami", reader.tokens.access_token)).status, 200);
+  const after = await serverDetail();
+  assert.equal(after.enforcement.gate, "recent");
+  assert.equal(after.enforcement.state, "off");
+  assert.deepEqual(after.served.names, ALL_SERVED);
+  assert.deepEqual(after.served.notInCatalog, ["notes_purge"], "served by the application, not in the catalog");
+  assert.equal(after.served.trusted, false);
+});
+
+test("tool catalog: with enforcement on, the gate hides and refuses what the catalog does not allow, before the application's handler runs", async () => {
+  const on = await enforce(true);
+  assert.equal(on.enforcement.state, "enforced", "a gate has checked in for this server");
+  assert.deepEqual(on.denied, ["notes_purge"]);
+  assert.deepEqual((await grantStatus(reader.tokens.access_token)).tools, { enforced: true, allowed: ["notes_list"], needScopes: { notes_write: ["notes:write"] } }, "Nathan answers at once");
+  await sleep(1200); // the sample servers cache a grant check for 1 s
+  for (const worker of [mcpOpen, mcpOpenHttps]) {
+    const path = worker === mcpOpen ? "service binding" : "HTTPS";
+    await ranOn(worker, true);
+    // Hidden from tools/list, as JSON and as an event stream. The application itself serves all five.
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ["notes_list"], path);
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token, { sse: true }), ["notes_list"], path + " (event stream)");
+    assert.deepEqual(await listedTools(worker, writer.tokens.access_token), ["notes_list", "notes_write"], path);
+    let handled = (await ranOn(worker)).handled;
+    assert.equal(handled, 3);
+    // Refused before the handler runs: switched off, unmapped, absent from the catalog.
+    for (const [name, why] of [["notes_export", "switched off"], ["whoami", "not mapped to a scope"], ["notes_purge", "not in the catalog"]]) {
+      const refused = await rpc(worker, reader.tokens.access_token, callMessage(name));
+      assert.equal(refused.status, 200, path + ": " + why);
+      const [answer] = await answers(refused);
+      assert.deepEqual([answer.id, answer.error.code, answer.error.message, answer.result], [rpcId, -32602, "Tool not available: " + name, undefined], path + ": " + why);
+    }
+    // Mapped to a scope the token lacks: the insufficient_scope challenge.
+    const scoped = await rpc(worker, reader.tokens.access_token, callMessage("notes_write"));
+    assert.equal(scoped.status, 403, path);
+    assert.match(scoped.headers.get("WWW-Authenticate"), /^Bearer error="insufficient_scope", .*scope="notes:write", resource_metadata="https:\/\/notes\.example\.com\/\.well-known\/oauth-protected-resource\/mcp"$/);
+    assert.equal((await answers(scoped))[0].error.code, -32003);
+    // A batch that contains a disallowed call is refused whole.
+    const batch = await rpc(worker, reader.tokens.access_token, [callMessage("notes_list"), callMessage("notes_purge")]);
+    assert.deepEqual((await answers(batch)).map(a => a.error.code), [-32600, -32602], path);
+    // An event-stream request is refused the same way.
+    assert.equal((await answers(await rpc(worker, reader.tokens.access_token, callMessage("notes_purge"), { sse: true })))[0].error.code, -32602);
+    const refusedState = await ranOn(worker);
+    assert.deepEqual([refusedState.handled, refusedState.executed], [handled, []], path + ": the application's handler never ran for a refused call");
+    // What the catalog allows still runs, and other methods pass.
+    const allowed = await rpc(worker, reader.tokens.access_token, callMessage("notes_list"));
+    assert.deepEqual(JSON.parse((await answers(allowed))[0].result.content[0].text).map(n => n.id), ["n1", "n2"], path);
+    const written = await rpc(worker, writer.tokens.access_token, callMessage("notes_write"), { sse: true });
+    assert.equal((await answers(written))[0].result.content[0].text, "written", path);
+    const initialized = await rpc(worker, reader.tokens.access_token, { jsonrpc: "2.0", id: ++rpcId, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+    assert.equal((await answers(initialized))[0].result.serverInfo.name, "notes", path);
+    assert.deepEqual((await ranOn(worker)).executed, ["notes_list", "notes_write"], path);
+    const who = await (await call(worker, "/whoami", reader.tokens.access_token)).json();
+    assert.deepEqual([who.tools, who.canCallList, who.canCallExport], [{ enforced: true, allowed: ["notes_list"] }, true, false], path);
+    // A body the gate cannot read is refused, not handed to the application.
+    const garbage = await worker.fetch(RESOURCE, { method: "POST", body: "{\"method\":\"tools/call\"", headers: { Authorization: "Bearer " + reader.tokens.access_token, "Content-Type": "application/json" } });
+    assert.equal(garbage.status, 400, path);
+  }
+  // The careful application is gated too: its own checks and the catalog both apply.
+  for (const worker of [mcp, mcpHttps]) {
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ["notes_list"]);
+    assert.equal((await answers(await rpc(worker, reader.tokens.access_token, callMessage("whoami"))))[0].error.code, -32602);
+  }
+  // A real MCP client still works against the filtered server.
+  const route = async (input, init = {}) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    return mcpOpen.fetch(url.href, input instanceof Request ? { method: input.method, headers: input.headers, body: input.method === "GET" ? undefined : await input.text() }
+      : { ...init, body: init.body === undefined ? undefined : String(init.body) });
+  };
+  const provider = { redirectUrl: REDIRECT, clientMetadata: {}, clientInformation: () => ({ client_id: writer.client.client_id }),
+    tokens: () => ({ access_token: writer.tokens.access_token, token_type: "Bearer" }), saveTokens() {}, redirectToAuthorization() {}, saveCodeVerifier() {}, codeVerifier: () => "" };
+  const client = new Client({ name: "nathan-test", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(RESOURCE), { authProvider: provider, fetch: route }));
+  assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), ["notes_list", "notes_write"]);
+  assert.equal((await client.callTool({ name: "notes_write", arguments: {} })).content[0].text, "written");
+  await assert.rejects(client.callTool({ name: "notes_purge", arguments: {} }), /Tool not available: notes_purge/);
+  await client.close();
+});
+
+test("tool catalog: a change in Studio reaches the application within the cache window, on both paths", async () => {
+  // Switch a tool off, and map another to a scope.
+  await toolOp({ op: "tool.update", name: "notes_list", enabled: false });
+  await toolOp({ op: "tool.update", name: "whoami", scopes: ["notes:read"] });
+  assert.deepEqual((await grantStatus(reader.tokens.access_token)).tools.allowed, ["whoami"], "Nathan answers with the change at once");
+  await sleep(1200);
+  for (const worker of [mcpOpen, mcpOpenHttps]) {
+    await ranOn(worker, true);
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ["whoami"]);
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token, { sse: true }), ["whoami"]);
+    assert.equal((await answers(await rpc(worker, reader.tokens.access_token, callMessage("notes_list"))))[0].error.code, -32602, "switched off: refused");
+    assert.equal((await answers(await rpc(worker, reader.tokens.access_token, callMessage("whoami"))))[0].result.isError, undefined, "mapped: allowed");
+    assert.deepEqual((await ranOn(worker)).executed, ["whoami"]);
+  }
+  // Deleting a scope blocks the tools that require it instead of freeing them.
+  await manage("/mcp/servers/scopes", { op: "scope.create", identifier: RESOURCE, scope: "notes:archive", label: "Archive notes" });
+  await sql("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('notes','editor','notes:archive')");
+  await toolOp({ op: "tool.update", name: "whoami", scopes: ["notes:read", "notes:archive"] });
+  const archivist = await connect(erin, ["notes:read", "notes:archive"], { scope: "notes:read notes:archive" });
+  assert.equal(archivist.tokens.scope, "notes:archive notes:read", "a scope created in Studio is consented and issued like any other");
+  for (const worker of [mcpOpen, mcpOpenHttps])
+    assert.equal((await answers(await rpc(worker, archivist.tokens.access_token, callMessage("whoami"))))[0].result.isError, undefined, "callable while the scope exists and is held");
+  const deleted = await manage("/mcp/servers/scopes", { op: "scope.delete", identifier: RESOURCE, scope: "notes:archive", confirm: "CONFIRM DELETE MCP SCOPE " + RESOURCE + " notes:archive" });
+  assert.deepEqual(deleted.toolsBlocked, [{ server: RESOURCE, tool: "whoami" }]);
+  assert.equal((await serverDetail()).tools.find(t => t.name === "whoami").state, "missing_scope");
+  assert.deepEqual((await grantStatus(archivist.tokens.access_token)).tools, { enforced: true, allowed: [], needScopes: { notes_write: ["notes:write"] } },
+    "blocked, and not offered through a challenge: the scope it needs no longer exists");
+  await sleep(1200);
+  for (const worker of [mcpOpen, mcpOpenHttps]) {
+    await ranOn(worker, true);
+    assert.deepEqual(await listedTools(worker, archivist.tokens.access_token), []);
+    assert.equal((await answers(await rpc(worker, archivist.tokens.access_token, callMessage("whoami"))))[0].error.code, -32602, "never callable without the scope it required");
+    assert.deepEqual((await ranOn(worker)).executed, []);
+  }
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_rbac_changes WHERE kind IN ('permission.upserted','permission.deleted') AND app_id='notes' AND json_extract(detail,'$.key')='notes:archive'"), 2,
+    "the scope was created and deleted through the RBAC change feed");
+  // Switching enforcement off returns the server to its own checks.
+  await enforce(false);
+  await sleep(1200);
+  for (const worker of [mcpOpen, mcpOpenHttps]) {
+    assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ALL_SERVED);
+    assert.equal((await answers(await rpc(worker, reader.tokens.access_token, callMessage("notes_purge"))))[0].result.content[0].text, "purged");
+  }
+  for (const worker of [mcp, mcpHttps]) assert.deepEqual(await listedTools(worker, reader.tokens.access_token), ["notes_list", "whoami"]);
+});
+
+test("tool catalog: a removed client's tokens fail the grant check, and revoking a client ends its connections on the server", async () => {
+  for (const worker of [mcp, mcpHttps]) assert.equal((await call(worker, "/whoami", reader.tokens.access_token)).status, 200);
+  const clients = (await (await auth.fetch(ORIGIN + V1 + "/mcp/servers/clients?identifier=" + encodeURIComponent(RESOURCE) + "&limit=100", { headers: { Cookie: admin.cookie } })).json()).data;
+  assert.ok(clients.clients.some(c => c.clientId === reader.client.client_id && c.connections === 1));
+  const connections = (await (await auth.fetch(ORIGIN + V1 + "/mcp/servers/connections?identifier=" + encodeURIComponent(RESOURCE) + "&q=erin", { headers: { Cookie: admin.cookie } })).json()).data;
+  for (const connection of [reader, writer]) assert.ok(connections.connections.some(c => c.clientId === connection.client.client_id && c.email === "erin@example.test"));
+
+  const refused = await studioAt(V1 + "/mcp/servers/clients", { op: "client.remove", clientId: reader.client.client_id, confirm: "CONFIRM REMOVE MCP CLIENT wrong" }, admin);
+  assert.equal(refused.status, 409);
+  assert.equal((await studioAt(V1 + "/mcp/servers/clients", { op: "client.remove", clientId: reader.client.client_id, confirm: "CONFIRM REMOVE MCP CLIENT " + reader.client.client_id }, erin)).status, 403);
+  assert.equal((await grantStatus(reader.tokens.access_token)).active, true);
+  const removed = await manage("/mcp/servers/clients", { op: "client.remove", clientId: reader.client.client_id, confirm: "CONFIRM REMOVE MCP CLIENT " + reader.client.client_id });
+  assert.deepEqual(removed, { clientId: reader.client.client_id, removed: true, connectionsEnded: 1 });
+  assert.equal((await grantStatus(reader.tokens.access_token)).active, false, "its token fails the grant check at once");
+  const refreshed = await token({ grant_type: "refresh_token", refresh_token: reader.tokens.refresh_token, client_id: reader.client.client_id, resource: RESOURCE });
+  assert.equal(refreshed.body.error, "invalid_client", "and it cannot refresh");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_mcp_artifacts a JOIN nathan_mcp_grants g ON g.id=a.grant_id WHERE g.client_id=?", reader.client.client_id), 0);
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_security_audit WHERE action='mcp_client_remove' AND actor='admin-1' AND outcome='succeeded' AND instr(target, ?)=1", reader.client.client_id), 1);
+
+  const revoked = await manage("/mcp/servers/clients", { op: "client.revoke", identifier: RESOURCE, clientId: writer.client.client_id,
+    confirm: "CONFIRM REVOKE MCP CLIENT " + writer.client.client_id + " ON " + RESOURCE });
+  assert.equal(revoked.connectionsEnded, 1);
+  assert.equal((await grantStatus(writer.tokens.access_token)).active, false);
+  await sleep(1200);
+  for (const worker of [mcp, mcpHttps, mcpOpen, mcpOpenHttps]) {
+    assert.equal((await call(worker, "/whoami", reader.tokens.access_token)).status, 401, "the removed client is out within the cache window");
+    assert.equal((await rpc(worker, writer.tokens.access_token, callMessage("notes_list"))).status, 401);
+  }
+});
+
+test("tool catalog: the consent preview shows a draft catalog and issues no ticket", async () => {
+  const before = await count("SELECT count(*) AS n FROM nathan_mcp_artifacts WHERE kind='consent'");
+  const preview = await manage("/mcp/servers/consent-preview", { identifier: RESOURCE, scope: "notes:full",
+    draft: { permissions: { "notes:purge": "Delete every note" }, scopes: { ...CATALOG.scopes, "notes:purge": { label: "Purge", description: "Delete every note.", sensitive: true } } } });
+  assert.deepEqual([preview.preview, preview.ticket, preview.view.resourceName, preview.view.issuer], [true, null, "Notes", HOST]);
+  assert.deepEqual(preview.view.checked, ["notes:full"], "Full access is the marker, as on the real page");
+  assert.ok(preview.view.offered.includes("notes:purge") && !preview.view.checked.includes("notes:purge"), "a sensitive scope is offered, never preselected by Full access");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_mcp_artifacts WHERE kind='consent'"), before, "no ticket");
+  assert.equal(await count("SELECT count(*) AS n FROM nathan_rbac_permissions WHERE key='notes:purge'"), 0);
+  // The real page for the same stored catalog has the same scopes on offer.
+  const client = (await registerClient()).body;
+  const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const { html } = await consentPage(erin, authorizeUrl(client.client_id, { scope: "notes:full", verifier }));
+  const stored = await manage("/mcp/servers/consent-preview", { identifier: RESOURCE, scope: "notes:full", email: "erin@example.test" });
+  for (const scope of stored.view.offered) assert.ok(checkbox(html, scope), scope + " is on the real page");
+  for (const scope of SCOPES) assert.equal(checkbox(html, scope)?.checked ?? false, stored.view.checked.includes(scope), scope + " is preselected on both or neither");
 });

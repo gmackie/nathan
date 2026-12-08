@@ -4,6 +4,30 @@ Any Cloudflare Worker can be a remote [Model Context Protocol](https://modelcont
 
 The design follows ForgeGraph's remote MCP (FORGE-396 granular scopes and consent, FORGE-401 Full access and sensitive scopes). Status: implemented source, tested in workerd. Not yet verified on a deployed Nathan or with third-party MCP products (see [Verification](#verification)).
 
+## The model
+
+Nathan sits in front of applications: usually one, sometimes several. Each application has its MCP server at `<application root>/mcp`. An application at `https://notes.example.com`, secured by a Nathan at `https://login.example.com`, serves its own tools at `https://notes.example.com/mcp`.
+
+| Part | What it is | Where |
+| --- | --- | --- |
+| The MCP server | The application's own endpoint and tools | `https://notes.example.com/mcp` |
+| The authorization server | Nathan: clients, consent, tokens, and the catalog of scopes and tools | `https://login.example.com/mcp-oauth` |
+| The gate | Nathan's SDK inside the application, in front of its tools | `mcp.handle()` in the application's Worker |
+
+**Nathan is not in the request path.** An MCP client talks to the application. The application's SDK asks Nathan about each token (cached for at most 30 seconds) and enforces the answer. That makes the SDK a gateway that, in general, only that application uses.
+
+An administrator manages each server in Identity Studio: its address, its scopes, its tools, and which scopes each tool requires. **What is stored in Nathan is authoritative**, and a change reaches the gate within 60 seconds without redeploying the application.
+
+What each layer guarantees:
+
+- **Token scopes are the hard limit.** Nathan decides them when it issues a token and again at every grant check: the token's scopes ∩ the live grant ∩ the user's current permissions ∩ the current catalog. This holds whether or not a gate is deployed.
+- **The gate enforces the tool catalog**, for everything that goes through `mcp.handle()`. A tool is allowed for a token when it is switched on, requires at least one scope, and every scope it requires still exists in the catalog and is in the token's effective scopes. See [Tools and the gate](#tools-and-the-gate).
+- **Outside the gate, nothing enforces tools.** An application that serves tools on a route that does not go through `mcp.handle()`, or that runs an SDK from before the gate, is limited by its token scopes and its own checks only. Studio shows whether a gate has checked in for a server; it cannot prove what an application does with requests Nathan never sees.
+
+Later, Nathan's own identity tools (people, groups) can be offered on an application's MCP next to the application's tools. That is not built. A tool record already has a provider, `app` today; `nathan` is reserved and refused.
+
+Status of this part: the Studio API, the grant check, the SDK gate and the CLI are implemented and tested in workerd. The Identity Studio screens for a server's tools, clients and connections are a later change; until then the routes under [Studio API](#studio-api) are the interface, and Studio's existing **Remote MCP servers** panel keeps working unchanged.
+
 ## Protect a remote MCP server on Workers in 5 minutes
 
 You need a Nathan installation (`https://login.example.com`), an Identity Studio administrator with completed enrollment, and a Worker on the same Cloudflare account.
@@ -24,7 +48,7 @@ You need a Nathan installation (`https://login.example.com`), an Identity Studio
 
 Grant the roles to users or groups. A user without a role on the app gets no access through MCP either.
 
-**2. Register the MCP server.** Identity Studio → **Remote MCP servers**: the resource is the exact HTTPS URL of the MCP endpoint, for example `https://notes.example.com/mcp`, the application is `notes`. Optional catalog metadata:
+**2. Register the MCP server.** Identity Studio → **Remote MCP servers**: the resource is the exact HTTPS URL of the MCP endpoint, `<application root>/mcp`, for example `https://notes.example.com/mcp`; the application is `notes`. Optional catalog metadata:
 
 ```json
 {
@@ -48,12 +72,16 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 // (the relative layout matters) and add the `jose` and `@modelcontextprotocol/sdk` packages.
 import { nathanMcp } from "./nathan/sdk/mcp.mjs";
 
+let mcp; // once per isolate, so the grant-check cache works
+
 export default {
   fetch(request, env) {
-    const mcp = nathanMcp(env, { resource: "https://notes.example.com/mcp", resourceName: "Notes",
+    mcp ??= nathanMcp(env, { resource: "https://notes.example.com/mcp", resourceName: "Notes",
       scopes: ["notes:read", "notes:write", "notes:export"] });
+    // Everything that serves tools goes through mcp.handle: it is the gate.
     return mcp.handle(request, async user => {
       const server = new McpServer({ name: "notes", version: "1.0.0" });
+      // Your own scope checks stay: they are all there is until tool rules are enforced, and a second line after.
       if (user.can("notes:read")) server.registerTool("notes_list", { description: "List notes" }, async () => ({ content: [{ type: "text", text: "[]" }] }));
       if (user.can("notes:write")) server.registerTool("notes_write", { description: "Write a note" }, async () => ({ content: [{ type: "text", text: "ok" }] }));
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -64,7 +92,11 @@ export default {
 };
 ```
 
-`mcp.handle` serves `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`), answers requests without a usable token with a 401 challenge, and calls your handler with a `user`. Inside, `user.can(scope)` and `user.require(scope)` (a 403 `insufficient_scope` response, or `null`) read the scopes Nathan reports for this token now. List and run a tool only when its scope is there, like the example.
+`mcp.handle` serves `/.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`), answers requests without a usable token with a 401 challenge, applies the gate, and calls your handler with a `user`. Inside, `user.can(scope)` and `user.require(scope)` (a 403 `insufficient_scope` response, or `null`) read the scopes Nathan reports for this token now. List and run a tool only when its scope is there, like the example: until an administrator switches tool rules on for the server, those checks are the only thing between a token and a tool. `user.canCall(name)` and `user.tools` read the tool catalog's answer.
+
+Build `nathanMcp()` once per isolate, as above. Built inside `fetch` it works, but every request then asks Nathan, because the cache belongs to the object.
+
+**The handler must serve the request it was called for.** The gate inspects a copy of the request body and leaves the original for the handler, so pass the same `request` to your transport.
 
 **4. Bind it to Nathan.** In the Worker's Wrangler config:
 
@@ -78,6 +110,8 @@ export default {
 The service binding is the fast, private path for the grant check. Like every `NathanVerifier` call it is app-scoped ([rbac.md](rbac.md)): a binding answers only for MCP servers of the application pinned in its `props`, and an unpinned binding answers nothing. Without it (a Worker on another account), the SDK verifies the token against `https://login.example.com/api/auth/jwks` and asks `POST https://login.example.com/mcp-oauth/grant`, authenticated with the token itself.
 
 **5. Connect a client.** Add `https://notes.example.com/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth. It discovers Nathan, registers itself, and opens Nathan's consent page in the browser. Sign in, tick what the client may do, choose **Allow selected access**. Users manage their connections at `https://login.example.com/connections`.
+
+**6. Map the tools, then switch enforcement on.** Until you do, the server works on scopes alone, as it always has. Once the application has answered a `tools/list`, the server's detail (`GET /studio/api/v1/mcp/servers/detail`) lists the tool names its gate saw served. Add each to the catalog with the scopes it requires (`tool.create`, or import them with [`nathan mcp sync`](#keeping-tools-in-the-repository)), check that the detail shows a gate has checked in (`enforcement.gate: "recent"`), and switch enforcement on (`enforcement.set`). From then on a tool that is not in the catalog is denied.
 
 ## How it works
 
@@ -106,7 +140,104 @@ The service binding is the fast, private path for the grant check. Like every `N
 
 Effective scopes = the scopes in the token ∩ what the grant holds now (the user may edit it) ∩ the user's current permissions on the app (NATH-13 evaluator: roles, groups, app enabled, user not banned) ∩ the current catalog. Admin-only scopes also need a current Nathan administrator. Nathan computes this at code exchange, at every refresh and at every grant check.
 
-Grant edits, disconnects, client and administrator revocation, permission changes and disabling the server reach the Worker within 60 seconds: the SDK asks Nathan about each token and caches the answer for at most 30 s (`cacheSeconds`, clamped to 0–30). Without the check, a revoked token could live for its full 300 s, so the SDK never skips it. If Nathan cannot be reached the SDK answers 503 (fail closed). Without a service binding the SDK first verifies the token against Nathan's JWKS: a key set that times out, is invalid, answers other than 200 or cannot be fetched is Nathan being unavailable (503, `Retry-After`), so a client retries instead of discarding a good token; only a problem with the token itself (signature, unknown key id, issuer, audience, expiry, type, not an agent token) answers 401. The short token lifetime limits what a token is worth outside a Nathan-checked server, for example at Gatekeeper, which verifies the signature only.
+Grant edits, disconnects, client and administrator revocation, permission changes, disabling the server, and every change to its tool catalog or enforcement switch reach the Worker within 60 seconds: the SDK asks Nathan about each token and caches the answer for at most 30 s (`cacheSeconds`, clamped to 0–30). The same answer carries the tools the token may call (`tools: { enforced, allowed, needScopes }`), on the service binding and over HTTPS alike. Without the check, a revoked token could live for its full 300 s, so the SDK never skips it. If Nathan cannot be reached the SDK answers 503 (fail closed). Without a service binding the SDK first verifies the token against Nathan's JWKS: a key set that times out, is invalid, answers other than 200 or cannot be fetched is Nathan being unavailable (503, `Retry-After`), so a client retries instead of discarding a good token; only a problem with the token itself (signature, unknown key id, issuer, audience, expiry, type, not an agent token) answers 401. The short token lifetime limits what a token is worth outside a Nathan-checked server, for example at Gatekeeper, which verifies the signature only.
+
+## Tools and the gate
+
+Nathan stores a tool catalog per MCP server (migration 0054). It is authoritative: an administrator creates, edits and deletes tools in Identity Studio and maps each to the scopes it requires.
+
+A tool record holds:
+
+| Field | Rule |
+| --- | --- |
+| `name` | The exact name the application serves: 1–128 ASCII letters, digits, `_`, `-` or `.` (the MCP naming rule). A tool with another name cannot be in a catalog, so under enforcement it cannot be called. |
+| `title`, `description` | Optional display text, at most 80 and 500 characters, one line. Control, invisible and direction-changing characters are refused, as for client names. |
+| `effect` | `read`, `write` or `destructive`. Display only: it explains a tool to an administrator and decides nothing. |
+| `provider` | `app`. `nathan` is reserved for Nathan's own identity tools and refused for now. |
+| `scopes` | The scopes the tool requires, at most 20, each a scope of this server's catalog (not an alias and not the Full access marker). |
+| `enabled` | The on/off switch. |
+
+A server holds at most 200 tools.
+
+**When a tool is allowed.** A tool is allowed for a token when it is switched on, requires at least one scope, and every scope it requires still exists in the server's catalog and is in the token's effective scopes. Nothing else allows it:
+
+- A tool with no scope is not allowed. Studio flags it `unmapped`.
+- A tool that requires a scope that no longer exists is not allowed. Studio flags it `missing_scope`. Deleting a scope therefore never leaves a tool callable without it: the requirement stays on the tool until an administrator changes it.
+- A tool that is switched off is not allowed (`off`).
+
+**Enforcement is a per-server switch**, off until an administrator switches it on. It is off for every server that existed before the catalog, so nothing deployed changes behavior, and a newly registered server starts with it off too.
+
+- **Off:** the gate does not interfere. Scopes work exactly as before, and the application's own checks decide which tools exist. The catalog can be filled and reviewed in this state.
+- **On:** the gate enforces the catalog. A tool that is not in the catalog is denied.
+
+### What the gate does
+
+`mcp.handle(request, handler)` enforces the catalog at the protocol level, so it does not depend on the application's own checks. While enforcement is on, for every request that carries a body:
+
+- **`tools/call` for a tool that is not allowed is refused before the handler runs.** The answer is a JSON-RPC error with the request's `id`: code `-32602`, `Tool not available: <name>`, with HTTP 200. When the only reason is a scope the token lacks, the answer is HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="<the scopes the tool requires>", resource_metadata="…"` and JSON-RPC code `-32003`, so a client can ask the user for more.
+- **A batch that contains a disallowed call is refused whole.** Every request in it gets an error and none runs.
+- **`tools/list` results are filtered to the allowed tools**, in JSON responses and in event-stream responses (each event is read, filtered and written again; other events, comments and fields pass unchanged).
+- **What the gate cannot read, it refuses.** A request body over 1 MiB (`maxInspectBytes`, 1 KiB–8 MiB), a body that is not JSON, or a message that is not a JSON-RPC object gets 413 or 400 instead of reaching the handler. A `tools/list` answer that is not JSON or an event stream, is compressed, is over 4 MiB, or holds an event that is not JSON is replaced by a JSON-RPC error (502, or an error event that ends the stream). The unfiltered list is never passed on.
+- **Every other method passes through untouched**, including streaming responses: the handler's own `Response` object goes out.
+- **If Nathan cannot be reached, the answer is still 503.**
+
+The call check is the security boundary. Filtering the list is a courtesy to clients; do not rely on it to keep a tool secret.
+
+A route that does not serve MCP but is wrapped in `mcp.handle` (for example a file upload) can opt out with `mcp.handle(request, handler, { gate: false })`. The handler's own checks are then all there is for that route.
+
+For code that wants the answer: `user.canCall(name)` is what the gate would decide (always `true` while enforcement is off, because the gate has no opinion then), and `user.tools` is `{ enforced, allowed }`, where `allowed` lists the tools the catalog allows this token now even while enforcement is off.
+
+### What the gate tells Nathan
+
+With the grant check it already makes, the gate sends its version and the tool names it saw in `tools/list` answers. Nathan stores:
+
+- **when a gate last checked in** for the server, at most once every ten minutes. Studio shows `enforced` (switch on, a check-in within a week), `unverified` (switch on, no recent check-in: the application may run an SDK without the gate) or `off`.
+- **the tool names served**, only when a name is new. Studio offers the ones that are not in the catalog as "served by the application, not in the catalog", so an administrator can add them without typing.
+
+Nothing is written per request. Both are reported by the SDK, and over HTTPS by anyone who holds a token for the server, so both are display data: they grant nothing, only valid tool names are kept, and at most 200 per server. An administrator can clear the names. Two reports that arrive at the same moment can lose a name until an isolate of the application restarts and reports it again.
+
+### Limits
+
+- **Nathan is not in the network path.** The gate is the SDK inside the application. An application that serves tools outside `mcp.handle` is outside the gate.
+- **`tools/list` answers delivered some other way are not filtered**: on a separate GET stream (the 2024-11-05 HTTP+SSE transport, or a resumed stream) or under another route. Calls are still checked whenever the call itself goes through `mcp.handle`.
+- **The gate reads requests the way `JSON.parse` does.** An application that parses request bodies with something more lenient could disagree with it about what a request says.
+- **Token scopes remain the hard limit**, with or without a gate.
+- **Tool names are not secret from a connected client.** The grant check's answer lists the tools a token may call and, for the challenge, the tools that are on and mapped but need scopes the token lacks, with those scopes. Over HTTPS that answer goes to whoever presents the token. Tools that are off, unmapped or not in the catalog are never named.
+- An older SDK ignores the tool answer in the grant check. Its server keeps working on scopes, and Studio shows `unverified` when enforcement is switched on for it.
+
+### Keeping tools in the repository
+
+Teams that keep tools next to the code can import them. The manifest is the per-application manifest; `nathan mcp` reads only each `mcp` entry's `identifier` and `tools`:
+
+```json
+{
+  "id": "notes",
+  "mcp": [{
+    "identifier": "https://notes.example.com/mcp",
+    "name": "Notes", "scopes": {}, "full": null, "aliases": {}, "enabled": true,
+    "tools": {
+      "notes_list":   { "title": "List notes", "effect": "read", "scopes": ["notes:read"] },
+      "notes_write":  { "title": "Write a note", "description": "Creates or edits one note.", "effect": "write", "scopes": ["notes:write"] },
+      "notes_delete": { "title": "Delete a note", "effect": "destructive", "scopes": ["notes:write"], "enabled": false }
+    }
+  }]
+}
+```
+
+```sh
+nathan mcp plan notes.manifest.json                 # read-only: the changes, and every difference that stays
+nathan mcp sync notes.manifest.json --apply         # apply them
+```
+
+The server must already be registered and every scope a tool names must already exist; the import never registers a server, creates a scope or switches enforcement on. **Identity Studio stays the source of truth:**
+
+- A tool that is missing from the catalog is added as declared (`enabled` is the state it starts in).
+- A tool the import created gets the manifest's title, description and effect, and gains required scopes the manifest adds.
+- A required scope is removed only with `--remove-scopes`, a tool that is off is switched on only with `--enable`, and a tool the manifest no longer lists is deleted only with `--prune`. The first two ask for the typed word `RELAX`, the last for `PRUNE`. An import never switches a tool off.
+- A tool created in Studio is never changed. A tool the import created becomes Studio's when an administrator changes its title, description or effect or removes one of its scopes; adding a scope or using the switch keeps it the import's, because an import undoes neither. `tool.update` with `source: "manifest"` hands a tool back.
+- `plan` lists every difference the import will not touch, with the reason.
+
+The same import is available in Studio (`sync`, below), where one batch per server is atomic. The CLI audits `mcp_tools_sync` as `cli:<accountId>`: `attempted` before the change, then `succeeded` in the batch that makes it, or `failed`.
 
 ## Scope catalog
 
@@ -150,12 +281,62 @@ These clients exist only for the MCP authorization server. They are not Better A
 
 ## Studio API
 
-`GET /studio/api/mcp` returns the MCP servers with their live catalogs and the live grants. `POST /studio/api/mcp` (administrator with completed enrollment and step-up, same-origin, JSON, audited) takes an `op`:
+Every route below is under `/studio/api/v1` and needs an administrator with completed enrollment and step-up. Writes are same-origin JSON with a byte limit, are checked against a schema first, and are audited: `succeeded` in the batch that makes the change, `rejected` when the service refuses it, `refused_schema` when the schema does. Refusals are `409 operation_rejected` with the service's message.
 
-- `resource.register` `{identifier, app, name, full?, aliases?, scopes?}`. Identifiers follow the audience rules (exact `https`, no query, fragment or percent-encoding; Nathan's own `/mcp`, `/directory` and `/api/auth` are refused). An identifier that is already a Better Auth token audience is refused. The other way round, the tokens section of Studio (`/studio/api/tokens`) refuses `audience.register`, `audience.remove`, `audience.link` and `audience.unlink` for an identifier registered as an MCP server, so Better Auth never issues tokens for an MCP server and the app binding of its audience changes only here, never diverging from the MCP server's app. Moving a server to another application ends its connections.
+### Servers (the original pair)
+
+`GET /mcp` returns every MCP server with its live catalog and the live grants. `POST /mcp` takes an `op`. Both are unchanged, and the legacy `/studio/api/mcp` routes call the same functions.
+
+- `resource.register` `{identifier, app, name, full?, aliases?, scopes?}`. Identifiers follow the audience rules (exact `https`, no query, fragment or percent-encoding; Nathan's own `/mcp`, `/directory` and `/api/auth` are refused). An identifier that is already a Better Auth token audience is refused. The other way round, the tokens section of Studio (`/studio/api/tokens`) refuses `audience.register`, `audience.remove`, `audience.link` and `audience.unlink` for an identifier registered as an MCP server, so Better Auth never issues tokens for an MCP server and the app binding of its audience changes only here, never diverging from the MCP server's app. Moving a server to another application ends its connections. It replaces the whole scope metadata (every row is deleted and written again) and does not touch tools.
 - `resource.status` `{identifier, enabled, confirm: "CONFIRM ENABLE MCP <id>" | "CONFIRM DISABLE MCP <id>"}`. A disabled server gets no tokens and its tokens fail the grant check.
-- `resource.remove` `{identifier, confirm: "CONFIRM REMOVE MCP <id>"}` removes the audience, the server and every grant.
+- `resource.remove` `{identifier, confirm: "CONFIRM REMOVE MCP <id>"}` removes the audience, the server, its tools and every grant.
 - `grant.revoke` `{grantId, confirm: "CONFIRM REVOKE <grantId>"}`.
+
+### A page per server
+
+| Route | Query | Returns |
+| --- | --- | --- |
+| `GET /mcp/servers` | `q?`, `offset?`, `limit?` (1–50, default 25) | `{issuer, servers, total, offset, limit}`. Each server: `identifier`, `app`, `name`, `enabled`, `endpoint`, `applicationRoot`, `counts {scopes, tools, clients, connections}`, `catalog {state, tools, callable, off, unmapped, missingScope, unavailable, servedNotInCatalog}`, `enforcement {enabled, gate, gateSeenAt, state}`, `updatedAt`. |
+| `GET /mcp/servers/detail` | `identifier` | `server`, `application`, `address`, `scopes` (each with the tools that require it), `full`, `aliases`, `tools` (each with `state`, `callable`, `missingScopes`), `catalog`, `served {notInCatalog, names, updatedAt, trusted: false}`, `enforcement`, `counts`, `limits`. |
+| `GET /mcp/servers/clients` | `identifier?`, `q?`, `offset?`, `limit?` (1–100) | Dynamically registered clients, with `connections`, `firstUsedAt`, `registeredAt`, `expiresAt`, `redirectUris`, `nameVerified: false`. With `identifier`: the clients connected to that server. Without: every registration. |
+| `GET /mcp/servers/connections` | `identifier`, `q?` (person or client), `client?`, `offset?`, `limit?` (1–100) | The server's live grants: `id`, `userId`, `email`, `name`, `clientId`, `clientName`, `scope`, `createdAt`, `updatedAt`, `expiresAt`. |
+
+`address` is what a screen needs to show where the server lives: `endpoint` (the exact URL), `applicationRoot` (the endpoint without its trailing `/mcp`) and `conventional` (whether it is `<application root>/mcp`), `protectedResourceMetadataUrl` and `protectedResourceMetadataUrls` (what the application must serve; the SDK does), `protectedResourceMetadata` (the document), `authorizationServer` (the issuer, `https://login.example.com/mcp-oauth`), `authorizationServerMetadataUrl`, `tokenIssuer`, `jwksUri`, and `applicationHostname` with `hostMatchesApplication`.
+
+`catalog.state` is `empty` (no tools), `attention` (a tool that is on can never be called: unmapped, or mapped to a missing scope) or `ready`. `enforcement.state` is `off`, `enforced` or `unverified` (see [What the gate tells Nathan](#what-the-gate-tells-nathan)). An unknown server is `404 not_found`.
+
+### Scopes: `POST /mcp/servers/scopes`
+
+One scope at a time. Before anything is written the whole catalog goes through the same validation as `resource.register`, so its rules hold after every change: a sensitive scope is never implied by an alias, the Full access marker or `requires`.
+
+- `scope.create` `{identifier, scope, label?, description?, group?, requires?, sensitive?, adminOnly?, permissionDescription?}`. A scope is an application permission, so this creates the permission exactly as Roles and access does (the same statement, `permission.upserted` in the RBAC change feed, and an `rbac_permission_upsert` audit row) in the batch that stores the consent metadata. A permission the application already has is refused: it is already a scope.
+- `scope.update` `{identifier, scope, …metadata, confirm?}`. Fields that are not sent keep their stored values. Un-marking a scope as sensitive or administrators-only needs `confirm: "CONFIRM RELAX MCP SCOPE <identifier> <scope>"`.
+- `scope.delete` `{identifier, scope, confirm: "CONFIRM DELETE MCP SCOPE <identifier> <scope>"}` deletes the application permission (again as Roles and access does, with `permission.deleted` in the change feed, so every role loses it) and its metadata, and takes it out of this server's aliases and `requires`. Tools that require it keep the requirement and cannot be called. The answer lists `roles` and `toolsBlocked`.
+- `alias.set` `{identifier, alias, scopes}`, `alias.remove` `{identifier, alias, confirm: "CONFIRM REMOVE MCP ALIAS <identifier> <alias>"}`.
+- `full.set` `{identifier, full, confirm?}`. Changing or removing an existing marker needs `confirm: "CONFIRM CHANGE MCP FULL ACCESS <identifier>"`: connections that held it no longer hold anything through it.
+
+### Tools: `POST /mcp/servers/tools`
+
+- `tool.create` `{identifier, name, title?, description?, effect?, scopes?, enabled?}`.
+- `tool.update` `{identifier, name, title?, description?, effect?, scopes?, enabled?, source?}`. Fields that are not sent keep their stored values. A scope the tool already requires may stay after it left the catalog; a new one must exist.
+- `tool.delete` `{identifier, name, confirm: "CONFIRM DELETE MCP TOOL <identifier> <name>"}`. While tool rules are enforced, a deleted tool is denied. To block a tool for good, switch it off rather than deleting it: a later import adds a tool that is missing, and switches one on only with `--enable`.
+- `enforcement.set` `{identifier, enabled, confirm: "CONFIRM ENFORCE MCP TOOLS <identifier>" | "CONFIRM STOP ENFORCING MCP TOOLS <identifier>"}`. Switching on answers with `denied`: the served names that are not in the catalog.
+- `served.clear` `{identifier}` empties the list of names the gate reported.
+- `sync` `{identifier, tools, dryRun?, prune?, removeScopes?, enable?, confirmPrune?, confirmRelax?}`: the manifest import ([Keeping tools in the repository](#keeping-tools-in-the-repository)). `dryRun` returns the plan (`ops`, `differences`) and writes nothing. Deleting needs `confirmPrune: "CONFIRM PRUNE MCP TOOLS <identifier>"`; removing a scope or switching a tool on needs `confirmRelax: "CONFIRM RELAX MCP TOOLS <identifier>"`. It is audited `mcp_tools_sync` `attempted` first.
+
+### Clients: `POST /mcp/servers/clients`
+
+- `client.remove` `{clientId, confirm: "CONFIRM REMOVE MCP CLIENT <clientId>"}` deletes a dynamic registration with every connection it has on every server. Its tokens fail the grant check at once, it cannot refresh, and applications refuse it within the cache window. It is not a ban: registration is open, so the same software can register again as a new client, and then needs a person's consent again.
+- `client.revoke` `{identifier, clientId, confirm: "CONFIRM REVOKE MCP CLIENT <clientId> ON <identifier>"}` ends all of one client's connections on one server and keeps the registration.
+
+### Consent preview: `POST /mcp/servers/consent-preview`
+
+`{identifier, draft?, scope?, clientName?, redirectUri?, email?, viewer?}` returns the consent page's view model for a draft catalog. It is built by the function the real page uses, issues no ticket and stores nothing.
+
+- `draft` replaces what is stored field by field: `name`, `full`, `aliases`, `scopes` (keyed by scope, as `resource.register` takes it) and `permissions` (key → description: scopes the draft would add). It is validated like a real change.
+- `scope` is what the example client asks for (every scope when omitted). `clientName` and `redirectUri` follow the registration rules.
+- The viewer is a person with their current access (`email`), or a stand-in who holds every permission: `viewer: "member"` (the default) or `"administrator"`.
+- The answer is `{preview: true, ticket: null, viewer, wouldShow, view, catalog}`, where `view` has `clientName`, `clientId`, `redirectOrigin`, `resourceName`, `resource`, `email`, `issuer`, `full`, `entries`, `offered`, `checked` and `unavailable`. `wouldShow` is false when the person holds nothing the server offers; the real client would get `access_denied`.
 
 ## Design decisions
 
@@ -178,12 +359,14 @@ Nathan stays authentication plus roles: servers that need conditions, approvals 
 ## Operations
 
 - **Rate limits** (fixed windows in `nathan_mcp_limits`, keyed by hashes): registration 20/min per address (all attempts), 50/day per address and 300/min overall (stored registrations only), at most 1,000 registrations without a grant; token and revocation 120/min per address; consent pages and answers 30/min per user; connection changes 30/min per user; grant checks 600/min per address.
-- **Audit** (`nathan_security_audit`): client registration, consent, grant creation, grant edits, revocation with its reason (`user_disconnect`, `client_revocation`, `refresh_reuse`, `code_replay`, `admin_revocation`), refresh reuse grace exchanges (`mcp_refresh_grace`), and every Studio change.
-- **Storage** (migration 0015): `nathan_mcp_resources`, `nathan_mcp_scopes`, `nathan_mcp_clients`, `nathan_mcp_grants`, `nathan_mcp_artifacts`. Deleting a grant removes its tokens; removing the server, the app, the client or the user removes the grants. The scheduled handler prunes expired rows and registrations that never obtained a grant within 24 hours; expiry is enforced on every read.
+- **Audit** (`nathan_security_audit`): client registration, consent, grant creation, grant edits, revocation with its reason (`user_disconnect`, `client_revocation`, `refresh_reuse`, `code_replay`, `admin_revocation`), refresh reuse grace exchanges (`mcp_refresh_grace`), and every Studio change: `mcp_scope_create`, `mcp_scope_update`, `mcp_scope_delete` (with the RBAC service's own `rbac_permission_upsert` and `rbac_permission_delete`), `mcp_alias_set`, `mcp_alias_remove`, `mcp_full_set`, `mcp_tool_create`, `mcp_tool_update`, `mcp_tool_delete`, `mcp_tool_enforcement`, `mcp_tools_served_clear`, `mcp_tools_sync`, `mcp_client_remove`, `mcp_client_revoke`.
+- **Storage** (migration 0015): `nathan_mcp_resources`, `nathan_mcp_scopes`, `nathan_mcp_clients`, `nathan_mcp_grants`, `nathan_mcp_artifacts`. Deleting a grant removes its tokens; removing the server, the app, the client or the user removes the grants. The scheduled handler prunes expired rows and registrations that never obtained a grant within 24 hours; expiry is enforced on every read. Migration 0054 adds `nathan_mcp_tools` and, on `nathan_mcp_resources`, `tool_enforcement` (0 for every existing server), `gate_seen_at`, `observed_tools` and `observed_at`. Apply it before deploying this version: the grant check reads those columns.
 - No CORS is granted, so browser-based MCP clients cannot call the token endpoint cross-origin.
 
 ## Verification
 
 `tests/mcp-scopes.test.mjs` and `tests/mcp-sdk.test.mjs` (node) cover the catalog rules, registration rules and bounds, migration 0015 and the SDK's challenges, cache bound and fail-closed behavior, including a mocked JWKS outage (non-200, invalid, timeout, network error: 503) against bad tokens (401). `tests/runtime/remote-mcp.test.mjs` runs the built identity Worker and a sample MCP server Worker (`tests/runtime/fixtures/mcp-server.mjs`, MCP SDK Web Standards transport) in workerd, once with the service binding and once over HTTPS. An MCP TypeScript SDK 1.32.2 client completes discovery, registration, consent narrowed to one scope and a tool call, and the token response's `scope` is what was granted. It also covers every rule above: registration bounds, the per-address and global limits (invalid attempts never count globally), the unused-registration cap with its once-an-hour audit, pruning at registration and in the scheduled handler, resource binding, catalog and reserved scopes, sensitive scopes vs alias and Full access, consent CSRF, ticket replay and empty selection, PKCE and code replay, refresh narrowing and reuse revocation, the sliding grant and its 90-day cap, the 60-second reuse grace, its limit and the removal of sealed tokens after it, concurrent code exchanges (exactly one wins, the grant is revoked) and concurrent refreshes (each gets the same next refresh token within the grace), refreshes that keep their token while nothing is usable or the user is banned, grant edits and disconnect within the cache window, permission removal, revocation, and verification under the Gatekeeper provider entry as kind `agent`.
 
-Not yet verified: a deployed Nathan and MCP server on Cloudflare, real browsers (including Safari's `form-action` behavior), and specific MCP products (Claude, ChatGPT, editors), whose OAuth behavior varies.
+MCP server management: `tests/mcp-tools.test.mjs` covers the tool rules without I/O (what a record may hold, when a tool is allowed, the gate's reports, the import plan, and migration 0054). `tests/mcp-management.test.mjs` runs the Studio routes and the grant check on node:sqlite: the per-server reads, every scope, tool and client operation with its refusals and audit rows, the catalog rules after single-scope edits, the gate's check-in without a write per request, and the consent preview. `tests/mcp-sdk.test.mjs` covers the gate: calls refused before the handler, batches, bodies it cannot inspect, JSON and event-stream filtering however the bytes are cut, and the cache window. `tests/mcp-cli.test.mjs` covers `nathan mcp plan` and `sync`. In workerd, `tests/runtime/remote-mcp.test.mjs` runs a sample application that checks nothing itself, with the service binding and over HTTPS: with enforcement off it behaves as before; with it on, a tool that is switched off, unmapped, mapped to a scope the token lacks or absent from the catalog is hidden from `tools/list` (JSON and event stream) and its call is refused before the application's handler runs; a Studio change and a deleted scope take effect within the cache window; and a removed client's tokens fail the grant check.
+
+Not yet verified: a deployed Nathan and MCP server on Cloudflare, real browsers (including Safari's `form-action` behavior), and specific MCP products (Claude, ChatGPT, editors), whose OAuth behavior varies. For the gate in particular: it has run against the MCP TypeScript SDK's Streamable HTTP server transport (JSON and event-stream answers) in workerd only, not against other server frameworks, a deployed Worker, or products that resume streams.

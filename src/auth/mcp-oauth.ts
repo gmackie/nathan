@@ -21,6 +21,7 @@
  *   POST /mcp-oauth/token        authorization_code (S256 PKCE) and rotating refresh_token; resource required
  *   POST /mcp-oauth/revoke       RFC 7009; revokes the whole grant
  *   POST /mcp-oauth/grant        token-authenticated grant check for Workers without a service binding
+ *                                (answers the scopes and the tools the token may use now)
  *   GET/POST /connections        the user's MCP connections: edit scopes, disconnect
  */
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
@@ -40,6 +41,8 @@ import {
   slidingGrantExpiry, MCP_CODE_SECONDS, MCP_TICKET_SECONDS, MCP_CLIENT_SECONDS,
   MCP_UNUSED_CLIENT_SECONDS, MCP_UNUSED_CLIENT_LIMIT, MCP_DAILY_REGISTRATIONS_PER_ADDRESS
 } from "../shared/mcp-scopes.mjs";
+import { toolFromRow, toolAccess, sanitizeObservedTools, parseObservedTools, mergeObservedTools,
+  MAX_TOOLS, MCP_GATE_CHECKIN_SECONDS } from "../shared/mcp-tools.mjs";
 import { consentPage, connectionsPage, mcpErrorPage } from "./mcp-pages.tsx";
 
 export const MCP_AS_PATH = "/mcp-oauth";
@@ -47,12 +50,17 @@ const METADATA_PATH = "/.well-known/oauth-authorization-server" + MCP_AS_PATH;
 export const MCP_RETURN_COOKIE = "__Host-nathan-mcp-return";
 const JSON_HEADERS = { "Cache-Control": "no-store", Pragma: "no-cache", "X-Content-Type-Options": "nosniff" };
 
-type Catalog = ReturnType<typeof buildCatalog>;
-type ResourceRow = { identifier: string; app_id: string; name: string; full_scope: string | null; aliases: string; enabled: number };
+export type Catalog = ReturnType<typeof buildCatalog>;
+export type ResourceRow = { identifier: string; app_id: string; name: string; full_scope: string | null; aliases: string; enabled: number;
+  /** 1 while the server's tool catalog is enforced by the gate (migration 0054). */
+  tool_enforcement: number;
+  /** When an SDK with the gate last checked in for this server, or null. */
+  gate_seen_at: number | null };
+type CatalogSource = Pick<ResourceRow, "identifier" | "app_id" | "full_scope" | "aliases">;
 type ClientRow = { client_id: string; client_name: string; redirect_uris: string; expires_at: number };
 type GrantRow = { id: string; user_id: string; client_id: string; resource: string; scope: string; created_at: number; expires_at: number };
 
-const originOf = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
+export const originOf = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
 export const mcpIssuer = (env: AuthEnv) => originOf(env) + MCP_AS_PATH;
 const tokenIssuer = (env: AuthEnv) => originOf(env) + "/api/auth";
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -104,16 +112,28 @@ function required(params: URLSearchParams, name: string, max = 2048) {
 
 // ---- storage -------------------------------------------------------------------------------------
 
-async function loadResource(env: AuthEnv, identifier: unknown): Promise<ResourceRow | null> {
+export async function loadResource(env: AuthEnv, identifier: unknown): Promise<ResourceRow | null> {
   if (typeof identifier !== "string" || identifier.length > 512) return null;
-  return env.DB.prepare("SELECT identifier, app_id, name, full_scope, aliases, enabled FROM nathan_mcp_resources WHERE identifier=? LIMIT 1")
+  return env.DB.prepare("SELECT identifier, app_id, name, full_scope, aliases, enabled, tool_enforcement, gate_seen_at FROM nathan_mcp_resources WHERE identifier=? LIMIT 1")
     .bind(identifier).first<ResourceRow>();
 }
-async function loadCatalog(env: AuthEnv, resource: ResourceRow): Promise<Catalog> {
-  const [permissions, metadata] = (await env.DB.batch([
-    env.DB.prepare("SELECT key, description FROM nathan_rbac_permissions WHERE app_id=? ORDER BY key LIMIT 500").bind(resource.app_id),
-    env.DB.prepare("SELECT scope, label, description, group_key AS \"group\", requires, sensitive, admin_only AS adminOnly FROM nathan_mcp_scopes WHERE resource=?").bind(resource.identifier)
+const catalogStatements = (env: AuthEnv, resource: CatalogSource) => [
+  env.DB.prepare("SELECT key, description FROM nathan_rbac_permissions WHERE app_id=? ORDER BY key LIMIT 500").bind(resource.app_id),
+  env.DB.prepare("SELECT scope, label, description, group_key AS \"group\", requires, sensitive, admin_only AS adminOnly FROM nathan_mcp_scopes WHERE resource=?").bind(resource.identifier)
+];
+export async function loadCatalog(env: AuthEnv, resource: CatalogSource): Promise<Catalog> {
+  const [permissions, metadata] = (await env.DB.batch(catalogStatements(env, resource))).map(r => (r.results ?? []) as any[]);
+  return catalogFromRows(resource, permissions, metadata);
+}
+/** The catalog and the tool catalog in one round trip (the grant check). */
+async function loadCatalogAndTools(env: AuthEnv, resource: CatalogSource) {
+  const [permissions, metadata, tools] = (await env.DB.batch([
+    ...catalogStatements(env, resource),
+    env.DB.prepare("SELECT name, provider, scopes, enabled FROM nathan_mcp_tools WHERE resource=? ORDER BY name LIMIT ?").bind(resource.identifier, MAX_TOOLS)
   ])).map(r => (r.results ?? []) as any[]);
+  return { catalog: catalogFromRows(resource, permissions, metadata), tools: tools.map(toolFromRow) };
+}
+function catalogFromRows(resource: CatalogSource, permissions: any[], metadata: any[]): Catalog {
   let aliases: Record<string, string[]> = {};
   try { aliases = JSON.parse(resource.aliases || "{}"); } catch { aliases = {}; }
   return buildCatalog({
@@ -135,7 +155,7 @@ async function loadClient(env: AuthEnv, clientId: unknown): Promise<(ClientRow &
   return { ...row, redirects };
 }
 /** The user's permissions on the resource's app now (NATH-13 evaluator), and administrator status when it matters. */
-async function userPermissions(env: AuthEnv, catalog: Catalog, appId: string, userId: string) {
+export async function userPermissions(env: AuthEnv, catalog: Catalog, appId: string, userId: string) {
   const access = await resolveAccess(env, appId, userId);
   let admin = false;
   if (access.allowed && catalog.entries.some(e => e.adminOnly)) {
@@ -160,7 +180,7 @@ async function takeArtifact(env: AuthEnv, secret: string, kind: string) {
     .bind(await sha256(secret), kind).first<{ grant_id: string | null }>();
   return row !== null;
 }
-async function dropGrant(env: AuthEnv, grantId: string, actor: string, reason: string) {
+export async function dropGrant(env: AuthEnv, grantId: string, actor: string, reason: string) {
   const row = await env.DB.prepare("DELETE FROM nathan_mcp_grants WHERE id=? RETURNING client_id, resource").bind(grantId).first<{ client_id: string; resource: string }>();
   if (row) await audit(env, actor, "mcp_grant_revoke", grantId + " client=" + row.client_id + " resource=" + row.resource + " reason=" + reason, "succeeded");
   return row !== null;
@@ -454,25 +474,66 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
   throw new OAuthFail("unsupported_grant_type", "Use authorization_code or refresh_token");
 }
 
+/** What an SDK with the gate sends along with a grant check: its version and tool names it saw the application serve. */
+export type McpGateReport = { version: number; seen: string[] };
 /**
- * The authoritative check behind a Worker's `user.can(scope)`: the token verifies, its grant is live,
- * and the scopes are the token's ∩ the grant's now ∩ the user's current permissions.
+ * The gate's check-in as it arrives (service binding: a number and an array; HTTPS: form strings).
+ * Null when the caller has no gate. The names are untrusted: only valid tool names, bounded.
  */
-export async function mcpGrantStatus(env: AuthEnv, auth: any, token: unknown, resourceId: unknown, pinnedApp?: string) {
+export function mcpGateReport(gate: unknown, seen: unknown): McpGateReport | null {
+  const version = typeof gate === "number" ? gate : typeof gate === "string" && /^\d{1,3}$/.test(gate) ? Number(gate) : 0;
+  if (!Number.isSafeInteger(version) || version < 1 || version > 999) return null;
+  return { version, seen: sanitizeObservedTools(seen) };
+}
+/**
+ * Bookkeeping for Identity Studio, never authorization: when a gate last checked in for the server,
+ * and the tool names it saw served. No write per request: the check-in is stored at most once per
+ * MCP_GATE_CHECKIN_SECONDS, and names only when one is new (the stored list is read only then).
+ */
+async function recordGate(env: AuthEnv, resource: ResourceRow, gate: McpGateReport) {
+  const now = nowSeconds();
+  const checkIn = resource.gate_seen_at === null || now - resource.gate_seen_at >= MCP_GATE_CHECKIN_SECONDS;
+  let observed: string | null = null;
+  if (gate.seen.length) {
+    const row = await env.DB.prepare("SELECT observed_tools FROM nathan_mcp_resources WHERE identifier=? LIMIT 1")
+      .bind(resource.identifier).first<{ observed_tools: string }>();
+    const merged = mergeObservedTools(parseObservedTools(row?.observed_tools), gate.seen);
+    if (merged.changed) observed = JSON.stringify(merged.names);
+  }
+  if (!checkIn && observed === null) return;
+  await env.DB.prepare("UPDATE nathan_mcp_resources SET gate_seen_at=?, observed_tools=COALESCE(?,observed_tools), " +
+    "observed_at=CASE WHEN ? IS NULL THEN observed_at ELSE ? END WHERE identifier=?")
+    .bind(now, observed, observed, now, resource.identifier).run();
+}
+
+/**
+ * The authoritative check behind a Worker's `user.can(scope)` and the SDK's gate: the token
+ * verifies, its grant is live, and the scopes are the token's ∩ the grant's now ∩ the user's
+ * current permissions. `tools` says whether the server's tool catalog is enforced and which tools
+ * those scopes allow now (src/shared/mcp-tools.mjs); `needScopes` names the scopes of tools that
+ * are on and mapped but out of this token's reach, for the gate's insufficient_scope challenge.
+ */
+export async function mcpGrantStatus(env: AuthEnv, auth: any, token: unknown, resourceId: unknown, pinnedApp?: string,
+  checkIn?: { gate?: unknown; seen?: unknown } | null) {
   const inactive = { active: false as const };
+  const gate = checkIn ? mcpGateReport(checkIn.gate, checkIn.seen) : null;
   const resource = await loadResource(env, resourceId);
   if (!resource || resource.enabled !== 1 || (pinnedApp !== undefined && resource.app_id !== pinnedApp)) return inactive;
   const payload = await verifyAccessToken(env, auth, token, resource.identifier);
   if (!payload) return inactive;
   const grant = await liveGrant(env, payload.nathan_grant);
   if (!grant || grant.user_id !== payload.sub || grant.client_id !== payload.client_id || grant.resource !== resource.identifier) return inactive;
-  const catalog = await loadCatalog(env, resource);
+  const { catalog, tools } = await loadCatalogAndTools(env, resource);
   const now = await grantScopesNow(env, grant, resource, catalog);
   const tokenScopes = new Set(payload.scope.split(" ").filter(Boolean));
   const scopes = new Set([...now].filter(s => tokenScopes.has(s)));
   if (!scopes.size) return inactive;
+  const access = toolAccess(tools, catalog.entries.map(e => e.scope), scopes);
+  // Only a live token's check-in is recorded, and bookkeeping never fails the check.
+  if (gate) await recordGate(env, resource, gate).catch(() => {});
   return { active: true as const, sub: grant.user_id, clientId: grant.client_id, grantId: grant.id, resource: resource.identifier,
-    scope: scopeString(catalog, scopes), scopes: scopeString(catalog, scopes).split(" "), exp: payload.exp, principalKind: "agent" };
+    scope: scopeString(catalog, scopes), scopes: scopeString(catalog, scopes).split(" "), exp: payload.exp, principalKind: "agent",
+    tools: { enforced: resource.tool_enforcement === 1, allowed: access.allowed, needScopes: access.needScopes } };
 }
 
 // ---- browser flow --------------------------------------------------------------------------------
@@ -505,22 +566,35 @@ export async function mcpReturnRedirect(request: Request, env: AuthEnv, auth: an
 type Ticket = { clientId: string; clientName: string; redirectUri: string; challenge: string; state: string | null; resource: string;
   requested: string[]; userId: string; sessionId: string };
 
+/**
+ * The consent page's view model. One function builds it for the real page (a ticket of a signed-in
+ * user, the stored catalog) and for Identity Studio's preview of a draft catalog (no ticket).
+ */
+export function buildConsentView(input: {
+  ticket: string; clientName: string; clientId: string; redirectUri: string; resource: { identifier: string; name: string };
+  email: string; catalog: Catalog; permissions: Set<string>; admin: boolean; requested: Iterable<string>; checked: Set<string>;
+  error?: string; issuerHost: string;
+}) {
+  const { catalog } = input;
+  const offered = offeredScopes(catalog, input.permissions, { admin: input.admin });
+  const requested = new Set(input.requested);
+  return {
+    view: {
+      ticket: input.ticket, clientName: input.clientName, clientId: input.clientId, redirectOrigin: new URL(input.redirectUri).origin,
+      resourceName: input.resource.name, resource: input.resource.identifier, email: input.email, entries: catalog.entries, byScope: catalog.byScope,
+      full: catalog.full, offered, checked: new Set([...input.checked].filter(s => offered.has(s) || s === catalog.full)),
+      unavailable: [...requested].filter(s => !offered.has(s) && s !== catalog.full), error: input.error,
+      issuer: input.issuerHost
+    }, catalog, offered
+  };
+}
 async function consentView(env: AuthEnv, ticket: string, data: Ticket, email: string, checked: Set<string>, error?: string) {
   const resource = await loadResource(env, data.resource);
   if (!resource || resource.enabled !== 1) return null;
   const catalog = await loadCatalog(env, resource);
   const { permissions, admin } = await userPermissions(env, catalog, resource.app_id, data.userId);
-  const offered = offeredScopes(catalog, permissions, { admin });
-  const requested = new Set(data.requested);
-  return {
-    view: {
-      ticket, clientName: data.clientName, clientId: data.clientId, redirectOrigin: new URL(data.redirectUri).origin,
-      resourceName: resource.name, resource: resource.identifier, email, entries: catalog.entries, byScope: catalog.byScope,
-      full: catalog.full, offered, checked: new Set([...checked].filter(s => offered.has(s) || s === catalog.full)),
-      unavailable: [...requested].filter(s => !offered.has(s) && s !== catalog.full), error,
-      issuer: new URL(env.NATHAN_ISSUER).host
-    }, catalog, offered
-  };
+  return buildConsentView({ ticket, clientName: data.clientName, clientId: data.clientId, redirectUri: data.redirectUri, resource, email,
+    catalog, permissions, admin, requested: data.requested, checked, error, issuerHost: new URL(env.NATHAN_ISSUER).host });
 }
 
 async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL) {
@@ -799,9 +873,11 @@ export async function handleMcpOAuth(request: Request, env: AuthEnv, auth: any):
     if (request.method === "POST" && url.pathname === MCP_AS_PATH + "/grant") {
       if (!await allow(env, "grant", clientIp(request), 600)) return tooMany();
       const header = request.headers.get("Authorization") ?? "";
-      const params = await formParams(request, 2048);
+      // `gate` and `seen` are the SDK gate's check-in (mcpGateReport); a caller without a gate sends neither.
+      const params = await formParams(request, 16384);
       single(params);
-      return oauthJson(await mcpGrantStatus(env, auth, header.startsWith("Bearer ") ? header.slice(7) : null, params.get("resource")));
+      return oauthJson(await mcpGrantStatus(env, auth, header.startsWith("Bearer ") ? header.slice(7) : null, params.get("resource"),
+        undefined, { gate: params.get("gate"), seen: params.get("seen") }));
     }
     return oauthJson({ error: "not_found" }, 404);
   } catch (e) {
@@ -823,7 +899,8 @@ export async function pruneMcp(env: AuthEnv) {
 // ---- Identity Studio (admin-only, checked by the caller) -----------------------------------------
 
 export async function mcpOverview(env: AuthEnv) {
-  const resources = (await env.DB.prepare("SELECT identifier, app_id, name, full_scope, aliases, enabled FROM nathan_mcp_resources ORDER BY identifier LIMIT 200").all<ResourceRow>()).results ?? [];
+  const resources = (await env.DB.prepare("SELECT identifier, app_id, name, full_scope, aliases, enabled FROM nathan_mcp_resources ORDER BY identifier LIMIT 200")
+    .all<Pick<ResourceRow, "identifier" | "app_id" | "name" | "full_scope" | "aliases" | "enabled">>()).results ?? [];
   const out = [];
   for (const r of resources) {
     const catalog = await loadCatalog(env, r);

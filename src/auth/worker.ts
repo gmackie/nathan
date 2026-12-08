@@ -905,11 +905,15 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
    * NATH-14 grant check for remote MCP servers (the SDK's nathanMcp()): verifies the access token,
    * and returns the scopes it may use now = token ∩ live grant ∩ the user's current permissions.
    * Like every call here it is app-scoped: only resources of the pinned application are answered.
+   * The answer also says whether the server's tool catalog is enforced and which tools the token
+   * may call now. `gate` and `seen` are the SDK gate's check-in (its version, and tool names it saw
+   * the application serve); they are bookkeeping for Identity Studio and never change the answer.
    */
-  async mcpGrant(input: { token: string; resource: string }) {
+  async mcpGrant(input: { token: string; resource: string; gate?: unknown; seen?: unknown }) {
     const scope = scopedApplication(this.ctx.props, undefined);
     if (!scope.ok || this.env.NATHAN_INSTALL_ACTIVE === "false" || !input || typeof input.token !== "string" || typeof input.resource !== "string") return { active: false };
-    return mcpGrantStatus(this.env, createAuth(this.env, await loadSocialCredentials(this.env)), input.token, input.resource, scope.app);
+    return mcpGrantStatus(this.env, createAuth(this.env, await loadSocialCredentials(this.env)), input.token, input.resource, scope.app,
+      { gate: input.gate, seen: input.seen });
   }
 }
 

@@ -1,0 +1,205 @@
+/**
+ * Nathan's own admin MCP server: the per-tool switch an administrator sets in Identity Studio
+ * (migration 0055). Runs the real handleMcp, inventory and Studio route on node:sqlite.
+ *
+ * The switch can only turn a tool off. A switched-off tool is not listed and not callable on
+ * either wire version, and the inventory says why. Nothing here can make a tool available that the
+ * deployment disables: NATHAN_MCP_WRITE_ENABLED, NATHAN_MCP_TASKS_ENABLED and
+ * NATHAN_MCP_EVENTS_ENABLED stay the ceiling.
+ */
+import "./fixtures/ts-modules.mjs";
+import test, { before } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
+import { MCP_VERSION, READ_TOOLS, WRITE_TOOLS } from "../src/mcp/protocol.mjs";
+
+const { handleMcp, mcpServerInventory, applyAdminToolSwitch } = await import("../src/auth/mcp.ts");
+const { createStudioRouter, STUDIO_API_V1 } = await import("../src/auth/studio-api/router.ts");
+const { routes } = await import("../src/auth/studio-api/mcp-server.ts");
+const ORIGIN = "https://login.example.test", ISSUER = ORIGIN + "/api/auth";
+let privateKey, jwks;
+before(async () => {
+  const pair = await generateKeyPair("ES256"); privateKey = pair.privateKey;
+  jwks = { keys: [{ ...await exportJWK(pair.publicKey), alg: "ES256", kid: "test-key", use: "sig" }] };
+});
+
+function setup(t, vars = {}) {
+  const db = migratedDatabase(); t.after(() => db.close());
+  const run = (sql, ...values) => db.prepare(sql).run(...values);
+  const all = (sql, ...values) => db.prepare(sql).all(...values).map(r => ({ ...r }));
+  run('INSERT INTO "user"(id,name,email,emailVerified,createdAt,updatedAt,role) VALUES (\'admin\',\'Admin\',\'admin@example.test\',1,0,0,\'admin\')');
+  run('INSERT INTO "user"(id,name,email,emailVerified,createdAt,updatedAt,role) VALUES (\'person\',\'Person\',\'person@example.test\',1,0,0,\'user\')');
+  run("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf','admin@example.test','admin','complete')");
+  run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk','key','admin','cred',0,'singleDevice',0)");
+  run("INSERT INTO twoFactor(id,secret,backupCodes,userId,verified) VALUES ('tf','secret','[]','admin',1)");
+  for (const [id, actor] of [["session", "admin"], ["person-session", "person"]])
+    run('INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt) VALUES (?,?,?,?,0,0)', id, "token-" + id, actor, new Date(Date.now() + 3600_000).toISOString());
+  run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('session','admin','passkey')");
+  run('INSERT INTO "oauthClient"(id,clientId,name,redirectUris,disabled) VALUES (\'client-row\',\'client\',\'Agent\',\'["https://agent.example.test/cb"]\',0)');
+  run("INSERT INTO nathan_applications(id,hostname,enabled) VALUES ('dashboard','dashboard.example.test',1)");
+  const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN, NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_ADMIN_EMAILS: "admin@example.test",
+    NATHAN_SECURITY_PROFILE: "business", NATHAN_ADMIN_STEPUP_REQUIRED: "true", NATHAN_MCP_WRITE_ENABLED: "false", ...vars };
+  const sessions = { admin: { session: { id: "session" }, user: { id: "admin", email: "admin@example.test", emailVerified: true, role: "admin" } },
+    person: { session: { id: "person-session" }, user: { id: "person", email: "person@example.test", emailVerified: true, role: "user" } } };
+  const auth = { api: { getJwks: async () => jwks, getSession: async ({ headers }) => sessions[headers.get("Cookie")] ?? null } };
+  const token = (scope = "nathan:read nathan:admin") => new SignJWT({ sub: "admin", client_id: "client", sid: "session", scope })
+    .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + "/mcp").setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
+  /** The 2026-07-28 dialect. */
+  const modern = async (method, params = {}) => {
+    const headers = { "Content-Type": "application/json", Authorization: "Bearer " + await token(), "MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": method,
+      ...(method === "tools/call" ? { "Mcp-Name": params.name } : {}) };
+    const body = { jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {} } } };
+    const response = await handleMcp(new Request(ORIGIN + "/mcp", { method: "POST", headers, body: JSON.stringify(body) }), env, auth);
+    return { status: response.status, body: await response.json() };
+  };
+  /** Standard Streamable HTTP (2025-11-25), as T3 Code and the MCP SDK speak it. */
+  const standard = async (method, params) => {
+    const response = await handleMcp(new Request(ORIGIN + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, ...(params ? { params } : {}) }),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + await token(), "MCP-Protocol-Version": "2025-11-25" } }), env, auth);
+    return { status: response.status, body: await response.json() };
+  };
+  const names = async dialect => (await dialect("tools/list")).body.result.tools.map(tool => tool.name);
+  const router = createStudioRouter(routes);
+  const studio = async (body, session = "admin") => {
+    const response = await router(new Request(ORIGIN + STUDIO_API_V1 + "/mcp/server/tools", { method: "POST", body: JSON.stringify(body),
+      headers: { Cookie: session, Origin: ORIGIN, "Content-Type": "application/json" } }), env, auth);
+    return { status: response.status, json: await response.json() };
+  };
+  const inventory = async () => (await (await router(new Request(ORIGIN + STUDIO_API_V1 + "/mcp/server", { headers: { Cookie: "admin" } }), env, auth)).json()).data;
+  const audits = () => all("SELECT actor,action,target,outcome FROM nathan_security_audit ORDER BY rowid");
+  return { db, run, all, env, auth, modern, standard, names, studio, inventory, audits };
+}
+const off = name => ({ op: "tool.off", name, confirm: "CONFIRM SWITCH OFF MCP TOOL " + name });
+const restore = name => ({ op: "tool.restore", name, confirm: "CONFIRM RESTORE MCP TOOL " + name });
+
+test("a tool switched off in Studio is neither listed nor callable, on both wire versions", async t => {
+  const s = setup(t);
+  for (const dialect of [s.modern, s.standard]) assert.ok((await s.names(dialect)).includes("nathan_users_list"));
+  assert.equal((await s.modern("tools/call", { name: "nathan_users_list", arguments: {} })).body.result.isError, undefined);
+
+  const switched = await s.studio(off("nathan_users_list"));
+  assert.deepEqual([switched.status, switched.json.data], [200, { name: "nathan_users_list", switchedOff: true, deploymentAllows: true, note: "The tool is no longer listed and refuses calls" }]);
+  for (const dialect of [s.modern, s.standard]) {
+    const listed = await s.names(dialect);
+    assert.equal(listed.includes("nathan_users_list"), false);
+    assert.ok(listed.includes("nathan_status"), "other tools are untouched");
+    const called = await dialect("tools/call", { name: "nathan_users_list", arguments: {} });
+    assert.equal(called.body.result, undefined, "no result at all: the tool never ran");
+    assert.deepEqual([called.body.error.code, called.body.error.message], [-32602, "Tool switched off in Identity Studio"]);
+  }
+  const tool = (await s.inventory()).tools.find(x => x.name === "nathan_users_list");
+  assert.deepEqual([tool.available, tool.switchedOff, tool.unavailableReason], [false, true, "Switched off in Identity Studio"]);
+  assert.deepEqual((await s.inventory()).toolSwitches.switchedOff, ["nathan_users_list"]);
+  const oauth = await mcpServerInventory(s.env, { actor: "admin", clientId: "client", sessionId: "session", expiresAt: Math.floor(Date.now() / 1000) + 300, scopes: ["nathan:read"] });
+  assert.equal(oauth.tools.find(x => x.name === "nathan_users_list").available, false, "the nathan://server inventory agrees");
+
+  // Restoring returns it to what the deployment allows.
+  assert.equal((await s.studio(restore("nathan_users_list"))).json.data.switchedOff, false);
+  assert.ok((await s.names(s.standard)).includes("nathan_users_list"));
+  assert.equal((await s.modern("tools/call", { name: "nathan_users_list", arguments: {} })).body.result.isError, undefined);
+  assert.equal((await s.inventory()).tools.find(x => x.name === "nathan_users_list").available, true);
+  assert.deepEqual(s.audits().filter(a => /^mcp_admin_tool/.test(a.action)), [
+    { actor: "admin", action: "mcp_admin_tool_off", target: "nathan_users_list", outcome: "succeeded" },
+    { actor: "admin", action: "mcp_admin_tool_restore", target: "nathan_users_list", outcome: "succeeded" }]);
+});
+
+test("the switch never makes a tool available that the deployment disables", async t => {
+  const s = setup(t);
+  const write = "nathan_app_set_enabled", args = { id: "dashboard", enabled: false, confirm: "CONFIRM DISABLE dashboard" };
+  const unavailable = async () => {
+    for (const dialect of [s.modern, s.standard]) {
+      assert.equal((await s.names(dialect)).some(name => WRITE_TOOLS.some(tool => tool.name === name)), false, "no write tool is listed");
+      const called = await dialect("tools/call", { name: write, arguments: args });
+      assert.ok(called.body.error || called.body.result.isError === true, "a write tool cannot be called");
+    }
+    assert.equal(s.all("SELECT enabled FROM nathan_applications WHERE id='dashboard'")[0].enabled, 1, "nothing was written");
+    const inventory = await s.inventory();
+    assert.equal(inventory.tools.filter(x => WRITE_TOOLS.some(tool => tool.name === x.name)).some(x => x.available), false);
+    assert.equal(inventory.tools.find(x => x.name === "nathan_approval_watch").available, false);
+    return inventory;
+  };
+  const before = await unavailable();
+  assert.deepEqual(before.toolSwitches.deployment, { writes: false, tasks: false, events: false });
+  assert.equal(before.toolSwitches.settable, "off-only");
+
+  // Whatever Studio says: restore, off then restore, and rows written by hand.
+  const restored = await s.studio(restore(write));
+  assert.deepEqual([restored.status, restored.json.data.deploymentAllows, restored.json.data.note], [200, false, "The deployment still disables this tool; Identity Studio cannot enable it"]);
+  await unavailable();
+  await s.studio(off(write)); await s.studio(restore(write));
+  await s.studio(off("nathan_approval_watch")); await s.studio(restore("nathan_approval_watch"));
+  await unavailable();
+  assert.throws(() => s.run("INSERT INTO nathan_mcp_admin_tool_settings(name,off,updated_by) VALUES (?,0,'x')", write), /CHECK/, "storage has no way to say 'on'");
+  assert.throws(() => s.run("INSERT INTO nathan_mcp_admin_tool_settings(name,off,updated_by) VALUES (?,2,'x')", write), /CHECK/);
+  assert.equal(s.all("SELECT count(*) AS n FROM nathan_mcp_admin_tool_settings")[0].n, 0);
+  // The deployment's reason is the one reported, even while the Studio switch is also off.
+  await s.studio(off(write));
+  const both = (await s.inventory()).tools.find(x => x.name === write);
+  assert.deepEqual([both.available, both.switchedOff, both.unavailableReason], [false, true, "Requires enabled MCP writes, nathan:admin and a live administrator session"]);
+  for (const schema of [{ op: "tool.on", name: write, confirm: "x" }, { op: "tool.enable", name: write }, { op: "tool.off", name: write, off: false }])
+    assert.equal((await s.studio(schema)).status, 400, JSON.stringify(schema));
+});
+
+test("with writes enabled by the deployment, the switch still turns a write tool off, and a refused call is audited", async t => {
+  const s = setup(t, { NATHAN_MCP_WRITE_ENABLED: "true" });
+  const write = "nathan_app_set_enabled", args = { id: "dashboard", enabled: false, confirm: "CONFIRM DISABLE dashboard" };
+  assert.ok((await s.names(s.standard)).includes(write));
+  await s.studio(off(write));
+  assert.equal((await s.names(s.standard)).includes(write), false);
+  assert.ok((await s.names(s.standard)).includes("nathan_client_set_disabled"), "other write tools stay");
+  const refused = await s.standard("tools/call", { name: write, arguments: args });
+  assert.equal(refused.body.error.message, "Tool switched off in Identity Studio");
+  assert.equal(s.all("SELECT enabled FROM nathan_applications WHERE id='dashboard'")[0].enabled, 1);
+  assert.deepEqual(s.audits().at(-1), { actor: "admin", action: "mcp_write", target: write, outcome: "refused_switched_off" });
+  await s.studio(restore(write));
+  const allowed = await s.standard("tools/call", { name: write, arguments: args });
+  assert.equal(allowed.body.result.isError, undefined, JSON.stringify(allowed.body));
+  assert.equal(s.all("SELECT enabled FROM nathan_applications WHERE id='dashboard'")[0].enabled, 0);
+});
+
+test("only an administrator with the exact confirmation changes a switch, and only for a tool that exists", async t => {
+  const s = setup(t);
+  for (const [body, status, message] of [
+    [{ op: "tool.off", name: "nathan_users_list", confirm: "CONFIRM SWITCH OFF MCP TOOL nathan_status" }, 409, /Explicit confirmation required/],
+    [{ op: "tool.off", name: "nathan_users_list", confirm: "CONFIRM RESTORE MCP TOOL nathan_users_list" }, 409, /Explicit confirmation required/],
+    [{ op: "tool.off", name: "not_a_tool", confirm: "CONFIRM SWITCH OFF MCP TOOL not_a_tool" }, 409, /Unknown tool/],
+    [{ op: "tool.restore", name: "not_a_tool", confirm: "CONFIRM RESTORE MCP TOOL not_a_tool" }, 409, /Unknown tool/],
+    [{ op: "tool.off", name: "nathan_users_list" }, 400, /schema/], [{ op: "tool.off", name: "x".repeat(129), confirm: "x" }, 400, /schema/], [[], 400, /schema/]
+  ]) {
+    const r = await s.studio(body);
+    assert.equal(r.status, status, JSON.stringify(body));
+    assert.match(r.json.error.message, message);
+  }
+  assert.equal((await s.studio(off("nathan_users_list"), "person")).status, 403);
+  assert.equal((await s.studio(off("nathan_users_list"), "nobody")).status, 401);
+  const crossOrigin = await createStudioRouter(routes)(new Request(ORIGIN + STUDIO_API_V1 + "/mcp/server/tools", { method: "POST", body: JSON.stringify(off("nathan_users_list")),
+    headers: { Cookie: "admin", Origin: "https://evil.example", "Content-Type": "application/json" } }), s.env, s.auth);
+  assert.equal(crossOrigin.status, 403);
+  assert.equal(s.all("SELECT count(*) AS n FROM nathan_mcp_admin_tool_settings")[0].n, 0);
+  assert.ok((await s.names(s.standard)).includes("nathan_users_list"));
+  assert.deepEqual(s.audits().filter(a => /^mcp[_.]/.test(a.action)).map(a => [a.action, a.target, a.outcome]), [
+    ["mcp_admin_tool_off", "nathan_users_list", "rejected"], ["mcp_admin_tool_off", "nathan_users_list", "rejected"],
+    ["mcp_admin_tool_off", "not_a_tool", "rejected"], ["mcp_admin_tool_restore", "not_a_tool", "rejected"],
+    ["mcp.server.tools.apply", "studio_api_v1", "refused_schema"], ["mcp.server.tools.apply", "studio_api_v1", "refused_schema"], ["mcp.server.tools.apply", "studio_api_v1", "refused_schema"]]);
+  await assert.rejects(applyAdminToolSwitch(s.env, { op: "tool.on", name: "nathan_status" }, "admin"), /Unknown admin MCP tool operation/);
+  // Every tool the server implements can be switched off and comes back.
+  for (const tool of [...READ_TOOLS, ...WRITE_TOOLS]) assert.equal((await s.studio(off(tool.name))).status, 200, tool.name);
+  assert.deepEqual(await s.names(s.standard), [], "all read tools off: nothing is listed");
+  assert.equal((await s.inventory()).tools.some(x => x.available), false);
+  for (const tool of [...READ_TOOLS, ...WRITE_TOOLS]) assert.equal((await s.studio(restore(tool.name))).status, 200, tool.name);
+  assert.equal((await s.names(s.standard)).length, READ_TOOLS.length);
+});
+
+test("a switch that cannot be read fails closed", async t => {
+  const s = setup(t);
+  s.db.exec("DROP TABLE nathan_mcp_admin_tool_settings");
+  for (const dialect of [s.modern, s.standard]) {
+    const listed = await dialect("tools/list");
+    assert.equal(listed.body.result, undefined);
+    assert.equal(listed.body.error.code, -32603);
+    const called = await dialect("tools/call", { name: "nathan_users_list", arguments: {} });
+    assert.equal(called.body.result, undefined);
+    assert.equal(called.body.error.code, -32603);
+  }
+});
