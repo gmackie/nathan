@@ -2,6 +2,17 @@
 
 The People administrator workspace exposes Nathan's own MCP inventory at `/studio#/mcp-server`: Tools, Tasks, Events, Resources, Prompts, and Capabilities. The existing `/studio#/mcp` screen remains the registry for **other** servers that use Nathan as their OAuth authorization server. Registering a remote resource never creates a runtime connection to its tool catalog.
 
+Two kinds of server, two kinds of tool rule:
+
+| | An application's MCP server | Nathan's own admin MCP server |
+| --- | --- | --- |
+| Where | `<application root>/mcp`, served by the application | `https://<issuer host>/mcp`, served by Nathan |
+| Nathan's part | Authorization server, and the catalog of scopes and tools. Nathan is not in the request path | The server itself |
+| Tools | Created, edited, deleted and mapped to scopes in Studio; the mapping is authoritative | The built-in tools; fixed |
+| Who enforces | Nathan's SDK inside the application (`mcp.handle`), once the server's enforcement switch is on | Nathan |
+| What Studio can switch | Each tool on or off, and enforcement per server | Each tool off, never on beyond the deployment's settings |
+| Reference | [remote-mcp.md](remote-mcp.md#tools-and-the-gate), `/studio/api/v1/mcp/servers*` | [mcp.md](mcp.md#switching-a-tool-off-in-identity-studio), `/studio/api/v1/mcp/server*` |
+
 This change is a development implementation, with a draft release gate. It does not deploy an identity provider, enable its optional work extensions, or connect the synthetic Open Approval prototype to production.
 
 ## Ownership and authorization
@@ -18,14 +29,14 @@ The browser workspace uses its own authenticated, stepped-up Studio session. Its
 
 | Tab | Data and behavior |
 | --- | --- |
-| Tools | Searchable actual tool definitions, bounded input/output schemas, effect hints, and current availability. No arbitrary tool execution form. |
+| Tools | Searchable actual tool definitions, bounded input/output schemas, effect hints, and current availability, including whether an administrator switched the tool off (`switchedOff`) and the deployment's read-only settings (`toolSwitches`). No arbitrary tool execution form. |
 | Tasks | Retained observation tasks, owning client, group, task state, separately observed approval state, timestamp, and saved result. Human-review links pin a valid group/request. |
 | Events | Real event descriptors and payload schemas, plus a bounded snapshot of the current administrator's retained task transitions. A client filter only narrows that user's rows. |
 | Resources | Authorized directory, reporting, group, approval, and server resources, templates, the MCP App, and workflow resources. |
 | Prompts | Current governance explanation and review-preparation prompts, with their required arguments. |
 | Capabilities | Runtime extension flags, protocol versions, supported delivery, and explicit compatibility limits. |
 
-The Studio endpoints are `GET /studio/api/v1/mcp/server`, `/mcp/server/tasks`, and `/mcp/server/events`. Task/event snapshots accept `offset` and `limit` (maximum 100), with a default page of 24. Events additionally accept `clientId`; actor identity is always obtained from the current Studio session. Their `observedAt`, `hasMore`, scope, and retention notes describe a bounded read, not an unbroken live stream. Refreshing this UI does not advance an MCP task or alter an approval.
+The Studio endpoints are `GET /studio/api/v1/mcp/server`, `/mcp/server/tasks`, and `/mcp/server/events`, and `POST /studio/api/v1/mcp/server/tools` for the per-tool switch (it can only switch a tool off or remove that switch; see [mcp.md](mcp.md#switching-a-tool-off-in-identity-studio)). Task/event snapshots accept `offset` and `limit` (maximum 100), with a default page of 24. Events additionally accept `clientId`; actor identity is always obtained from the current Studio session. Their `observedAt`, `hasMore`, scope, and retention notes describe a bounded read, not an unbroken live stream. Refreshing this UI does not advance an MCP task or alter an approval.
 
 ## Added tools and ordinary MCP features
 
@@ -118,6 +129,8 @@ The installed v1 SDK remains a **legacy compatibility test client**. Its experim
 ## Migrations and validation
 
 The combined development branch incorporates current main and NATH-68, preserving the Studio-only client enablement fix. Migration order is `0048_email_flow_requests.sql`, `0049_people_publication.sql`, `0050_admin_mcp_clients.sql`, `0051_admin_mcp_offline_access.sql`, `0052_open_approval.sql`, then `0053_mcp_work.sql`. The first four represent reconciled development migrations; do not rename an already-applied production migration in place. An operator must compare deployed migration history before rollout. No deployed migration history is changed by this PR.
+
+MCP server management adds `0054_mcp_tools.sql` (the tool catalog of remote MCP servers, their enforcement switch and the gate's check-in) and `0055_mcp_admin_tool_settings.sql` (the admin server's per-tool switch). Apply both before deploying a Worker that includes them: the remote grant check reads the 0054 columns, and the admin server's `tools/list` and `tools/call` read the 0055 table and fail closed without it. Neither changes existing behavior once applied: enforcement is off for every existing server and no admin tool is switched off.
 
 Apply `0053_mcp_work.sql` before rolling out the full MCP workspace even when both work flags remain false. The flags disable protocol work; the authenticated browser task/event inventories still read the retained tables. Worker startup and the basic server inventory do not themselves query these tables, but the full workspace requires the schema.
 

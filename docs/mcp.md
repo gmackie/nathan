@@ -2,7 +2,7 @@
 
 For the new **Tools, Tasks, Events, Resources, Prompts, and Capabilities** workspace, People/approval read tools, and current extensions, see [MCP workspace](mcp-workspace.md). Open it in Studio at `#/mcp-server`.
 
-This page covers Nathan's own administration endpoint. To protect **your** Worker as a remote MCP server with per-scope consent, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).
+This page covers Nathan's own administration endpoint. To protect **your** application's MCP server (`<application root>/mcp`) with per-scope consent and a tool catalog that Nathan's SDK enforces inside the application, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).
 
 Nathan exposes a stateless, OAuth-protected Model Context Protocol endpoint at \`https://login.example.com/mcp\`.
 
@@ -94,6 +94,21 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
 Every write checks current admin status, current session status, account role, the scope, and an explicit operation-specific confirmation. Successful and unsuccessful write attempts are recorded in \`nathan_security_audit\`.
 
 **Scope limitation:** Changing a client's disabled status may not revoke access tokens previously issued to it; token expiry or separate token revocation is necessary.
+
+## Switching a tool off in Identity Studio
+
+An administrator can switch any tool of this server off in Identity Studio, read or write (migration 0055). A switched-off tool is not listed by `tools/list`, refuses `tools/call` with `Tool switched off in Identity Studio` (JSON-RPC `-32602`) before any argument is read, on both wire versions, and is reported `available: false`, `switchedOff: true` in the inventory (`GET /studio/api/v1/mcp/server` and `nathan://server`). A refused call of a switched-off write tool is audited `mcp_write` with outcome `refused_switched_off`.
+
+**The switch only subtracts.** Its table can hold "off" and nothing else, so nothing Studio does makes a tool available that the deployment disables: `NATHAN_MCP_WRITE_ENABLED`, `NATHAN_MCP_TASKS_ENABLED` and `NATHAN_MCP_EVENTS_ENABLED` stay the ceiling, and Studio shows them read-only (`toolSwitches.deployment`). Removing a switch returns the tool to that ceiling. When both apply, the inventory reports the deployment's reason.
+
+`POST /studio/api/v1/mcp/server/tools` (administrator with completed enrollment and step-up, same-origin JSON, audited as `mcp_admin_tool_off` and `mcp_admin_tool_restore`, refusals included):
+
+- `tool.off` `{name, confirm: "CONFIRM SWITCH OFF MCP TOOL <name>"}`
+- `tool.restore` `{name, confirm: "CONFIRM RESTORE MCP TOOL <name>"}`
+
+Both answer `{name, switchedOff, deploymentAllows, note}`. There is no operation that switches a tool on. Resources and prompts are not tools and are not affected. If the switch table cannot be read, `tools/list` and `tools/call` fail instead of treating every tool as on, so apply migration 0055 before deploying this version.
+
+This is separate from the tool catalog of a remote MCP server, which an application's own SDK enforces ([remote-mcp.md](remote-mcp.md#tools-and-the-gate)).
 
 ## Registering app clients (NATH-57)
 
