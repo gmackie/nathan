@@ -284,6 +284,19 @@ test("Home lists what needs attention from reads Studio already makes, and nothi
   }
 });
 
+test("administrators list the installer's first administrator, who has no revoke action, then every grant", () => {
+  const rows = ui.adminRows({ owner: { id: "u1", email: "owner@example.com", state: "complete" },
+    grants: [{ id: "u2", email: "a@example.com", enabled: true, grantedBy: "u1", createdAt: 1767225600 }, { id: "u3", email: "b@example.com", enabled: false }] });
+  assert.deepEqual(rows.map(r => [r.id, r.owner, r.enabled, r.state]), [["u1", true, true, "complete"], ["u2", false, true, "Enabled"], ["u3", false, false, "Revoked"]]);
+  assert.deepEqual(ui.adminRows({ owner: null, grants: [] }), []);
+  const page = readFileSync("src/ui/pages/studio/areas/settings/Administrators.tsx", "utf8");
+  assert.doesNotMatch(page, /TextField|label="User ID"/, "no form asks for a typed user ID");
+  assert.match(page, /!r\.owner && r\.enabled && \{ label: "Revoke administrator and sessions", destructive: true/);
+  assert.match(page, /apiPost\("\/admins\/revoke", \{ id: row\.id, confirm \}\)/);
+  assert.match(page, /confirm: confirmations\.admins\.revoke\(row\.id\)/);
+  assert.match(page, /apiPost<any>\("\/admins\/grant", \{ email, confirm: confirmation\.phrase \}\)/);
+});
+
 // ---- The SPA's API use and secret handling -------------------------------------------------------
 
 test("the SPA calls only the typed API v1 and never logs, stores or injects HTML", () => {

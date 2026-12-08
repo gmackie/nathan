@@ -8,6 +8,7 @@ export { visiblePages } from "../../src/ui/pages/studio/areas/index.ts";
 export { pageItems, matchesQuery } from "../../src/ui/pages/studio/CommandPalette.tsx";
 export { attentionItems } from "../../src/ui/pages/studio/areas/home/attention.ts";
 export { START_HERE } from "../../src/ui/pages/studio/areas/home/HomePage.tsx";
+export { adminRows } from "../../src/ui/pages/studio/areas/settings/Administrators.tsx";
 export { carriesSecret, when, toFacts, factLabel } from "../../src/ui/pages/studio/kit.tsx";
 export * as confirmations from "../../src/ui/pages/studio/confirmations.ts";
 export { STUDIO_API } from "../../src/ui/pages/studio/api.ts";

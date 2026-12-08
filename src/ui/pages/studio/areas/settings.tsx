@@ -12,20 +12,20 @@ import { IdentificationCard } from "@phosphor-icons/react/dist/ssr/Identificatio
 import { Info } from "@phosphor-icons/react/dist/ssr/Info";
 import { LockKey } from "@phosphor-icons/react/dist/ssr/LockKey";
 import { ShieldStar } from "@phosphor-icons/react/dist/ssr/ShieldStar";
-import { Admins } from "../panels/Admins.tsx";
 import { ChildConsent } from "../panels/ChildConsent.tsx";
 import { Fleet } from "../panels/Fleet.tsx";
 import { Overview, SecurityPolicyPage } from "../panels/Overview.tsx";
 import { DirectorySettings } from "../panels/People.tsx";
 import { PeopleDirectory as EmployeeDirectorySettings } from "../panels/PeopleDirectory.tsx";
 import { areaIcon } from "./icon.tsx";
+import { Administrators } from "./settings/Administrators.tsx";
 import type { StudioArea } from "./types.ts";
 
 export const settingsArea: StudioArea = {
   id: "settings", label: "Settings", icon: areaIcon(Gear),
   pages: [
     { id: "administrators", label: "Administrators", icon: areaIcon(ShieldStar), keywords: "admins recovery grant revoke",
-      render: ctx => <Admins classCheck={ctx.classCheck} /> },
+      render: ctx => <Administrators classCheck={ctx.classCheck} /> },
     { id: "instance", label: "Instance", icon: areaIcon(Info), keywords: "overview status capabilities plugins issuer admin setup",
       render: ctx => <Overview email={ctx.email} origin={ctx.issuerOrigin} /> },
     { id: "security-policy", label: "Security policy", icon: areaIcon(LockKey), keywords: "authentication mfa passkey totp", render: () => <SecurityPolicyPage /> },
