@@ -453,8 +453,8 @@ test("Studio: installations that had accounts before 0017 get a one-time notice 
   // NATH-39: the Kumo Studio shows the notice above every panel, linking to the admission panel.
   const { code } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN,
     await mf.dispatchFetch(ORIGIN + "/studio", { headers: { Cookie: admin.cookie } }));
-  assert.match(code, /#\/admission/, "the notice links to the setting");
-  assert.match(code, /Choose the admission mode/);
+  assert.match(code, /href:[\w$]+\(\{area:"people",page:"invitations"\}\)[^{}]*"Choose the admission mode"/,
+    "the notice links to Invitations");
   assert.match(code, /upgradeNotice/);
   assert.match(code, /enterprise SSO \(SAML and OIDC\)/);
   assert.equal((await studio("/studio/api/admission", { op: "dismiss-upgrade-notice" })).status, 200);

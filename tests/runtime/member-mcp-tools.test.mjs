@@ -211,7 +211,7 @@ test("the passkey requirement is the page's: no recent verification, no change",
   assert.deepEqual([await members("team-page"), await members("team-tool")], [["eng2"], ["eng2"]]);
 
   // "Confirm it's you" is a passkey sign-in: Nathan issues a new session and records the evidence on it.
-  // The browser carries on with the new session; the caller's authorization still names the old one.
+  // The old authorization cannot use the new session's proof.
   const token = sessions.eng1, confirmed = await insertSession(db, SECRET, "eng1");
   sessions.eng1 = confirmed;
   await sql("DELETE FROM nathan_admin_assurance WHERE session_id=?", token.id);
@@ -222,7 +222,8 @@ test("the passkey requirement is the page's: no recent verification, no change",
   assert.equal((await pageJson("eng1", "/groups/api/apply", { op: "member.add", group: "team-page", email: "eng3@example.test" })).status, 200);
   await refused(call({ userId: "eng1", sessionId: dead.id }, "nathan_my_group_add_member", ADD("team-tool", "eng3@example.test")), "account_unavailable");
   await refused(call("eng1", "nathan_my_group_add_member", { group: "team-tool", email: "eng3@example.test", confirm: "CONFIRM MEMBER add team-tool eng3@example.test" }), "confirmation_required");
-  assert.deepEqual(await ok(call({ userId: "eng1", sessionId: token.id }, "nathan_my_group_add_member", ADD("team-tool", "eng3@example.test"))),
+  await refused(call({ userId: "eng1", sessionId: token.id }, "nathan_my_group_add_member", ADD("team-tool", "eng3@example.test")), "step_up_required");
+  assert.deepEqual(await ok(call({ userId: "eng1", sessionId: confirmed.id }, "nathan_my_group_add_member", ADD("team-tool", "eng3@example.test"))),
     { group: "team-tool", action: "add", via: "member", changed: true, held: false, message: "Added to the group." });
   assert.deepEqual([await members("team-page"), await members("team-tool")], [["eng2", "eng3"], ["eng2", "eng3"]]);
   assert.deepEqual(await serviceAudit("team-tool", "eng1"), await serviceAudit("team-page", "eng1"), "the group service audited both alike");

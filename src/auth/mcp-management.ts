@@ -18,9 +18,9 @@
  * same-origin JSON. Every write here is audited: "succeeded" in the batch that makes the change,
  * "rejected" when validation refuses the attempt, "failed" when the batch fails.
  */
-import type { AuthEnv } from "./env";
+import { managementEmail, type AuthEnv } from "./env";
 import { audit } from "./admin-service";
-import { validateAudience } from "../shared/token-claims.mjs";
+import { isSiteMcpResource, mcpSensitiveScopes, validateMcpAudience } from "./mcp-endpoints";
 import { isPermissionKey } from "../shared/policy.mjs";
 import { permissionUpsert, permissionDelete, isDescription, MAX_APP_PERMISSIONS } from "../shared/rbac-manifest.mjs";
 import { changeStatement, auditStatement } from "../shared/rbac-store.mjs";
@@ -28,7 +28,7 @@ import { buildCatalog, validateResourceConfig, isReservedScope, parseRequestedSc
 import {
   MAX_TOOLS, MAX_TOOL_SCOPES, MAX_TOOL_TITLE, MAX_TOOL_DESCRIPTION, MAX_OBSERVED_TOOLS, TOOL_EFFECTS, TOOL_PROVIDERS, TOOL_SOURCES,
   toolFromRow, toolState, validateTool, enforcementState, parseObservedTools, storedScopes,
-  validateToolManifest, planToolSync, toolSyncStatements, syncRelaxes, syncPrunes, toolPruneConfirmation, toolRelaxConfirmation
+  validateToolManifest, planToolSync, toolSyncStatements, requireToolChange, syncRelaxes, syncPrunes, toolPruneConfirmation, toolRelaxConfirmation
 } from "../shared/mcp-tools.mjs";
 import { buildConsentView, userPermissions, mcpIssuer, originOf } from "./mcp-oauth";
 
@@ -97,7 +97,7 @@ function metadataOf(row: any): ScopeMetadata {
 type ServerState = Awaited<ReturnType<typeof loadServer>>;
 /** Everything stored about one server. Throws "Unknown MCP resource" (the identifier is validated first). */
 async function loadServer(env: AuthEnv, identifierInput: unknown) {
-  const identifier = validateAudience(identifierInput, originOf(env));
+  const identifier = validateMcpAudience(env, identifierInput);
   const server = await env.DB.prepare("SELECT " + SERVER_COLUMNS + " FROM nathan_mcp_resources WHERE identifier=? LIMIT 1").bind(identifier).first<ServerRow>();
   if (!server) throw Error("Unknown MCP resource");
   const [apps, permissions, metadataRows, toolRows] = (await env.DB.batch([
@@ -106,18 +106,23 @@ async function loadServer(env: AuthEnv, identifierInput: unknown) {
     env.DB.prepare("SELECT scope, label, description, group_key AS \"group\", requires, sensitive, admin_only AS adminOnly FROM nathan_mcp_scopes WHERE resource=?").bind(identifier),
     env.DB.prepare("SELECT " + TOOL_COLUMNS + " FROM nathan_mcp_tools WHERE resource=? ORDER BY name LIMIT ?").bind(identifier, MAX_TOOLS)
   ])).map(r => (r.results ?? []) as any[]);
-  const metadata = new Map<string, ScopeMetadata>(metadataRows.map(m => [m.scope as string, metadataOf(m)]));
+  const sensitiveScopes = mcpSensitiveScopes(env, identifier);
+  const metadata = new Map<string, ScopeMetadata>(metadataRows.map(m => {
+    const value = metadataOf(m);
+    if (sensitiveScopes.includes(m.scope)) value.sensitive = true;
+    return [m.scope as string, value];
+  }));
   const aliases = parseAliases(server.aliases);
   const catalog = buildCatalog({
-    full: server.full_scope, aliases, permissions,
+    full: server.full_scope, aliases, permissions, sensitiveScopes,
     metadata: [...metadata].map(([scope, m]) => ({ scope, ...m }))
   });
   const scopeNames = catalog.entries.map(e => e.scope);
   return {
     identifier, server, app: (apps[0] ?? null) as { id: string; hostname: string; enabled: number; accessMode: string } | null,
     permissions: permissions as { key: string; description: string; source: string }[],
-    metadata, aliases, catalog, scopeNames, scopeSet: new Set(scopeNames),
-    tools: toolRows.map(toolFromRow) as StoredTool[], observed: parseObservedTools(server.observed_tools)
+    metadata, aliases, catalog, scopeNames, sensitiveScopes, scopeSet: new Set(scopeNames),
+    tools: toolRows.map(toolFromRow) as StoredTool[], toolRows, observed: parseObservedTools(server.observed_tools)
   };
 }
 
@@ -128,15 +133,17 @@ async function loadServer(env: AuthEnv, identifierInput: unknown) {
  */
 function storedConfig(state: ServerState) {
   const live = state.scopeSet;
+  const canImply = (scope: string) => live.has(scope) && !state.catalog.byScope.get(scope)?.sensitive;
   const scopes: Record<string, ScopeMetadata> = {};
   for (const [scope, m] of state.metadata)
-    if (live.has(scope)) scopes[scope] = { ...m, requires: m.requires.filter(r => live.has(r) && r !== scope) };
+    if (live.has(scope)) scopes[scope] = { ...m, requires: m.requires.filter(r => canImply(r) && r !== scope) };
   const aliases: Record<string, string[]> = {};
   for (const [alias, members] of Object.entries(state.aliases)) {
-    const kept = [...new Set(members.filter(m => live.has(m)))];
+    if (state.sensitiveScopes.includes(alias)) continue;
+    const kept = [...new Set(members.filter(canImply))];
     if (kept.length) aliases[alias] = kept;
   }
-  return { name: state.server.name, full: state.server.full_scope, aliases, scopes };
+  return { name: state.server.name, full: state.catalog.full, aliases, scopes };
 }
 function toolSummary(tools: StoredTool[], scopeSet: Set<string>, observed: string[]) {
   const states = tools.map(t => toolState(t, scopeSet).state);
@@ -220,7 +227,8 @@ export async function mcpServerDetail(env: AuthEnv, query: any) {
     enforcement: enforcementState({ enforcement: server.tool_enforcement === 1, gateSeenAt: server.gate_seen_at, now: nowSeconds() }),
     counts: { scopes: catalog.entries.length, tools: tools.length, clients: Number(counts?.clients ?? 0), connections: Number(counts?.connections ?? 0) },
     limits: { tools: MAX_TOOLS, toolScopes: MAX_TOOL_SCOPES, toolTitle: MAX_TOOL_TITLE, toolDescription: MAX_TOOL_DESCRIPTION,
-      effects: [...TOOL_EFFECTS], providers: [...TOOL_PROVIDERS], permissions: MAX_APP_PERMISSIONS }
+      effects: [...TOOL_EFFECTS], providers: isSiteMcpResource(env, state.identifier)
+        ? [...TOOL_PROVIDERS, "nathan"] : [...TOOL_PROVIDERS], permissions: MAX_APP_PERMISSIONS, sensitiveScopes: state.sensitiveScopes }
   };
 }
 
@@ -237,7 +245,7 @@ export async function mcpServerClients(env: AuthEnv, query: any) {
   const { offset, limit } = paging(query, 25, 100);
   const pattern = searchPattern(query?.q);
   const scoped = query?.identifier !== undefined && query?.identifier !== null && query?.identifier !== "";
-  const identifier = scoped ? validateAudience(query.identifier, originOf(env)) : null;
+  const identifier = scoped ? validateMcpAudience(env, query.identifier) : null;
   if (identifier && !await env.DB.prepare("SELECT 1 FROM nathan_mcp_resources WHERE identifier=? LIMIT 1").bind(identifier).first()) throw Error("Unknown MCP resource");
   const columns = "c.client_id AS clientId, c.client_name AS clientName, c.redirect_uris AS redirectUris, c.created_at AS registeredAt, " +
     "c.first_grant_at AS firstUsedAt, c.expires_at AS expiresAt, count(g.id) AS connections, max(g.created_at) AS lastConnectedAt";
@@ -263,7 +271,7 @@ export async function mcpServerClients(env: AuthEnv, query: any) {
 export async function mcpServerConnections(env: AuthEnv, query: any) {
   const { offset, limit } = paging(query, 25, 100);
   const pattern = searchPattern(query?.q);
-  const identifier = validateAudience(query?.identifier, originOf(env));
+  const identifier = validateMcpAudience(env, query?.identifier);
   if (!await env.DB.prepare("SELECT 1 FROM nathan_mcp_resources WHERE identifier=? LIMIT 1").bind(identifier).first()) throw Error("Unknown MCP resource");
   const clientId = query?.client === undefined || query?.client === null || query?.client === "" ? "" : mcpClientId(query.client);
   const from = " FROM nathan_mcp_grants g JOIN nathan_mcp_clients c ON c.client_id=g.client_id AND c.expires_at>unixepoch() " +
@@ -285,7 +293,11 @@ const auditedFailures = new WeakSet<object>();
 async function commit(env: AuthEnv, actor: string, action: string, target: string, statements: Statement[]) {
   try {
     await env.DB.batch([...statements, auditStatement(actor, action, target, "succeeded")].map(s => prepare(env, s)));
-  } catch (error) {
+  } catch (failure) {
+    const message = failure instanceof Error ? failure.message : "";
+    const error = message.includes("nathan_security_audit.outcome")
+      ? Error("Invalid tool catalog change: reload the current catalog and try again.")
+      : message.includes("nathan_mcp_tool_limit") ? Error("Too many tools: a server holds at most " + MAX_TOOLS) : failure;
     await audit(env, actor, action, target, "failed").catch(() => {});
     if (error && typeof error === "object") auditedFailures.add(error);
     throw error;
@@ -351,6 +363,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
   const { identifier } = state, app = state.server.app_id;
   const config = storedConfig(state);
   const keys = state.permissions.map(p => p.key);
+  const constraints = { sensitiveScopes: state.sensitiveScopes };
 
   if (op === "scope.create") {
     const scope = body.scope;
@@ -359,7 +372,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
     if (keys.includes(scope)) throw Error("Invalid scope " + scope + ": the application already has this permission, so it is already a scope; edit it instead");
     if (keys.length >= MAX_APP_PERMISSIONS) throw Error("Too many permissions");
     config.scopes[scope] = metadataInput(body) as ScopeMetadata;
-    const entry = validateResourceConfig(config, [...keys, scope]).scopes.find(s => s.scope === scope)!;
+    const entry = validateResourceConfig(config, [...keys, scope], constraints).scopes.find(s => s.scope === scope)!;
     // The permission's own description (Roles and access) defaults to the consent description when it fits.
     const described = body.permissionDescription ?? (isDescription(entry.description) ? entry.description : entry.label);
     if (!isDescription(described)) throw Error("Invalid permission description: text up to 200 characters");
@@ -378,7 +391,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
     if (typeof scope !== "string" || !state.scopeSet.has(scope)) throw Error("Unknown scope");
     const before = state.metadata.get(scope);
     config.scopes[scope] = metadataInput(body, config.scopes[scope] ?? {}) as ScopeMetadata;
-    const entry = validateResourceConfig(config, keys).scopes.find(s => s.scope === scope)!;
+    const entry = validateResourceConfig(config, keys, constraints).scopes.find(s => s.scope === scope)!;
     if (((before?.sensitive || before?.adminOnly) && !entry.sensitive) || (before?.adminOnly && !entry.adminOnly)) {
       if (body.confirm !== mcpConfirmations.scopeRelax(identifier, scope)) throw Error("Explicit confirmation required to make a scope less protected");
     }
@@ -399,7 +412,8 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
       permissionDelete(app, scope),
       changeStatement({ kind: "permission.deleted", appId: app, detail: { key: scope }, actor }),
       auditStatement(actor, "rbac_permission_delete", app + ":" + scope, "succeeded"),
-      { sql: "DELETE FROM nathan_mcp_scopes WHERE scope=? AND resource IN (SELECT identifier FROM nathan_mcp_resources WHERE app_id=?)", params: [scope, app] }
+      // Preserve sibling catalogs' protections if this app permission is restored.
+      { sql: "DELETE FROM nathan_mcp_scopes WHERE scope=? AND resource=?", params: [scope, identifier] }
     ];
     // This server's stored metadata stops naming the scope. Tools keep requiring it on purpose:
     // a tool whose scope no longer exists is never allowed, so nothing becomes callable without it.
@@ -424,7 +438,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
       if (body.confirm !== mcpConfirmations.aliasRemove(identifier, alias)) throw Error("Explicit confirmation required");
       delete config.aliases[alias];
     } else config.aliases[alias] = body.scopes;
-    const validated = validateResourceConfig(config, keys);
+    const validated = validateResourceConfig(config, keys, constraints);
     const members = validated.aliases[alias] ?? [];
     await commit(env, actor, op === "alias.set" ? "mcp_alias_set" : "mcp_alias_remove", identifier + " alias=" + alias + (members.length ? " scopes=" + members.join(",") : ""),
       [{ sql: "UPDATE nathan_mcp_resources SET aliases=?, updated_at=unixepoch() WHERE identifier=?", params: [JSON.stringify(validated.aliases), identifier] }]);
@@ -436,7 +450,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
   if (full === current) return { identifier, full: current, changed: false };
   if (current !== null && body.confirm !== mcpConfirmations.fullChange(identifier)) throw Error("Explicit confirmation required to change the Full access marker");
   config.full = full;
-  const validated = validateResourceConfig(config, keys);
+  const validated = validateResourceConfig(config, keys, constraints);
   await commit(env, actor, "mcp_full_set", identifier + " full=" + (validated.full ?? "none"),
     [{ sql: "UPDATE nathan_mcp_resources SET full_scope=?, updated_at=unixepoch() WHERE identifier=?", params: [validated.full, identifier] }]);
   return { identifier, full: validated.full, changed: true,
@@ -459,6 +473,7 @@ async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Re
   if (!MCP_TOOL_OPERATIONS.includes(op)) throw Error("Unknown MCP tool operation");
   const state = await loadServer(env, body.identifier);
   const { identifier, tools, scopeSet } = state;
+  const site = isSiteMcpResource(env, identifier);
   const view = (tool: StoredTool) => ({ ...tool, ...toolState(tool, scopeSet) });
   const pick = (base: Record<string, unknown>) => {
     const out: Record<string, unknown> = { ...base };
@@ -467,7 +482,7 @@ async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Re
   };
 
   if (op === "tool.create") {
-    const tool = validateTool(pick({ name: body.name }), scopeSet);
+    const tool = validateTool(pick({ name: body.name }), scopeSet, { site });
     if (tools.some(t => t.name === tool.name)) throw Error("Invalid tool name: " + tool.name + " is already in the catalog");
     if (tools.length >= MAX_TOOLS) throw Error("Too many tools: a server holds at most " + MAX_TOOLS);
     await commit(env, actor, "mcp_tool_create", identifier + " tool=" + tool.name + describeTool(tool), [{
@@ -488,7 +503,8 @@ async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Re
     }
     // An unreadable stored provider never survives an edit.
     const tool = validateTool(pick({ name: stored.name, title: stored.title, description: stored.description, effect: stored.effect,
-      provider: TOOL_PROVIDERS.includes(stored.provider as any) ? stored.provider : "app", scopes: stored.scopes, enabled: stored.enabled }), scopeSet, { keep: stored.scopes });
+      provider: stored.provider === "app" || (site && stored.provider === "nathan") ? stored.provider : undefined,
+      scopes: stored.scopes, enabled: stored.enabled }), scopeSet, { keep: stored.scopes, site });
     if (body.source !== undefined && !TOOL_SOURCES.includes(body.source)) throw Error("Invalid source: use studio or manifest");
     // Studio's word stands. An edit that a later import would undo (a new title, description or
     // effect, a removed scope) makes the tool Studio's, so imports leave it alone from then on.
@@ -499,10 +515,13 @@ async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Re
     const same = !takesOver && tool.enabled === stored.enabled && tool.provider === stored.provider &&
       storedScopes(tool.scopes) === storedScopes(stored.scopes) && source === stored.source;
     if (same) return { identifier, tool: view(stored), changed: false };
+    const original = state.toolRows.find(row => row.name === stored.name)!;
     await commit(env, actor, "mcp_tool_update", identifier + " tool=" + tool.name + describeTool(tool) + " source=" + source, [{
-      sql: "UPDATE nathan_mcp_tools SET title=?,description=?,effect=?,provider=?,scopes=?,enabled=?,source=?,updated_at=unixepoch() WHERE resource=? AND name=?",
-      params: [tool.title, tool.description, tool.effect, tool.provider, storedScopes(tool.scopes), tool.enabled ? 1 : 0, source, identifier, tool.name]
-    }, touchServer(identifier)]);
+      sql: "UPDATE nathan_mcp_tools SET title=?,description=?,effect=?,provider=?,scopes=?,enabled=?,source=?,updated_at=unixepoch() " +
+        "WHERE resource=? AND name=? AND json_array(title,description,effect,provider,scopes,enabled,source)=?",
+      params: [tool.title, tool.description, tool.effect, tool.provider, storedScopes(tool.scopes), tool.enabled ? 1 : 0, source, identifier, tool.name,
+        JSON.stringify([original.title, original.description, original.effect, original.provider, original.scopes, original.enabled, original.source])]
+    }, requireToolChange(), touchServer(identifier)]);
     return { identifier, tool: view({ ...stored, ...tool, source }), changed: true };
   }
   if (op === "enforcement.set") {
@@ -570,7 +589,7 @@ async function clientOperation(env: AuthEnv, body: any, actor: string): Promise<
     ]);
     return { clientId, removed: true, connectionsEnded: Number(client.connections) };
   }
-  const identifier = validateAudience(body.identifier, originOf(env));
+  const identifier = validateMcpAudience(env, body.identifier);
   if (body.confirm !== mcpConfirmations.clientRevoke(identifier, clientId)) throw Error("Explicit confirmation required");
   const found = await env.DB.prepare("SELECT (SELECT count(*) FROM nathan_mcp_resources WHERE identifier=?1) AS server, " +
     "(SELECT count(*) FROM nathan_mcp_clients WHERE client_id=?2) AS client, " +
@@ -613,8 +632,9 @@ export async function mcpConsentPreview(env: AuthEnv, body: any) {
   const config = validateResourceConfig({
     name: draft.name ?? stored.name, full: draft.full !== undefined ? draft.full : stored.full,
     aliases: draft.aliases ?? stored.aliases, scopes: draft.scopes ?? stored.scopes
-  }, permissions.map(p => p.key));
-  const catalog = buildCatalog({ full: config.full, aliases: config.aliases, permissions, metadata: config.scopes });
+  }, permissions.map(p => p.key), { sensitiveScopes: state.sensitiveScopes });
+  const catalog = buildCatalog({ full: config.full, aliases: config.aliases, permissions, metadata: config.scopes,
+    sensitiveScopes: state.sensitiveScopes });
 
   // The client is described by the rules of a real registration (name characters, exact redirect URI).
   let client: ReturnType<typeof parseRegistration>;
@@ -630,7 +650,7 @@ export async function mcpConsentPreview(env: AuthEnv, body: any) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw Error("Invalid email");
     const users = (await env.DB.prepare('SELECT "id" AS id, "email" AS email FROM "user" WHERE lower("email")=? LIMIT 2').bind(email).all<{ id: string; email: string }>()).results ?? [];
     if (users.length !== 1) throw Error("Unknown person");
-    const access = await userPermissions(env, catalog, state.server.app_id, users[0].id);
+    const access = await userPermissions({ ...env, [managementEmail]: undefined }, catalog, state.server.app_id, users[0].id);
     held = access.permissions; admin = access.admin;
     viewer = { kind: "person", email: users[0].email };
   } else {

@@ -31,8 +31,12 @@ import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { AuthEnv } from "./env";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { allowRequests } from "./request-limit";
+import { readBoundedText } from "./bounded-body.mjs";
 import { resolveAccess } from "./rbac";
-import { rolesClaim, validateAudience } from "../shared/token-claims.mjs";
+import { rolesClaim } from "../shared/token-claims.mjs";
+import { isSiteMcpResource, legacyMcpResource, mcpSensitiveScopes, siteMcpEnabled, validateMcpAudience } from "./mcp-endpoints";
+import { recentPasskeyOnLiveSession } from "./member-mcp-tools";
+import { MEMBER_GROUP_WRITE_SCOPE } from "../mcp/member-tools.mjs";
 import { makeCookie, parseCookie, safeReturnPath, constantTimeEqual, redirectWithCookies } from "../shared/security.mjs";
 import {
   buildCatalog, parseRequestedScopes, concreteScopes, parseGrant, offeredScopes, selectScopes, effectiveScopes,
@@ -52,13 +56,14 @@ const JSON_HEADERS = { "Cache-Control": "no-store", Pragma: "no-cache", "X-Conte
 
 export type Catalog = ReturnType<typeof buildCatalog>;
 export type ResourceRow = { identifier: string; app_id: string; name: string; full_scope: string | null; aliases: string; enabled: number;
-  /** 1 while the server's tool catalog is enforced by the gate (migration 0054). */
+  /** 1 while the server's tool catalog is enforced by the gate (migration 0058). */
   tool_enforcement: number;
   /** When an SDK with the gate last checked in for this server, or null. */
   gate_seen_at: number | null };
 type CatalogSource = Pick<ResourceRow, "identifier" | "app_id" | "full_scope" | "aliases">;
 type ClientRow = { client_id: string; client_name: string; redirect_uris: string; expires_at: number };
-type GrantRow = { id: string; user_id: string; client_id: string; resource: string; scope: string; created_at: number; expires_at: number };
+type GrantRow = { id: string; user_id: string; client_id: string; resource: string; scope: string; created_at: number;
+  expires_at: number; member_session_id: string | null };
 
 export const originOf = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
 export const mcpIssuer = (env: AuthEnv) => originOf(env) + MCP_AS_PATH;
@@ -96,8 +101,8 @@ function tooMany() { return oauthJson({ error: "slow_down", error_description: "
 async function formParams(request: Request, max = 16384) {
   if (request.headers.get("Content-Type")?.split(";")[0].trim() !== "application/x-www-form-urlencoded")
     throw new OAuthFail("invalid_request", "Use application/x-www-form-urlencoded");
-  const raw = await request.text();
-  if (raw.length > max) throw new OAuthFail("invalid_request", "Request too large");
+  const raw = await readBoundedText(request, max);
+  if (raw === null) throw new OAuthFail("invalid_request", "Request too large");
   return new URLSearchParams(raw);
 }
 function single(params: URLSearchParams, allowRepeated: string[] = []) {
@@ -114,6 +119,7 @@ function required(params: URLSearchParams, name: string, max = 2048) {
 
 export async function loadResource(env: AuthEnv, identifier: unknown): Promise<ResourceRow | null> {
   if (typeof identifier !== "string" || identifier.length > 512) return null;
+  if (identifier === legacyMcpResource(env) && !siteMcpEnabled(env)) return null;
   return env.DB.prepare("SELECT identifier, app_id, name, full_scope, aliases, enabled, tool_enforcement, gate_seen_at FROM nathan_mcp_resources WHERE identifier=? LIMIT 1")
     .bind(identifier).first<ResourceRow>();
 }
@@ -123,7 +129,7 @@ const catalogStatements = (env: AuthEnv, resource: CatalogSource) => [
 ];
 export async function loadCatalog(env: AuthEnv, resource: CatalogSource): Promise<Catalog> {
   const [permissions, metadata] = (await env.DB.batch(catalogStatements(env, resource))).map(r => (r.results ?? []) as any[]);
-  return catalogFromRows(resource, permissions, metadata);
+  return catalogFromRows(env, resource, permissions, metadata);
 }
 /** The catalog and the tool catalog in one round trip (the grant check). */
 async function loadCatalogAndTools(env: AuthEnv, resource: CatalogSource) {
@@ -131,13 +137,13 @@ async function loadCatalogAndTools(env: AuthEnv, resource: CatalogSource) {
     ...catalogStatements(env, resource),
     env.DB.prepare("SELECT name, provider, scopes, enabled FROM nathan_mcp_tools WHERE resource=? ORDER BY name LIMIT ?").bind(resource.identifier, MAX_TOOLS)
   ])).map(r => (r.results ?? []) as any[]);
-  return { catalog: catalogFromRows(resource, permissions, metadata), tools: tools.map(toolFromRow) };
+  return { catalog: catalogFromRows(env, resource, permissions, metadata), tools: tools.map(toolFromRow) };
 }
-function catalogFromRows(resource: CatalogSource, permissions: any[], metadata: any[]): Catalog {
+function catalogFromRows(env: AuthEnv, resource: CatalogSource, permissions: any[], metadata: any[]): Catalog {
   let aliases: Record<string, string[]> = {};
   try { aliases = JSON.parse(resource.aliases || "{}"); } catch { aliases = {}; }
   return buildCatalog({
-    full: resource.full_scope, aliases, permissions,
+    full: resource.full_scope, aliases, permissions, sensitiveScopes: mcpSensitiveScopes(env, resource.identifier),
     metadata: metadata.map(m => {
       let requires: string[] = [];
       try { requires = JSON.parse(m.requires || "[]"); } catch { requires = []; }
@@ -246,12 +252,20 @@ function nothingUsable(access: Access): never {
 
 async function liveGrant(env: AuthEnv, grantId: string | null) {
   if (!grantId) return null;
-  return env.DB.prepare("SELECT g.id, g.user_id, g.client_id, g.resource, g.scope, g.created_at, g.expires_at FROM nathan_mcp_grants g " +
+  return env.DB.prepare("SELECT g.id, g.user_id, g.client_id, g.resource, g.scope, g.created_at, g.expires_at, g.member_session_id FROM nathan_mcp_grants g " +
     "JOIN nathan_mcp_clients c ON c.client_id=g.client_id AND c.expires_at>unixepoch() WHERE g.id=? AND g.expires_at>unixepoch() LIMIT 1").bind(grantId).first<GrantRow>();
+}
+async function limitMountedGroupWrites(env: AuthEnv, grant: Pick<GrantRow, "resource" | "user_id" | "member_session_id">, scopes: Set<string>) {
+  if (isSiteMcpResource(env, grant.resource) && scopes.has(MEMBER_GROUP_WRITE_SCOPE) &&
+      (env.NATHAN_MCP_WRITE_ENABLED !== "true" || !grant.member_session_id ||
+        !(await recentPasskeyOnLiveSession(env, grant.user_id, grant.member_session_id)).verified))
+    scopes.delete(MEMBER_GROUP_WRITE_SCOPE);
+  return scopes;
 }
 async function grantAccessNow(env: AuthEnv, grant: GrantRow, resource: ResourceRow, catalog: Catalog) {
   const { access, permissions, admin } = await userPermissions(env, catalog, resource.app_id, grant.user_id);
-  return { access, scopes: effectiveScopes(catalog, parseGrant(catalog, grant.scope), permissions, { admin }) };
+  const scopes = await limitMountedGroupWrites(env, grant, effectiveScopes(catalog, parseGrant(catalog, grant.scope), permissions, { admin }));
+  return { access, scopes };
 }
 async function grantScopesNow(env: AuthEnv, grant: GrantRow, resource: ResourceRow, catalog: Catalog) {
   return (await grantAccessNow(env, grant, resource, catalog)).scopes;
@@ -378,7 +392,8 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
 
   if (grantType === "authorization_code") {
     const code = required(params, "code", 200);
-    const pending = await peekArtifact<{ clientId: string; redirectUri: string; challenge: string; resource: string; userId: string; scope: string }>(env, code, "code");
+    const pending = await peekArtifact<{ clientId: string; redirectUri: string; challenge: string; resource: string;
+      userId: string; scope: string; memberSessionId?: string | null }>(env, code, "code");
     if (!pending) {
       // RFC 6749 §4.1.2: a replayed code revokes what it produced.
       await revokeOnReuse(env, code, "used_code", client.client_id, "code_replay");
@@ -389,7 +404,8 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
         !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || await pkceChallenge(verifier) !== pending.challenge)
       throw new OAuthFail("invalid_grant", "Invalid authorization code, redirect_uri, resource or PKCE verifier");
     const grant: GrantRow = { id: "nmcp_g_" + randomToken(), user_id: pending.userId, client_id: client.client_id, resource: resource.identifier,
-      scope: pending.scope, created_at: nowSeconds(), expires_at: nowSeconds() + MCP_GRANT_SECONDS };
+      scope: pending.scope, created_at: nowSeconds(), expires_at: nowSeconds() + MCP_GRANT_SECONDS,
+      member_session_id: pending.memberSessionId ?? null };
     // Permissions may have shrunk since consent; a grant that could do nothing is never created (and the code is not used up).
     const { scopes, access } = await grantAccessNow(env, grant, resource, catalog);
     if (!scopes.size) nothingUsable(access);
@@ -403,8 +419,10 @@ async function tokenEndpoint(request: Request, env: AuthEnv, auth: any) {
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET kind='used_code', data=?, expires_at=? WHERE hash=? AND kind='code' AND expires_at>unixepoch()")
         .bind(marker, nowSeconds() + 86400, codeHash),
-      env.DB.prepare("INSERT INTO nathan_mcp_grants(id,user_id,client_id,resource,scope,created_at,updated_at,expires_at) SELECT ?,?,?,?,?,?,?,? WHERE " + mine)
-        .bind(grant.id, grant.user_id, grant.client_id, grant.resource, grant.scope, grant.created_at, grant.created_at, grant.expires_at, codeHash, marker),
+      env.DB.prepare("INSERT INTO nathan_mcp_grants(id,user_id,client_id,resource,scope,created_at,updated_at,expires_at,member_session_id) " +
+        'SELECT ?,?,?,?,?,?,?,?,(SELECT "id" FROM "session" WHERE "id"=? AND "userId"=?) WHERE ' + mine)
+        .bind(grant.id, grant.user_id, grant.client_id, grant.resource, grant.scope, grant.created_at, grant.created_at,
+          grant.expires_at, grant.member_session_id, grant.user_id, codeHash, marker),
       env.DB.prepare("UPDATE nathan_mcp_artifacts SET grant_id=? WHERE hash=? AND kind='used_code' AND data=? AND " + created)
         .bind(grant.id, codeHash, marker, grant.id),
       // From its first grant on, the client is no longer an unused registration (capped and pruned after a day).
@@ -566,6 +584,15 @@ export async function mcpReturnRedirect(request: Request, env: AuthEnv, auth: an
 type Ticket = { clientId: string; clientName: string; redirectUri: string; challenge: string; state: string | null; resource: string;
   requested: string[]; userId: string; sessionId: string };
 
+async function memberSessionForConsent(env: AuthEnv, resource: string, chosen: string[], userId: string, sessionId: string) {
+  if (!isSiteMcpResource(env, resource) || !chosen.includes(MEMBER_GROUP_WRITE_SCOPE)) return null;
+  if (env.NATHAN_MCP_WRITE_ENABLED !== "true")
+    throw new ScopeError("Group changes are disabled on this site. Clear the group management permission to connect without it.");
+  if (!(await recentPasskeyOnLiveSession(env, userId, sessionId)).verified)
+    throw new ScopeError("Sign in with your passkey, then start the MCP connection again to allow group changes. The verification lasts 15 minutes.");
+  return sessionId;
+}
+
 /**
  * The consent page's view model. One function builds it for the real page (a ticket of a signed-in
  * user, the stored catalog) and for Identity Studio's preview of a draft catalog (no ticket).
@@ -628,14 +655,15 @@ async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL)
   const data: Ticket = { clientId: client.client_id, clientName: client.client_name, redirectUri, challenge, state, resource: resource.identifier,
     requested: [...requested], userId: session.user.id, sessionId: session.session.id };
   await putArtifact(env, ticket, "consent", data, MCP_TICKET_SECONDS);
-  const built = await consentView(env, ticket, data, session.user.email, requested);
+  const checked = new Set(requested);
+  if (isSiteMcpResource(env, resource.identifier)) checked.delete(MEMBER_GROUP_WRITE_SCOPE);
+  const built = await consentView(env, ticket, data, session.user.email, checked);
   if (!built) return mcpErrorPage("Unavailable", "This MCP server is not available.");
   return consentPage(built.view);
 }
 
 async function authorizePost(request: Request, env: AuthEnv, auth: any) {
-  const origin = originOf(env);
-  if (request.headers.get("Origin") !== origin || request.headers.get("Sec-Fetch-Site") === "cross-site")
+  if (request.headers.get("Origin") !== originOf(env) || request.headers.get("Sec-Fetch-Site") === "cross-site")
     return mcpErrorPage("Request refused", "Consent must be answered on this sign-in page.", 403);
   let form: URLSearchParams;
   try { form = await formParams(request); single(form, ["scope"]); } catch { return mcpErrorPage("Invalid request", "The consent form was malformed."); }
@@ -656,15 +684,18 @@ async function authorizePost(request: Request, env: AuthEnv, auth: any) {
   const chosen = form.getAll("scope");
   const built = await consentView(env, ticket, data, session.user.email, new Set(chosen));
   if (!built) return mcpErrorPage("Unavailable", "This MCP server is not available.");
-  let stored: string;
-  try { stored = selectScopes(built.catalog, chosen, built.offered).stored; }
+  let stored: string, memberSessionId: string | null;
+  try {
+    stored = selectScopes(built.catalog, chosen, built.offered).stored;
+    memberSessionId = await memberSessionForConsent(env, data.resource, chosen, data.userId, data.sessionId);
+  }
   catch (e) {
     // An empty or invalid selection re-renders the page and keeps the ticket usable.
     return consentPage({ ...built.view, error: e instanceof Error ? e.message : "Invalid scope selection" }, 400);
   }
   const code = "nmcp_ac_" + randomToken();
   const approval = { clientId: data.clientId, redirectUri: data.redirectUri, challenge: data.challenge,
-    resource: data.resource, userId: data.userId, scope: stored };
+    resource: data.resource, userId: data.userId, scope: stored, ...(memberSessionId ? { memberSessionId } : {}) };
   // A promotion or sign-out during the consent form cannot leave a new code for the retired session.
   const issued = await env.DB.prepare("UPDATE nathan_mcp_artifacts SET hash=?,kind='code',data=?,expires_at=? " +
     "WHERE hash=? AND kind='consent' AND expires_at>unixepoch() AND EXISTS(SELECT 1 FROM session WHERE id=? AND userId=?)")
@@ -702,8 +733,8 @@ async function register(request: Request, env: AuthEnv) {
   if (!await allow(env, "register", clientIp(request), 20)) return tooMany();
   if (request.headers.get("Content-Type")?.split(";")[0].trim() !== "application/json")
     throw new OAuthFail("invalid_client_metadata", "Send JSON client metadata");
-  const raw = await request.text();
-  if (raw.length > 8192) throw new OAuthFail("invalid_client_metadata", "Client metadata too large");
+  const raw = await readBoundedText(request, 8192);
+  if (raw === null) throw new OAuthFail("invalid_client_metadata", "Client metadata too large");
   let body: unknown;
   try { body = JSON.parse(raw); } catch { throw new OAuthFail("invalid_client_metadata", "Invalid JSON"); }
   const parsed = parseRegistration(body, await knownScopes(env));
@@ -789,7 +820,7 @@ async function connectionsCsrf(env: AuthEnv, sessionId: string) {
   return btoa(String.fromCharCode(...mac)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 async function connectionViews(env: AuthEnv, userId: string) {
-  const grants = (await env.DB.prepare("SELECT g.id, g.client_id, g.resource, g.scope, g.created_at, g.expires_at, c.client_name, r.name AS resource_name " +
+  const grants = (await env.DB.prepare("SELECT g.id, g.user_id, g.client_id, g.resource, g.scope, g.created_at, g.expires_at, g.member_session_id, c.client_name, r.name AS resource_name " +
     "FROM nathan_mcp_grants g JOIN nathan_mcp_clients c ON c.client_id=g.client_id JOIN nathan_mcp_resources r ON r.identifier=g.resource " +
     "WHERE g.user_id=? AND g.expires_at>unixepoch() AND c.expires_at>unixepoch() ORDER BY g.created_at DESC LIMIT 100").bind(userId).all<any>()).results ?? [];
   const views = [];
@@ -800,7 +831,7 @@ async function connectionViews(env: AuthEnv, userId: string) {
     const { permissions, admin } = await userPermissions(env, catalog, resource.app_id, userId);
     const offered = offeredScopes(catalog, permissions, { admin });
     const stored = new Set<string>(String(g.scope).split(" ").filter(Boolean));
-    const effective = effectiveScopes(catalog, parseGrant(catalog, g.scope), permissions, { admin });
+    const effective = await limitMountedGroupWrites(env, g, effectiveScopes(catalog, parseGrant(catalog, g.scope), permissions, { admin }));
     views.push({ grantId: g.id, clientName: g.client_name, clientId: g.client_id, resourceName: g.resource_name, resource: g.resource,
       createdAt: g.created_at, expiresAt: g.expires_at, entries: catalog.entries, byScope: catalog.byScope, full: catalog.full, offered,
       checked: new Set([...concreteScopes(catalog, stored), ...(catalog.full && stored.has(catalog.full) ? [catalog.full] : [])]),
@@ -842,11 +873,16 @@ async function connections(request: Request, env: AuthEnv, auth: any) {
   if (!resource) return render({ ok: false, message: "Connection not found." }, 404);
   const catalog = await loadCatalog(env, resource);
   const { permissions, admin } = await userPermissions(env, catalog, resource.app_id, session.user.id);
-  let stored: string;
-  try { stored = selectScopes(catalog, form.getAll("scope"), offeredScopes(catalog, permissions, { admin })).stored; }
+  const chosen = form.getAll("scope");
+  let stored: string, memberSessionId: string | null;
+  try {
+    stored = selectScopes(catalog, chosen, offeredScopes(catalog, permissions, { admin })).stored;
+    memberSessionId = await memberSessionForConsent(env, resource.identifier, chosen, session.user.id, session.session.id);
+  }
   catch (e) { return render({ ok: false, message: e instanceof Error ? e.message : "Invalid scope selection" }, 400); }
   await env.DB.batch([
-    env.DB.prepare("UPDATE nathan_mcp_grants SET scope=?, updated_at=unixepoch() WHERE id=? AND user_id=?").bind(stored, grant.id, session.user.id),
+    env.DB.prepare('UPDATE nathan_mcp_grants SET scope=?, member_session_id=(SELECT "id" FROM "session" WHERE "id"=? AND "userId"=?), ' +
+      "updated_at=unixepoch() WHERE id=? AND user_id=?").bind(stored, memberSessionId, session.user.id, grant.id, session.user.id),
     env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
       .bind(crypto.randomUUID(), session.user.id, "mcp_grant_update", grant.id + " scope=" + stored, "succeeded")
   ]);
@@ -917,14 +953,13 @@ export const MCP_OPERATIONS = ["resource.register", "resource.status", "resource
 export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) {
   const op = body?.op;
   if (!MCP_OPERATIONS.includes(op)) throw Error("Unknown MCP operation");
-  const origin = originOf(env);
   if (op === "grant.revoke") {
     if (typeof body.grantId !== "string" || !/^nmcp_g_[A-Za-z0-9_-]{43}$/.test(body.grantId)) throw Error("Invalid grant id");
     if (body.confirm !== "CONFIRM REVOKE " + body.grantId) throw Error("Explicit confirmation required");
     if (!await dropGrant(env, body.grantId, actor, "admin_revocation")) throw Error("Unknown grant");
     return { grantId: body.grantId, revoked: true };
   }
-  const identifier = validateAudience(body.identifier, origin);
+  const identifier = validateMcpAudience(env, body.identifier);
   if (op === "resource.status" || op === "resource.remove") {
     const existing = await loadResource(env, identifier);
     if (!existing) throw Error("Unknown MCP resource");
@@ -951,14 +986,16 @@ export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) 
   if (typeof body.app !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(body.app)) throw Error("Invalid application id");
   if (!await env.DB.prepare("SELECT id FROM nathan_applications WHERE id=? LIMIT 1").bind(body.app).first()) throw Error("Unknown application");
   const betterAuthResource = await env.DB.prepare('SELECT "identifier" FROM "oauthResource" WHERE "identifier"=? LIMIT 1').bind(identifier).first();
-  if (betterAuthResource) throw Error("Invalid resource: it is already a Better Auth token audience; use another identifier");
+  if (betterAuthResource && identifier !== legacyMcpResource(env))
+    throw Error("Invalid resource: it is already a Better Auth token audience; use another identifier");
   const audience = await env.DB.prepare("SELECT app_id FROM nathan_token_audiences WHERE identifier=? LIMIT 1").bind(identifier).first<{ app_id: string | null }>();
   const mcp = await loadResource(env, identifier);
   if (audience && !mcp) throw Error("Invalid resource: it is already a token audience; use another identifier");
   // The admin MCP never moves a resource to another application (that ends its connections).
   if (body.keepOwner === true && mcp && mcp.app_id !== body.app) throw Error("Invalid resource: it belongs to another application; move it in Identity Studio");
   const permissionKeys = ((await env.DB.prepare("SELECT key FROM nathan_rbac_permissions WHERE app_id=? LIMIT 500").bind(body.app).all<{ key: string }>()).results ?? []).map(p => p.key);
-  const config = validateResourceConfig({ name: body.name, full: body.full, aliases: body.aliases, scopes: body.scopes }, permissionKeys);
+  const config = validateResourceConfig({ name: body.name, full: body.full, aliases: body.aliases, scopes: body.scopes }, permissionKeys,
+    { sensitiveScopes: mcpSensitiveScopes(env, identifier) });
   // Admin MCP callers (keepOwner, expectNew) checked what they read; a statement that fails a NOT NULL
   // constraint rolls the whole batch back if a concurrent change has moved or created the resource since.
   const guarded = body.keepOwner === true || body.expectNew === true;

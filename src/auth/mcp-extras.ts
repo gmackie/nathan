@@ -91,7 +91,7 @@ export function decorateUiTools<T extends { name: string }>(tools: readonly T[],
 }
 
 /** Public connectivity only. Runtime discovery remains authoritative for caller-specific capabilities. */
-export function makeMcpServerCard(issuer: string) {
+export function makeMcpServerCard(issuer: string, endpoint = "/mcp") {
   const origin = new URL(issuer).origin;
   if (!origin.startsWith("https://")) throw new Error("MCP Server Card requires HTTPS");
   return {
@@ -100,15 +100,15 @@ export function makeMcpServerCard(issuer: string) {
     description: "Authorized People, groups, identity administration, and held-change approval observation.",
     websiteUrl: "https://github.com/gmackie/nathan",
     repository: { url: "https://github.com/gmackie/nathan", source: "github" },
-    remotes: [{ type: "streamable-http", url: origin + "/mcp", supportedProtocolVersions: [MCP_VERSION, ...STANDARD_MCP_VERSIONS] }]
+    remotes: [{ type: "streamable-http", url: origin + endpoint, supportedProtocolVersions: [MCP_VERSION, ...STANDARD_MCP_VERSIONS] }]
   };
 }
 
-export async function mcpServerCardResponse(request: Request, issuer: string) {
+export async function mcpServerCardResponse(request: Request, issuer: string, endpoint?: string) {
   const accept = request.headers.get("Accept") || "";
   const mimeType = accept.includes("application/json") && !accept.includes("application/mcp-server-card+json")
     ? "application/json" : "application/mcp-server-card+json";
-  const text = JSON.stringify(makeMcpServerCard(issuer));
+  const text = JSON.stringify(makeMcpServerCard(issuer, endpoint));
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), n => n.toString(16).padStart(2, "0")).join("");
   const etag = `"${digest}"`;
   const headers = { "Content-Type": mimeType + "; charset=utf-8", "Cache-Control": "public, max-age=300", Vary: "Accept",

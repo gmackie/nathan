@@ -360,10 +360,9 @@ export async function endSession(env: AuthEnv, input: any, actor: string, viewer
         "SELECT lower(hex(randomblob(16))), c.\"clientId\", ?1, ?2, 'admin.session-end' " + SESSION_RECIPIENTS +
         " AND " + OWN_SESSION, id, sessionId),
       statement('UPDATE "oauthAccessToken" SET "revoked"=?3 WHERE "userId"=?1 AND "sessionId"=?2 AND "revoked" IS NULL AND ' + OWN_SESSION, id, sessionId, now),
-      statement('UPDATE "oauthRefreshToken" SET "revoked"=?3 WHERE "userId"=?1 AND "sessionId"=?2 AND "revoked" IS NULL AND ' + OWN_SESSION, id, sessionId, now),
-      // NATH-56: no cached refresh-rotation replay survives the revocation.
-      statement('UPDATE "oauthRefreshToken" SET "rotationReplayResponse"=NULL, "rotationReplayExpiresAt"=NULL WHERE "userId"=?1 AND "sessionId"=?2 ' +
-        'AND "rotationReplayExpiresAt" IS NOT NULL AND ' + OWN_SESSION, id, sessionId),
+      // Better Auth interprets a revoked refresh row as a reused token and invalidates the client's
+      // whole family for this user. Removing this session's rows also removes cached rotation replies.
+      statement('DELETE FROM "oauthRefreshToken" WHERE "userId"=?1 AND "sessionId"=?2 AND ' + OWN_SESSION, id, sessionId),
       statement("DELETE FROM nathan_admin_assurance WHERE session_id=?2 AND user_id=?1", id, sessionId),
       statement('DELETE FROM "session" WHERE "userId"=?1 AND "id"=?2', id, sessionId),
       // Only when the delete above removed the session.

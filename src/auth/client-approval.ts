@@ -30,6 +30,7 @@
  * voided approval or a reused passkey verification changes nothing. The page never redirects.
  */
 import type { AuthEnv } from "./env.ts";
+import { nathanMcpResources } from "./mcp-endpoints.ts";
 
 export const APPROVAL_TTL_SECONDS = 600;
 /** How long a passkey verification stays fresh for an approval decision (as for Open Approval). */
@@ -52,7 +53,6 @@ export type Reason = keyof typeof REASONS;
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
 export const sha256 = async (text: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 export const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-const adminMcpResource = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin + "/mcp";
 /** Where an administrator's browser reaches Nathan's privileged pages (the Access host in shared Access mode). */
 const approvalOrigin = (env: AuthEnv) => new URL(env.NATHAN_ADMIN_ORIGIN ?? env.NATHAN_ISSUER).origin;
 
@@ -84,10 +84,10 @@ export async function personReasons(env: AuthEnv, clientId: string): Promise<{ r
   const row = await env.DB.prepare(
     "SELECT (?1='nathan-mcp' " +
     "OR EXISTS(SELECT 1 FROM nathan_mcp_client_registrations WHERE client_id=?1 AND purpose='admin-mcp') " +
-    "OR EXISTS(SELECT 1 FROM \"oauthClientResource\" WHERE \"clientId\"=?1 AND \"resourceId\"=?2)) AS admin_mcp, " +
+    "OR EXISTS(SELECT 1 FROM \"oauthClientResource\" WHERE \"clientId\"=?1 AND \"resourceId\" IN (?2,?3))) AS admin_mcp, " +
     "r.studio_enable_required AS required, r.studio_enable_reasons AS recorded, r.studio_enable_previous_redirects AS previous " +
     "FROM (SELECT 1) LEFT JOIN nathan_mcp_client_registrations r ON r.client_id=?1"
-  ).bind(clientId, adminMcpResource(env)).first<{ admin_mcp: number; required: number | null; recorded: string | null; previous: string | null }>();
+  ).bind(clientId, ...nathanMcpResources(env)).first<{ admin_mcp: number; required: number | null; recorded: string | null; previous: string | null }>();
   const reasons: Reason[] = [];
   if (row?.admin_mcp) reasons.push("admin_mcp");
   if (row?.required === 1) {

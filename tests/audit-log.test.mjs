@@ -323,6 +323,18 @@ test("GET /audit is unchanged: the newest 75 rows with the legacy fields", async
   assert.equal(response.json.data.events[0].target, "t89");
 });
 
+test("record activity can look up the full address of a registered MCP server", async () => {
+  const t = studio();
+  const address = "https://mcp.example.test/".padEnd(508, "a") + "/mcp";
+  t.add("u-admin", "mcp_tool_update", address + ":one", "succeeded", 100);
+  t.add("u-admin", "mcp_tool_update", address + "-other:one", "succeeded", 101);
+  const read = id => t.call("/audit/record?" + new URLSearchParams({ id }));
+  const response = await read(address);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.json.data.events.map(event => event.target), [address + ":one"]);
+  assert.equal((await read(address + "a")).status, 400);
+});
+
 test("the search, facets, record and export routes answer in the envelope and refuse bad input with 400", async () => {
   const t = studio();
   for (let i = 0; i < 9; i++) t.add("u-admin", "act", "u-bob:" + i, "succeeded", 100 + i);

@@ -27,6 +27,8 @@ import type { AuthEnv } from "./env";
 import { audit, studioRedirectList, applicationLinkStatements, GATEWAY_CALLBACK, GATEWAY_BACKCHANNEL } from "./admin-service.ts";
 import { loadVerifiedRealm } from "./domain-realm.ts";
 import { NATHAN_MCP_CLIENT_ID, firstPartyMcpClientEnabled } from "./first-party-mcp-client.ts";
+import { adminOnlyMcpResource, ensureMcpClientLink, GROUP_OWNER_MCP_SCOPE, legacyMcpResource, MEMBER_MCP_SCOPE,
+  nathanMcpResources, roleMcpEnabled, siteMcpEnabled } from "./mcp-endpoints";
 import { validateCallbackPath } from "../shared/realm.mjs";
 import { resolveAppearance, AppearanceError } from "../ui/appearance.ts";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
@@ -47,7 +49,9 @@ const APP_ID = /^[a-z][a-z0-9-]{0,62}$/;
 
 const origin = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
 /** Nathan's own resources. A client linked to one of them belongs to Nathan, not to an application. */
-export const adminMcpResource = (env: AuthEnv) => origin(env) + "/mcp";
+export const adminMcpResource = (env: AuthEnv) => siteMcpEnabled(env) ? adminOnlyMcpResource(env) : legacyMcpResource(env);
+export const adminMcpClientScopes = (env: AuthEnv) => roleMcpEnabled(env)
+  ? [...ADMIN_MCP_CLIENT_SCOPES, MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE] : [...ADMIN_MCP_CLIENT_SCOPES];
 const directoryResource = (env: AuthEnv) => origin(env) + "/directory";
 const peopleResource = (env: AuthEnv) => origin(env) + "/people";
 
@@ -73,7 +77,7 @@ async function verifiedRealm(env: AuthEnv) {
 
 const webHost = (uri: string) => {
   const url = URL.parse(uri);
-  return url && (url.protocol === "https:" || url.protocol === "http:") ? url.hostname : null;
+  return url && (url.protocol === "https:" || url.protocol === "http:") ? url.hostname.replace(/\.$/, "") : null;
 };
 
 /**
@@ -124,6 +128,7 @@ export type ClientFacts = {
   interactive: boolean;
   authMethod: string | null;
   applicationType: string | null;
+  subjectType: string | null;
   grantTypes: string[];
   redirectUris: string[];
   /** The stored column, compared again inside the write so a concurrent change is refused. */
@@ -143,7 +148,7 @@ export type ClientFacts = {
 
 type ClientRow = {
   clientId: string; name: string | null; disabled: number | null; hasSecret: number; authMethod: string | null;
-  applicationType: string | null; grantTypes: string | null; redirectUris: string | null; postLogoutRedirectUris: string | null;
+  applicationType: string | null; subjectType: string | null; grantTypes: string | null; redirectUris: string | null; postLogoutRedirectUris: string | null;
   endSession: number | null; backchannelLogoutUri: string | null; metadata: string | null; createdAt: unknown; updatedAt: unknown;
   resources: string | null; principalKind: string | null; registrationKey: string | null; registrationPurpose: string | null;
   studioEnableRequired: number | null; realmHostname: string | null; realmKind: string | null; realmStatus: string | null;
@@ -152,7 +157,7 @@ type ClientRow = {
 
 const CLIENT_COLUMNS =
   'c."clientId" AS clientId, c."name" AS name, c."disabled" AS disabled, c."clientSecret" IS NOT NULL AS hasSecret, ' +
-  'c."tokenEndpointAuthMethod" AS authMethod, c."applicationType" AS applicationType, c."grantTypes" AS grantTypes, ' +
+  'c."tokenEndpointAuthMethod" AS authMethod, c."applicationType" AS applicationType, c."subjectType" AS subjectType, c."grantTypes" AS grantTypes, ' +
   'c."redirectUris" AS redirectUris, c."postLogoutRedirectUris" AS postLogoutRedirectUris, c."enableEndSession" AS endSession, ' +
   'c."backchannelLogoutUri" AS backchannelLogoutUri, c."metadata" AS metadata, c."createdAt" AS createdAt, c."updatedAt" AS updatedAt, ' +
   '(SELECT json_group_array(x."resourceId") FROM "oauthClientResource" x WHERE x."clientId"=c."clientId") AS resources, ' +
@@ -194,11 +199,11 @@ function factsOf(env: AuthEnv, row: ClientRow): ClientFacts {
   const backchannel = row.backchannelLogoutUri ? URL.parse(row.backchannelLogoutUri) : null;
   return {
     clientId: row.clientId, name: row.name, disabled: row.disabled === 1, origin: clientOrigin,
-    adminMcp: firstParty || row.registrationPurpose === ADMIN_MCP_PURPOSE || resources.includes(adminMcpResource(env)),
+    adminMcp: firstParty || row.registrationPurpose === ADMIN_MCP_PURPOSE || nathanMcpResources(env).some(resource => resources.includes(resource)),
     gateway: row.realmKind === "gateway" || backchannel?.pathname === GATEWAY_BACKCHANNEL,
     native: row.applicationType === "native",
     confidential: row.hasSecret === 1 && row.authMethod !== "none", publicClient: row.authMethod === "none",
-    interactive, authMethod: row.authMethod, applicationType: row.applicationType, grantTypes,
+    interactive, authMethod: row.authMethod, applicationType: row.applicationType, subjectType: row.subjectType, grantTypes,
     redirectUris: list(row.redirectUris), redirectUrisStored: row.redirectUris ?? "",
     postLogoutRedirectUris: list(row.postLogoutRedirectUris), endSession: row.endSession === 1,
     backchannelLogoutUri: row.backchannelLogoutUri, resources,
@@ -322,6 +327,16 @@ function refuseUnregistrableHosts(urls: URL[], gateway: boolean) {
   }
 }
 
+function keepPairwiseSector(facts: ClientFacts, uris: string[]) {
+  if (facts.subjectType !== "pairwise") return;
+  // Better Auth derives the pairwise subject from the first registered redirect's host and port.
+  const sector = URL.parse(facts.redirectUris[0] ?? "")?.host;
+  if (sector === undefined || uris.some(uri => {
+    const url = new URL(uri);
+    return url.host !== sector || (url.host && url.protocol !== "https:" && url.protocol !== "http:");
+  })) throw new ClientRefusal("Pairwise clients must keep the same redirect host and port to preserve their users' subject IDs");
+}
+
 /**
  * Validates a new redirect URI list with the validators of the client's own kind:
  * - realm client: exactly one callback, on its registered hostname, with a literal callback path
@@ -348,6 +363,7 @@ export async function planRedirects(env: AuthEnv, facts: ClientFacts, value: unk
     const path = checked(() => validateCallbackPath(url.pathname));
     if (raw !== "https://" + hostname + path) throw new ClientRefusal("Callback must be exactly https://<registered hostname><path>");
     if (kind === "gateway" && path !== GATEWAY_CALLBACK) throw new ClientRefusal("Gateway callback must use " + GATEWAY_CALLBACK);
+    keepPairwiseSector(facts, [raw]);
     return { uris: [raw], applicationType: null, realmCallback: raw,
       backchannelLogoutUri: kind === "gateway" ? "https://" + hostname + GATEWAY_BACKCHANNEL : null };
   }
@@ -368,6 +384,7 @@ export async function planRedirects(env: AuthEnv, facts: ClientFacts, value: unk
   }
   const already = new Set(keepsRealmHosts ? facts.redirectUris.map(webHost).filter((host): host is string => Boolean(host)) : []);
   await refuseNewRealmHosts(env, plan.uris, already);
+  keepPairwiseSector(facts, plan.uris);
   return plan;
 }
 
@@ -390,10 +407,13 @@ export function redirectStatements(env: AuthEnv, clientId: string, plan: Redirec
  * for pickup are dropped. The caller decides how the plaintext leaves: once in a Studio response,
  * or sealed to the caller's key over MCP.
  */
-export async function secretRotation(env: AuthEnv, clientId: string): Promise<{ secret: string; statements: Statement[] }> {
+export async function secretRotation(env: AuthEnv, clientId: string) {
+  const previous = await env.DB.prepare('SELECT "clientSecret" AS hash FROM "oauthClient" WHERE "clientId"=? AND ' + HAS_SECRET)
+    .bind(clientId).first<{ hash: string }>();
+  if (!previous) throw new ClientRefusal("This confidential client no longer has a secret to rotate");
   const secret: string = newClientSecret();
   const stored: string = await hashClientSecret(secret);
-  return { secret, statements: [
+  return { secret, match: '"clientSecret"=? AND ' + HAS_SECRET, priorHash: previous.hash, statements: [
     // COALESCE: a row with a secret and no stored method authenticates with it (Better Auth's default is client_secret_basic).
     env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=?, "updatedAt"=? WHERE "clientId"=? AND ' + HAS_SECRET).bind(stored, now(), clientId),
     env.DB.prepare("DELETE FROM nathan_mcp_secret_handoffs WHERE client_id=?").bind(clientId)
@@ -433,7 +453,7 @@ export function adminMcpClientBody(env: AuthEnv, name: string, redirectUris: str
     require_pkce: true, skip_consent: false,
     // The admin MCP scopes, and the /mcp audience through Better Auth's per-client resource link
     // (enforced by default). The worker forces consent for every client linked to /mcp.
-    scope: ADMIN_MCP_CLIENT_SCOPES.join(" "), resources: [adminMcpResource(env)],
+    scope: adminMcpClientScopes(env).join(" "), resources: [adminMcpResource(env)],
     metadata: { ...metadata, nathan_admin_mcp: true }
   };
 }
@@ -525,15 +545,15 @@ export async function clientDetail(env: AuthEnv, clientId: unknown) {
 export async function listAdminMcpClients(env: AuthEnv) {
   const resource = adminMcpResource(env);
   const rows = await env.DB.prepare("SELECT " + CLIENT_COLUMNS + CLIENT_FROM +
-    ' WHERE c."clientId"=?1 OR r.purpose=?2 OR EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId"=?3) ' +
-    'ORDER BY c."createdAt" DESC, c."clientId" LIMIT 200').bind(NATHAN_MCP_CLIENT_ID, ADMIN_MCP_PURPOSE, resource).all<ClientRow>();
+    ' WHERE c."clientId"=?1 OR r.purpose=?2 OR EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId" IN (?3,?4)) ' +
+    'ORDER BY c."createdAt" DESC, c."clientId" LIMIT 200').bind(NATHAN_MCP_CLIENT_ID, ADMIN_MCP_PURPOSE, ...nathanMcpResources(env)).all<ClientRow>();
   const clients = (rows.results ?? []).map(row => {
     const facts = factsOf(env, row);
     return { ...summary(facts), firstParty: facts.origin === "first-party", registration: facts.registration,
       linkedToResource: facts.resources.includes(resource), capabilities: clientCapabilities(facts) };
   });
   return {
-    resource, scopes: [...ADMIN_MCP_CLIENT_SCOPES], clients,
+    resource, adminEndpoint: adminOnlyMcpResource(env), scopes: adminMcpClientScopes(env), clients,
     // The built-in client's row is created on its first authorization request, so it may not be listed yet.
     builtIn: { clientId: NATHAN_MCP_CLIENT_ID, present: clients.some(client => client.firstParty), deploymentEnabled: firstPartyMcpClientEnabled(env) },
     available: env.NATHAN_ADMIN_ORIGIN === undefined,
@@ -549,12 +569,12 @@ const auditInsert = "INSERT INTO nathan_security_audit(id,actor,action,target,ou
  * the oauthClient row (alias c): if the client is gone or no longer in the checked state, the
  * outcome is NULL, the NOT NULL column refuses it and the whole batch rolls back.
  */
-function guardedSuccess(env: AuthEnv, actor: string, action: string, target: string, clientId: string, still = "1", params: unknown[] = [], outcome = "succeeded") {
+export function guardedSuccess(env: AuthEnv, actor: string, action: string, target: string, clientId: string, still = "1", params: unknown[] = [], outcome = "succeeded") {
   return env.DB.prepare(auditInsert + 'SELECT ?,?,?,?, CASE WHEN EXISTS(SELECT 1 FROM "oauthClient" c WHERE c."clientId"=? AND ' + still + ") THEN ? END")
     .bind(crypto.randomUUID(), actor, action, target, clientId, ...params, outcome);
 }
 const CHANGED = "The client changed while this was being prepared; reload it and try again";
-async function commit(env: AuthEnv, statements: Statement[]) {
+export async function commit(env: AuthEnv, statements: Statement[]) {
   try { return await env.DB.batch(statements); }
   catch (error) {
     if (/NOT NULL constraint failed: nathan_security_audit\.outcome/.test(String((error as Error)?.message))) throw new ClientRefusal(CHANGED);
@@ -605,8 +625,8 @@ export async function replaceRedirects(env: AuthEnv, body: any, actor: string) {
     ]);
     return { clientId: id, redirectUris: plan.uris, previous: facts.redirectUris, disabled: facts.disabled,
       ended: { consents, refreshTokens, accessTokens, people },
-      note: "Consents and tokens given for the old redirect URIs were ended; people sign in and consent again. " +
-        "Access tokens already issued as JWTs expire within 15 minutes." };
+      note: "The next sign-in requires fresh consent. Existing app or gateway sessions may continue until they expire, " +
+        "and issued access tokens may remain usable for up to 15 minutes." };
   });
 }
 
@@ -652,9 +672,9 @@ export async function rotateClientSecret(env: AuthEnv, body: any, actor: string)
     const facts = await knownClient(env, id);
     allow(facts, "rotate");
     confirmed(body, CLIENT_CONFIRMATIONS.rotate(id));
-    const { secret, statements } = await secretRotation(env, id);
+    const { secret, match, priorHash, statements } = await secretRotation(env, id);
     await commit(env, [
-      guardedSuccess(env, actor, "client_rotate", id, id, HAS_SECRET),
+      guardedSuccess(env, actor, "client_rotate", id, id, match, [priorHash]),
       ...statements
     ]);
     return { client_id: id, client_secret: secret, client_secret_expires_at: 0, rotated: true, disabled: facts.disabled,
@@ -676,7 +696,8 @@ export async function removeClient(env: AuthEnv, body: any, actor: string) {
     return { clientId: id, deleted: true, origin: facts.origin,
       removed: { consents, refreshTokens, accessTokens, people, resources, application: facts.application?.id ?? null,
         registration: facts.registration?.key ?? null, realmHostname: facts.realm?.hostname ?? null },
-      note: "The client, its tokens, consents, resource links and registrations were deleted. Remove its credentials from the application." };
+      note: "The client and its stored grants were deleted. Existing app or gateway sessions may continue until they expire. " +
+        "Remove the client credentials from the application." };
   });
 }
 
@@ -757,11 +778,16 @@ export async function unlinkClientApplication(env: AuthEnv, body: any, actor: st
  * It has no MCP registration record, so the MCP tools cannot change it.
  */
 export async function registerAdminMcpClient(auth: any, env: AuthEnv, headers: Headers, body: any, actor: string) {
-  // docs/mcp.md: the admin MCP does not exist on a shared issuer with Cloudflare Access.
-  if (env.NATHAN_ADMIN_ORIGIN !== undefined) throw new ClientRefusal("Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access");
-  const name: string = checked(() => clientName(body?.name));
-  const redirectUris: string[] = checked(() => adminMcpRedirects(env, body.redirectUris));
-  await refuseNewRealmHosts(env, redirectUris);
+  let name: string, redirectUris: string[];
+  try {
+    if (env.NATHAN_ADMIN_ORIGIN !== undefined) throw new ClientRefusal("Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access");
+    name = checked(() => clientName(body?.name));
+    redirectUris = checked(() => adminMcpRedirects(env, body.redirectUris));
+    await refuseNewRealmHosts(env, redirectUris);
+  } catch (error) {
+    await audit(env, actor, "admin_mcp_client_register", "admin-mcp", "refused").catch(() => {});
+    throw error;
+  }
   const target = "admin-mcp:" + new URL(redirectUris[0]).origin + (redirectUris.length > 1 ? " +" + (redirectUris.length - 1) : "");
   const registration = crypto.randomUUID();
   await audit(env, actor, "admin_mcp_client_register", target, "attempted");
@@ -777,13 +803,14 @@ export async function registerAdminMcpClient(auth: any, env: AuthEnv, headers: H
     // Whatever the insert did, the client is disabled before anything is returned.
     const [disabled, linked] = await env.DB.batch([
       env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=? RETURNING "clientId"').bind(clientId),
-      env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL RETURNING client_id").bind(clientId, registration)
+      env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL RETURNING client_id").bind(clientId, registration),
+      ensureMcpClientLink(env, clientId, adminOnlyMcpResource(env))
     ]);
     if (!disabled.results?.length || !linked.results?.length) throw Error("Client was not created disabled");
     await audit(env, actor, "admin_mcp_client_register", target + " client=" + clientId, "succeeded_disabled");
     return {
       created: true, clientId, name, disabled: true, redirectUris, tokenEndpointAuthMethod: "none",
-      resource: adminMcpResource(env), scopes: [...ADMIN_MCP_CLIENT_SCOPES],
+      resource: adminMcpResource(env), adminEndpoint: adminOnlyMcpResource(env), scopes: adminMcpClientScopes(env),
       next: "Enable this client here in Identity Studio, then configure the MCP client with url " + adminMcpResource(env) +
         ", OAuth client ID " + clientId + " and scopes nathan:read (add nathan:admin for writes, offline_access for refresh tokens). " +
         "Every sign-in shows the consent screen."

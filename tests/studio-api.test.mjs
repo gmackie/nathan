@@ -637,7 +637,7 @@ function betterAuthLikeCreate(t, { stripMetadata = false } = {}) {
     const client_id = "client-" + (t.created.length + 1);
     const metadata = stripMetadata || body.metadata === undefined ? null : JSON.stringify(body.metadata);
     t.run('INSERT INTO "oauthClient"("id","clientId","name","redirectUris","disabled","userId","metadata","createdAt") VALUES (?,?,?,?,NULL,?,?,?)',
-      client_id, client_id, body.client_name, JSON.stringify(body.redirect_uris), ADMIN.id, metadata, String(t.created.length));
+      client_id, client_id, body.client_name, JSON.stringify(body.redirect_uris ?? []), ADMIN.id, metadata, String(t.created.length));
     t.created.push(body);
     return { client_id, client_secret: "secret-" + client_id };
   };
@@ -673,6 +673,66 @@ test("a client the trigger did not disable is disabled for review and its secret
   assert.equal(t.db.prepare('SELECT "disabled" FROM "oauthClient" WHERE "clientId"=?').get("client-1").disabled, 1);
   assert.equal(t.db.prepare("SELECT client_id FROM nathan_client_registrations").get().client_id, null);
   assert.deepEqual(t.auditRows().filter(a => a.action === "client_create").map(a => a.outcome), ["attempted", "failed"]);
+});
+
+test("Studio machine and agent clients can start disabled without changing the default", async () => {
+  const t = setup();
+  betterAuthLikeCreate(t);
+  const audience = "https://operations.example.test/api";
+  t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+  const create = (name, kind, startDisabled) => call(t, "/tokens", { method: "POST", session: "admin",
+    body: { op: "machine.create", audience, name, kind, startDisabled, confirm: "CONFIRM MACHINE CLIENT " + name } });
+  for (const kind of ["machine", "agent"]) {
+    const result = await create(kind + " jobs", kind, true);
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const { client_id, client_secret, disabled } = result.json.data;
+    assert.equal(disabled, true);
+    assert.ok(client_secret);
+    assert.deepEqual({ ...t.db.prepare('SELECT disabled, "redirectUris" FROM "oauthClient" WHERE "clientId"=?').get(client_id) },
+      { disabled: 1, redirectUris: "[]" });
+    assert.deepEqual({ ...t.db.prepare("SELECT requested_by,redirect_uri FROM nathan_client_registrations WHERE client_id=?").get(client_id) },
+      { requested_by: ADMIN.id, redirect_uri: "[]" });
+    assert.doesNotMatch(JSON.stringify(t.auditRows()), new RegExp(client_secret));
+  }
+  const older = await create("Existing API behavior", "machine", undefined);
+  assert.equal(older.status, 200, JSON.stringify(older.json));
+  assert.notEqual(t.db.prepare('SELECT disabled FROM "oauthClient" WHERE "clientId"=?').get(older.json.data.client_id).disabled, 1);
+  assert.equal(t.created.at(-1).metadata, undefined);
+  assert.equal((await create("Invalid flag", "machine", "yes")).status, 400);
+  t.db.close();
+});
+
+test("a failed machine start-disabled check removes the client and withholds its secret", async () => {
+  const t = setup();
+  betterAuthLikeCreate(t, { stripMetadata: true });
+  const audience = "https://operations.example.test/api";
+  t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+  const result = await call(t, "/tokens", { method: "POST", session: "admin",
+    body: { op: "machine.create", audience, name: "Jobs", startDisabled: true, confirm: "CONFIRM MACHINE CLIENT Jobs" } });
+  assert.equal(result.status, 409);
+  assert.doesNotMatch(JSON.stringify(result.json), /secret-client-1/);
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM "oauthClient"').get().n, 0);
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_client_registrations").get().n, 0);
+  assert.deepEqual(t.auditRows().filter(row => row.action === "machine_client_create").map(row => row.outcome), ["attempted", "failed"]);
+  t.db.close();
+});
+
+test("a machine registration interrupted after insert is reclaimed by its reservation", async () => {
+  const t = setup();
+  betterAuthLikeCreate(t);
+  const create = t.auth.api.adminCreateOAuthClient;
+  t.auth.api.adminCreateOAuthClient = async args => {
+    await create(args);
+    throw Error("Registration interrupted before returning credentials");
+  };
+  const audience = "https://operations.example.test/api";
+  t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+  const result = await call(t, "/tokens", { method: "POST", session: "admin",
+    body: { op: "machine.create", name: "Jobs", audience, startDisabled: true, confirm: "CONFIRM MACHINE CLIENT Jobs" } });
+  assert.equal(result.status, 409);
+  assert.equal(t.db.prepare('SELECT count(*) AS n FROM "oauthClient"').get().n, 0);
+  assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_client_registrations").get().n, 0);
+  t.db.close();
 });
 
 test("the fleet registry lists only this parent's children and follows the fleet access rule", async () => {

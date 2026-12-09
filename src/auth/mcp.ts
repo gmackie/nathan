@@ -13,6 +13,10 @@ import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpS
 import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient } from "./mcp-clients";
 import { readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
 import { clientApprovalStatus } from "./client-approval";
+import { executeMemberTool, MemberToolRefusal } from "./member-mcp-tools";
+import { MEMBER_READ_TOOLS, MEMBER_WRITE_TOOLS, memberTool } from "../mcp/member-tools.mjs";
+import { ADMIN_MCP_PATH, GROUP_OWNER_MCP_SCOPE, MCP_METADATA_PATH, MCP_PATH, MEMBER_MCP_SCOPE,
+  adminOnlyMcpResource, legacyMcpResource, roleMcpEnabled, siteMcpEnabled } from "./mcp-endpoints";
 import { applyGroupOperation, groupDetail, listGenerators, listGroups, previewRule } from "./groups/service";
 import { MCP_VERSION, STANDARD_MCP_VERSIONS, READ_TOOLS, WRITE_TOOLS, isWriteTool,
   requiredConfirm, decodeMcpRequest, decodeStandardRequest, McpProtocolError, mcpResult, mcpError, textContent } from "../mcp/protocol.mjs";
@@ -24,7 +28,7 @@ const RESPONSE_HEADERS={
   "Referrer-Policy":"no-referrer"
 };
 function issuer(env:AuthEnv){return new URL(env.NATHAN_ISSUER).origin+"/api/auth";}
-function resource(env:AuthEnv){return new URL(env.NATHAN_ISSUER).origin+"/mcp";}
+function resource(env:AuthEnv){return siteMcpEnabled(env)?adminOnlyMcpResource(env):legacyMcpResource(env);}
 /**
  * NATH-68: the scopes a standard MCP client asks for. The MCP SDK (SEP-835) takes the 401 challenge's
  * `scope`, else these scopes_supported, and only then its own configured scopes, so advertising only
@@ -32,20 +36,25 @@ function resource(env:AuthEnv){return new URL(env.NATHAN_ISSUER).origin+"/mcp";}
  * yields a refresh token only for clients allowed the refresh_token grant; nathan-mcp is not.
  */
 const ADVERTISED_SCOPES=["nathan:read","nathan:admin","offline_access"];
-function authorizedMetadata(env:AuthEnv) {
+const MEMBER_ADVERTISED_SCOPES=[MEMBER_MCP_SCOPE, "offline_access"];
+const allowsMembers=(env:AuthEnv,path:string)=>path===MCP_PATH&&roleMcpEnabled(env);
+function authorizedMetadata(env:AuthEnv,path:string) {
   return {
-    resource:resource(env),authorization_servers:[issuer(env)],
-    scopes_supported:ADVERTISED_SCOPES,
+    resource:new URL(env.NATHAN_ISSUER).origin+path,authorization_servers:[issuer(env)],
+    scopes_supported:allowsMembers(env,path)?[...MEMBER_ADVERTISED_SCOPES,GROUP_OWNER_MCP_SCOPE,
+      ...(mayUseAdminSurface(env)?ADVERTISED_SCOPES.slice(0,2):[])]:ADVERTISED_SCOPES,
     bearer_methods_supported:["header"]
   };
 }
-export function protectedResourceMetadata(env:AuthEnv) {
-  return Response.json(authorizedMetadata(env),{headers:RESPONSE_HEADERS});
+export function protectedResourceMetadata(env:AuthEnv,path=MCP_PATH) {
+  return Response.json(authorizedMetadata(env,path),{headers:RESPONSE_HEADERS});
 }
-function unauthorized(env:AuthEnv) {
+function unauthorized(env:AuthEnv,path:string) {
+  const metadataPath=path===ADMIN_MCP_PATH?MCP_METADATA_PATH+ADMIN_MCP_PATH:MCP_METADATA_PATH;
+  const scopes=allowsMembers(env,path)?MEMBER_ADVERTISED_SCOPES:ADVERTISED_SCOPES;
   return new Response(JSON.stringify({error:"authorization_required"}),{
     status:401,headers:{...RESPONSE_HEADERS,
-      "WWW-Authenticate":'Bearer resource_metadata="'+new URL(env.NATHAN_ISSUER).origin+'/.well-known/oauth-protected-resource", scope="'+ADVERTISED_SCOPES.join(" ")+'"'}
+      "WWW-Authenticate":'Bearer resource_metadata="'+new URL(env.NATHAN_ISSUER).origin+metadataPath+'", scope="'+scopes.join(" ")+'"'}
   });
 }
 async function limit(env:AuthEnv,actor:string){
@@ -142,7 +151,7 @@ function toolInput(env:AuthEnv,name:string,args:unknown):Record<string,any>{
   return checked.data as Record<string,any>;
 }
 /**
- * The per-tool switch an administrator sets in Identity Studio (migration 0055). A row switches a
+ * The per-tool switch an administrator sets in Identity Studio (migration 0059). A row switches a
  * tool off; there is no row that switches one on, so the switch only ever subtracts from what the
  * deployment allows (NATHAN_MCP_WRITE_ENABLED, NATHAN_MCP_TASKS_ENABLED, NATHAN_MCP_EVENTS_ENABLED).
  * If it cannot be read, the caller fails: an unreadable switch never counts as "on".
@@ -193,6 +202,13 @@ async function listTools(env:AuthEnv,principal:McpContext,clientCapabilities:unk
   return decorateUiTools([...READ_TOOLS,...(await canWriteMcp(env,principal)?WRITE_TOOLS:[]),...workTools(env)].filter(tool=>!off.has(tool.name)),clientCapabilities);
 }
 
+async function memberTools(env:AuthEnv,principal:McpContext){
+  if(!principal.memberTools)return [];
+  if(env.NATHAN_MCP_WRITE_ENABLED!=="true"||!principal.scopes.includes(GROUP_OWNER_MCP_SCOPE))return [...MEMBER_READ_TOOLS];
+  const owns=await env.DB.prepare("SELECT 1 FROM nathan_group_owners WHERE user_id=? LIMIT 1").bind(principal.actor).first();
+  return owns?[...MEMBER_READ_TOOLS,...MEMBER_WRITE_TOOLS]:[...MEMBER_READ_TOOLS];
+}
+
 /** Truthful caller-specific inventory for Studio and nathan://server; no credential or session details. */
 export async function mcpServerInventory(env:AuthEnv,context:McpContext,source:"oauth"|"browser"="oauth"){
   // Verified Studio ingress does not make issuer-host MCP available in shared Access mode.
@@ -204,7 +220,7 @@ export async function mcpServerInventory(env:AuthEnv,context:McpContext,source:"
     :name==="nathan_approval_watch"&&env.NATHAN_MCP_TASKS_ENABLED!=="true"?"Optional observation tasks are disabled by the operator"
     :isWriteTool(name)&&!writes?"Requires enabled MCP writes, nathan:admin and a live administrator session":null;
   return {
-    serverInfo:SERVER_INFO,endpoint:resource(env),protocolVersions:[MCP_VERSION,...STANDARD_MCP_VERSIONS],
+    serverInfo:SERVER_INFO,endpoint:resource(env),adminEndpoint:adminOnlyMcpResource(env),protocolVersions:[MCP_VERSION,...STANDARD_MCP_VERSIONS],
     transport:{type:"streamable-http",stateless:true,json:true,sse:false},
     available,access:{kind:"nathan-admin",actor:context.actor,clientId:source==="oauth"?context.clientId:null,source,
       authorizationExpiresAt:context.expiresAt,writeEnabled:env.NATHAN_MCP_WRITE_ENABLED==="true",writesAvailable:writes,
@@ -258,16 +274,27 @@ async function dispatchMcp(method:string,params:any,env:AuthEnv,auth:any,princip
   const input=withoutMeta(params);
   if(method==="server/discover"){
     if(Object.keys(input).length)throw new McpReadError("Discovery accepts only request metadata");
-    return cache({supportedVersions:[MCP_VERSION,...STANDARD_MCP_VERSIONS],capabilities:capabilities(env),
+    return cache({supportedVersions:[MCP_VERSION,...STANDARD_MCP_VERSIONS],capabilities:principal.memberOnly?{tools:{}}:capabilities(env),
       _meta:{"io.modelcontextprotocol/serverInfo":SERVER_INFO}});
   }
   if(method==="tools/list"){
     if(input.cursor!==undefined)throw new McpReadError("This bounded tool catalog has no continuation cursor");
-    return cache({tools:await listTools(env,principal,negotiation.clientCapabilities)});
+    const members=await memberTools(env,principal);
+    return cache({tools:principal.memberOnly?members:[...await listTools(env,principal,negotiation.clientCapabilities),...members]});
   }
   if(method==="tools/call"){
+    if(principal.memberTools&&memberTool(input.name)){
+      if(!(await memberTools(env,principal)).some(tool=>tool.name===input.name))throw new McpReadError("Unknown tool");
+      try{
+        return textContent(await executeMemberTool(env,{userId:principal.actor,sessionId:principal.sessionId},input.name,input.arguments));
+      }catch(error){
+        const message=error instanceof MemberToolRefusal?error.message:"Member tool unavailable";
+        return {resultType:"complete",isError:true,content:[{type:"text",text:message}]};
+      }
+    }
+    if(principal.memberOnly)throw new McpReadError("Unknown tool");
     if(!knownTool(env,input.name))throw new McpReadError("Unknown tool");
-    // Refused before any argument is read or any work starts (migration 0055).
+    // Refused before any argument is read or any work starts (migration 0059).
     if((await switchedOffTools(env)).has(input.name)){
       if(isWriteTool(input.name))await audit(env,principal.actor,"mcp_write",input.name,"refused_switched_off").catch(()=>{});
       throw new McpReadError("Tool switched off in Identity Studio");
@@ -276,6 +303,7 @@ async function dispatchMcp(method:string,params:any,env:AuthEnv,auth:any,princip
       throw new McpReadError("Tool arguments must be an object");
     return callTool(input.name,input.arguments,params,env,auth,principal,negotiation);
   }
+  if(principal.memberOnly)throw new McpReadError("Method not supported",-32601);
   if(method==="resources/list"){
     const result=readCatalog("resources",input);
     return {...result,resources:[...MCP_RESOURCES,...extraResourceDescriptors()]};
@@ -313,14 +341,17 @@ const modernStatus=(error:unknown)=>{
 };
 
 export async function handleMcp(request:Request,env:AuthEnv,auth:any){
+  const path=new URL(request.url).pathname;
+  if(path!==ADMIN_MCP_PATH&&(path!==MCP_PATH||siteMcpEnabled(env)))return new Response(null,{status:404});
+  const byRole=allowsMembers(env,path);
   // Public issuer access never substitutes for the verified management ingress.
-  if(!mayUseAdminSurface(env))return Response.json({error:"The admin MCP is disabled on a shared issuer with Cloudflare Access"},{status:403,headers:RESPONSE_HEADERS});
+  if(!byRole&&!mayUseAdminSurface(env))return Response.json({error:"The admin MCP is disabled on a shared issuer with Cloudflare Access"},{status:403,headers:RESPONSE_HEADERS});
   if(request.method!=="POST")return new Response(null,{status:405,headers:{Allow:"POST"}});
   const source=request.headers.get("Origin");
   if(source&&source!==new URL(env.NATHAN_ISSUER).origin)return new Response("Cross-origin calls denied",{status:403});
   let principal:McpContext|null;
-  try{principal=await authenticatedMcpContext(request,env,auth);}catch{return unauthorized(env);}
-  if(!principal)return unauthorized(env);
+  try{principal=await authenticatedMcpContext(request,env,auth,new URL(env.NATHAN_ISSUER).origin+path,byRole);}catch{return unauthorized(env,path);}
+  if(!principal)return unauthorized(env,path);
   if(!await limit(env,principal.actor))return new Response("Rate limit exceeded",{status:429});
   let parsed:any;
   try{
@@ -352,8 +383,9 @@ async function standardMcp(request:Request,parsed:unknown,env:AuthEnv,auth:any,p
   const {message,version}=decoded;
   const headers={...RESPONSE_HEADERS,"MCP-Protocol-Version":version};
   const reply=(result:any)=>Response.json(mcpResult(message.id,result),{headers});
-  if(message.method==="initialize")return reply({protocolVersion:version,capabilities:LEGACY_CAPABILITIES,serverInfo:SERVER_INFO,
-    instructions:"Nathan identity administration and authorized People reads. Write tools require enabled MCP writes, nathan:admin and a live administrator session, with an exact confirmation. Open Approval decisions and application require the Nathan browser workflow. Beta Tasks and Events use the separate 2026 extensions; this legacy transport does not negotiate them."});
+  if(message.method==="initialize")return reply({protocolVersion:version,capabilities:principal.memberOnly?{tools:{listChanged:false}}:LEGACY_CAPABILITIES,serverInfo:SERVER_INFO,
+    instructions:principal.memberOnly?"Nathan People directory and your groups. Group membership changes require current ownership, a recent passkey check and an exact confirmation.":
+      "Nathan identity administration and authorized People reads. Write tools require enabled MCP writes, nathan:admin and a live administrator session, with an exact confirmation. Open Approval decisions and application require the Nathan browser workflow. Beta Tasks and Events use the separate 2026 extensions; this legacy transport does not negotiate them."});
   if(message.method==="ping")return reply({});
   if(message.method==="server/discover"||message.method.startsWith("tasks/")||message.method.startsWith("events/")||message.method.startsWith("skills/"))
     return Response.json(mcpError(message.id,-32601,"Method not supported"),{headers});

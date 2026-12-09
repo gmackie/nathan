@@ -100,7 +100,7 @@ For a Worker serving a single-page app with Workers Static Assets, set `assets.r
 
 ## HTTP routes and service-binding RPC
 
-Nathan handles `/api/auth`, `/sign-in` (including hosted email sign-in when enabled), `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/mcp`, `/mcp-oauth`, `/connections`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
+Nathan handles `/api/auth`, `/sign-in` (including hosted email sign-in when enabled), `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/mcp`, `/admin/mcp`, `/mcp-oauth`, `/connections`, client approval links at `/approve/oauth-client/<token>`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
 
 To call Nathan from another Worker in the account, bind the named entrypoint on the Worker that owns the identity installation.
 
@@ -125,6 +125,26 @@ async function discovery(env: PeerEnv) {
 Bind the full service to trusted peer code that may carry users' credentials. RPC has no edge-verified client IP. Nathan discards IP forwarding headers supplied by a peer, so its calls share the unknown-address rate limit. Public HTTPS requests retain Cloudflare's edge IP attribution.
 
 A separate Nathan Worker can also serve a host application's own origin, with no hostname of its own. Set `NATHAN_ISSUER` to the host's origin, attach no route, and have the host forward Nathan's routes (listed above) to `handle(request)`. Give that binding the props `{ "forwardsClientIp": true }`. Cloudflare's edge sets `CF-Connecting-IP` on the host's origin, so Nathan keeps a valid address from it for rate limits and drops the other forwarding headers. Without the prop, every browser would share one rate-limit bucket. For `GET /`, the host calls `resume(request)` first and returns its response when it isn't null. That finishes a pending MCP or SAML sign-in, as `withNathan` does in a mounted Worker. Nathan's Studio then shares the host's origin, so a script injected into the host's pages runs with an administrator's Studio session. Give the host a strict Content Security Policy.
+
+## Serve the application's MCP at /mcp
+
+Set `NATHAN_MCP_SITE_ENABLED="true"` for a site mounted with `withNathan`. Register the exact issuer URL ending in `/mcp` under the application's ID in Studio. Add the scope mappings for the application's tools and any Nathan member tools, then enable enforcement. Use `/admin/mcp` for administrative tools.
+
+```ts
+export default withNathan(app, {
+  siteMcp: {
+    applicationId: "library",
+    scopes: ["library:read", "groups:read"],
+    fetch(request, env, ctx, session) {
+      return handleLibraryMcp(request, env, ctx, session);
+    }
+  }
+});
+```
+
+In the application's MCP router, append `session.memberTools` to its tool list and dispatch those names through `session.callMemberTool(name, arguments)`. Use `session.principal` for the application's authorization checks. The mount checks an application-bound OAuth grant on each request and enforces the catalog before calling the router. The listed member tools depend on the caller's current grant and that catalog.
+
+This integration uses the canonical issuer's origin. Installations with a dedicated Access-only management origin can host their app MCP separately using the [remote Worker SDK](./remote-mcp.md).
 
 ## Verify the installation
 

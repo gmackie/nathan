@@ -4,9 +4,13 @@ For the new **Tools, Tasks, Events, Resources, Prompts, and Capabilities** works
 
 This page covers Nathan's own administration endpoint. To protect **your** application's MCP server (`<application root>/mcp`) with per-scope consent and a tool catalog that Nathan's SDK enforces inside the application, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).
 
-Nathan exposes a stateless, OAuth-protected Model Context Protocol endpoint at \`https://login.example.com/mcp\`.
+Nathan exposes a stateless, OAuth-protected Model Context Protocol endpoint at `https://login.example.com/admin/mcp`. The original `/mcp` address continues to serve existing administrator clients by default.
 
-**Security:** Never supply Better Auth cookies to MCP. MCP requires a resource-bound JWT access token issued to \`https://login.example.com/mcp\`, with \`nathan:read\` or \`nathan:admin\` scopes. The resource metadata is discoverable at \`/.well-known/oauth-protected-resource\`. All requests are checked against the current Nathan identity store: email must be verified, user must be in the admin role and in \`NATHAN_ADMIN_EMAILS\`, and account must not be suspended.
+MCP clients use a JWT access token issued to the exact endpoint. For `/admin/mcp`, discover its OAuth resource at `/.well-known/oauth-protected-resource/admin/mcp`, then sign in with `nathan:read` or `nathan:admin`. Nathan checks the current administrator allowlist, role, account status, and session assurance on each call. Clients should send the bearer token without a browser cookie.
+
+When `NATHAN_MCP_BY_ROLE_ENABLED="true"`, `/mcp` also accepts `nathan:member` for the member directory and own-group tools. A group owner must explicitly consent to `nathan:groups.manage` and use a live session with a recent passkey to change membership. Administrator clients can keep their administrator scopes or migrate to `/admin/mcp`, which advertises those scopes during discovery. Apply the identity migrations before connecting existing registered clients to the new address.
+
+When a [mounted application](embedded-worker.md#serve-the-applications-mcp-at-mcp) opts into site mode, the site's OAuth and catalog serve `/mcp` and administrator tools use `/admin/mcp`. Use the appropriate audience when reconnecting.
 
 ## The nathan-mcp client (NATH-59)
 
@@ -70,7 +74,7 @@ Both dialects enforce the same Origin, bearer, current-client, administrator/ses
 
 ## Write tools
 
-On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN` set), the admin MCP is **disabled**. It does not move to the administrator hostname: management ingress routes neither `/mcp` nor `/api/auth/oauth2/*`, and the public issuer refuses `/mcp` and any authorization, consent or token request for `nathan:read`, `nathan:admin` or the `/mcp` resource. That includes a refresh grant whose stored scopes or resources include them, even when the request names none. Without `NATHAN_ADMIN_ORIGIN`, nothing changes.
+On a shared issuer with Cloudflare Access (`NATHAN_ADMIN_ORIGIN` set), administrator operations live in Studio on the verified management hostname. Both MCP administrator endpoints are disabled, including administrator scopes at the token endpoint. The optional role mode can expose member tools on the public issuer with `nathan:member`.
 
 By default, the server **does not advertise write tools**. To opt in, deploy the IdP with \`NATHAN_MCP_WRITE_ENABLED=true\`, grant a registered client \`nathan:admin\` on the MCP resource, and authenticate an existing administrator session. Every call must provide the operation's exact confirmation string.
 
@@ -114,7 +118,7 @@ Every write checks current admin status, current session status, account role, t
 
 ## Switching a tool off in Identity Studio
 
-An administrator can switch any tool of this server off in Identity Studio, read or write (migration 0055). A switched-off tool is not listed by `tools/list`, refuses `tools/call` with `Tool switched off in Identity Studio` (JSON-RPC `-32602`) before any argument is read, on both wire versions, and is reported `available: false`, `switchedOff: true` in the inventory (`GET /studio/api/v1/mcp/server` and `nathan://server`). A refused call of a switched-off write tool is audited `mcp_write` with outcome `refused_switched_off`.
+An administrator can switch any tool of this server off in Identity Studio, read or write (migration 0059). A switched-off tool is not listed by `tools/list`, refuses `tools/call` with `Tool switched off in Identity Studio` (JSON-RPC `-32602`) before any argument is read, on both wire versions, and is reported `available: false`, `switchedOff: true` in the inventory (`GET /studio/api/v1/mcp/server` and `nathan://server`). A refused call of a switched-off write tool is audited `mcp_write` with outcome `refused_switched_off`.
 
 **The switch only subtracts.** Its table can hold "off" and nothing else, so nothing Studio does makes a tool available that the deployment disables: `NATHAN_MCP_WRITE_ENABLED`, `NATHAN_MCP_TASKS_ENABLED` and `NATHAN_MCP_EVENTS_ENABLED` stay the ceiling, and Studio shows them read-only (`toolSwitches.deployment`). Removing a switch returns the tool to that ceiling. When both apply, the inventory reports the deployment's reason.
 
@@ -123,7 +127,7 @@ An administrator can switch any tool of this server off in Identity Studio, read
 - `tool.off` `{name, confirm: "CONFIRM SWITCH OFF MCP TOOL <name>"}`
 - `tool.restore` `{name, confirm: "CONFIRM RESTORE MCP TOOL <name>"}`
 
-Both answer `{name, switchedOff, deploymentAllows, note}`. There is no operation that switches a tool on. Resources and prompts are not tools and are not affected. If the switch table cannot be read, `tools/list` and `tools/call` fail instead of treating every tool as on, so apply migration 0055 before deploying this version.
+Both answer `{name, switchedOff, deploymentAllows, note}`. Restoring a tool follows the deployment's settings. Apply migration 0059 before deploying this version so the endpoint can read the switch table.
 
 This is separate from the tool catalog of a remote MCP server, which an application's own SDK enforces ([remote-mcp.md](remote-mcp.md#tools-and-the-gate)).
 

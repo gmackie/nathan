@@ -18,7 +18,9 @@ import { APIError } from "better-auth/api";
 import type { SchemaClient } from "@better-auth/oauth-provider";
 import { recordAppRefreshSession } from "./app-rp-session";
 import { audit } from "./admin-service";
+import { removalStatements } from "./client-lifecycle";
 import { resolveAccess } from "./rbac";
+import { adminOnlyMcpResource, legacyMcpResource, roleMcpEnabled } from "./mcp-endpoints";
 import { principalKind, evidenceClaims, rolesClaim, audienceApp, validateAudience, liveSession, userBanned, apiScopeAllowed,
   MAX_ACCESS_TOKEN_SECONDS, API_SCOPE, AUDIENCE_SCOPES } from "../shared/token-claims.mjs";
 
@@ -160,7 +162,6 @@ export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, provide
   const path = ctx?.path;
   if (!["/oauth2/authorize", "/oauth2/consent", "/oauth2/continue", "/oauth2/update-consent", "/oauth2/token"].includes(path)) return;
   const source = (ctx.method === "POST" ? ctx.body : ctx.query) ?? {};
-  const mcpResource = new URL(env.NATHAN_ISSUER).origin + "/mcp";
   const resources = [source.resource].flat().filter((value: unknown) => typeof value === "string");
   let requested = scopeList(source.scope);
   if (path === "/oauth2/update-consent") {
@@ -196,7 +197,9 @@ export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, provide
       }
     }
   }
-  if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !resources.includes(mcpResource)) return;
+  const restrictedResource = resources.includes(adminOnlyMcpResource(env)) ||
+    (!roleMcpEnabled(env) && resources.includes(legacyMcpResource(env)));
+  if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !restrictedResource) return;
   throw new APIError("BAD_REQUEST", { error: "invalid_scope",
     error_description: "Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access" });
 }
@@ -482,28 +485,58 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
   if (body.confirm !== "CONFIRM MACHINE CLIENT " + name) throw Error("Explicit confirmation required");
   const kind = body.kind === undefined || body.kind === "machine" ? "machine" : body.kind === "agent" ? "agent" : null;
   if (!kind) throw Error("Invalid principal kind: machine or agent");
+  if (body.startDisabled !== undefined && typeof body.startDisabled !== "boolean") throw Error("Invalid start-disabled setting");
   const audience = await registeredAudience(env, body.audience);
-  return audited(env, actor, "machine_client_create", name + " " + kind + " " + audience, async () => {
-    const client = await auth.api.adminCreateOAuthClient({
-      headers,
-      body: {
-        client_name: name,
-        grant_types: ["client_credentials"],
-        token_endpoint_auth_method: "client_secret_basic",
-        client_credentials_scopes: [API_SCOPE],
-        resources: [audience],
-        skip_consent: false
+  const registration = body.startDisabled === true ? crypto.randomUUID() : undefined;
+  let clientId: string | undefined;
+  try {
+    return await audited(env, actor, "machine_client_create", name + " " + kind + " " + audience, async () => {
+      // Better Auth fills in an empty redirect list for client credentials. Migration 0056
+      // recognizes that list in the reservation and disables the client in the insert itself.
+      if (registration) await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
+        .bind(registration, actor, "[]").run();
+      const client = await auth.api.adminCreateOAuthClient({
+        headers,
+        body: {
+          client_name: name,
+          grant_types: ["client_credentials"],
+          token_endpoint_auth_method: "client_secret_basic",
+          client_credentials_scopes: [API_SCOPE],
+          resources: [audience],
+          skip_consent: false,
+          ...(registration ? { metadata: { nathan_client_registration: registration } } : {})
+        }
+      });
+      if (typeof client?.client_id !== "string") throw Error("Client creation failed");
+      clientId = client.client_id as string;
+      if (registration) {
+        const linked = await env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL " +
+          'AND EXISTS (SELECT 1 FROM "oauthClient" WHERE "clientId"=? AND "disabled"=1 AND "userId"=?) RETURNING client_id')
+          .bind(clientId, registration, clientId, actor).first<{ client_id: string }>();
+        if (linked?.client_id !== clientId || typeof client.client_secret !== "string" || !client.client_secret)
+          throw Error("Client credentials could not be safely delivered");
       }
+      if (kind === "agent")
+        await env.DB.batch([
+          env.DB.prepare("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)").bind(clientId, actor),
+          env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
+            .bind(crypto.randomUUID(), actor, "client_principal_kind", clientId + " kind=agent", "succeeded")
+        ]);
+      return { ...client, principalKind: kind, ...(registration ? { disabled: true } : {}),
+        tokenRequest: { grant_type: "client_credentials", scope: API_SCOPE, resource: audience },
+        note: "Store the client secret now; it is not shown again." + (registration ? " Enable the client in Identity Studio after configuring it." : "") };
     });
-    if (typeof client?.client_id !== "string") throw Error("Client creation failed");
-    if (kind === "agent")
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)").bind(client.client_id, actor),
-        env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
-          .bind(crypto.randomUUID(), actor, "client_principal_kind", client.client_id + " kind=agent", "succeeded")
-      ]);
-    return { ...client, principalKind: kind,
-      tokenRequest: { grant_type: "client_credentials", scope: API_SCOPE, resource: audience },
-      note: "Store the client secret now; it is not shown again." };
-  });
+  } catch (error) {
+    if (registration) {
+      // If registration was interrupted after the insert, recover only the row carrying this
+      // server-generated reservation and its owner. Its credentials were never delivered.
+      const createdId = clientId ?? (await env.DB.prepare('SELECT "clientId" FROM "oauthClient" WHERE "userId"=? ' +
+        'AND CASE WHEN json_valid("metadata") THEN json_extract("metadata",\'$.nathan_client_registration\') END=? LIMIT 1')
+        .bind(actor, registration).first<{ clientId: string }>().catch(() => null))?.clientId;
+      if (createdId) await env.DB.batch(removalStatements(env, createdId)).catch(() =>
+        env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(createdId).run().catch(() => {}));
+      await env.DB.prepare("DELETE FROM nathan_client_registrations WHERE registration_id=? AND client_id IS NULL").bind(registration).run().catch(() => {});
+    }
+    throw error;
+  }
 }

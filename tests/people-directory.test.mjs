@@ -132,8 +132,18 @@ test("administrator badges require an active verified grant or eligible bootstra
   t.run("UPDATE nathan_bootstrap_status SET state='identity_verified'");
   t.run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('admin','admin@example.test','admin')");
   assert.equal((await peoplePerson(t.env, { id: "admin" })).person.administrator, false, "incomplete owner does not bypass bootstrap through a grant");
+});
+
+test("directory administrator badges describe the listed account on the management host", async () => {
+  const t = setup();
+  t.user("admin", "Administrator", { role: "admin" });
+  t.user("granted", "Another administrator", { role: "admin" });
+  t.run("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf','admin@example.test','admin','complete')");
+  t.run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('granted','granted@example.test','admin')");
   t.env[managementEmail] = "admin@example.test";
-  assert.equal((await peoplePerson(t.env, { id: "granted" })).person.administrator, false);
+  const person = (await peoplePerson(t.env, { id: "granted" })).person;
+  assert.equal(person.administrator, true);
+  assert.equal(await isAdminPrincipal({ ...person, role: "admin" }, t.env), false, "the request's Access assertion still binds the caller");
 });
 
 test("administrator projection follows the existing principal decision across bootstrap and manual allowlists", async () => {

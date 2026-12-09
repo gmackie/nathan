@@ -25,6 +25,7 @@
 import { isPermissionKey } from "./policy.mjs";
 import { isReservedScope } from "./mcp-scopes.mjs";
 import { auditStatement } from "./rbac-store.mjs";
+import { memberTool } from "../mcp/member-tools.mjs";
 
 export const MAX_TOOLS = 200;
 export const MAX_TOOL_NAME = 128;
@@ -37,7 +38,7 @@ export const MAX_OBSERVED_TOOLS = 200;
 export const MAX_OBSERVED_REPORT = 100;
 export const TOOL_EFFECTS = Object.freeze(["read", "write", "destructive"]);
 export const TOOL_PROVIDERS = Object.freeze(["app"]);
-/** Reserved: Nathan's own identity tools (people, groups) offered next to the application's. Not built yet. */
+/** Reserved for Nathan's own member tools, and only permitted when Studio manages a mounted site. */
 export const RESERVED_TOOL_PROVIDERS = Object.freeze(["nathan"]);
 export const TOOL_SOURCES = Object.freeze(["studio", "manifest"]);
 /** The gate's check-in is stored at most this often per server, never per request. */
@@ -54,7 +55,7 @@ const MANIFEST_FIELDS = ["title", "description", "effect", "provider", "scopes",
 
 /** @typedef {import("./rbac-store.mjs").Statement} Statement */
 /**
- * @typedef {{ name: string, title: string, description: string, effect: "read"|"write"|"destructive", provider: "app",
+ * @typedef {{ name: string, title: string, description: string, effect: "read"|"write"|"destructive", provider: "app"|"nathan",
  *   scopes: string[], enabled: boolean }} Tool
  * @typedef {Tool & { source: "studio"|"manifest", createdAt?: number, updatedAt?: number }} StoredTool
  * @typedef {{ name: string, title: string, description: string, effect: "read"|"write"|"destructive", scopes: string[], enabled?: boolean }} ManifestTool
@@ -104,19 +105,22 @@ function requiredScopes(value, name, known, keep) {
  * Validates one tool record. Every required scope must be a scope of the server's catalog now; a
  * scope the stored tool already requires may stay after it left the catalog (`keep`), where it
  * keeps the tool blocked.
- * @param {any} input @param {Iterable<string>} catalogScopes @param {{ keep?: Iterable<string> }} [options]
+ * @param {any} input @param {Iterable<string>} catalogScopes @param {{ keep?: Iterable<string>, site?: boolean }} [options]
  * @returns {Tool}
  */
-export function validateTool(input, catalogScopes, { keep = [] } = {}) {
+export function validateTool(input, catalogScopes, { keep = [], site = false } = {}) {
   if (!plain(input)) throw Error("Invalid tool");
   for (const key of Object.keys(input)) if (!TOOL_FIELDS.includes(key)) throw Error("Invalid tool: unsupported field " + String(key).slice(0, 40));
   if (!isToolName(input.name)) throw Error("Invalid tool name: use 1-" + MAX_TOOL_NAME + " letters, digits, _ - or .");
-  const effect = input.effect ?? "read";
+  const member = site ? memberTool(input.name) : null;
+  const effect = input.effect ?? member?.effect ?? "read";
   if (!TOOL_EFFECTS.includes(effect)) throw Error("Invalid effect: use read, write or destructive");
-  const provider = input.provider ?? "app";
-  if (RESERVED_TOOL_PROVIDERS.includes(provider))
-    throw Error("Invalid provider: " + provider + " is reserved for Nathan's own identity tools, which are not available yet");
-  if (!TOOL_PROVIDERS.includes(provider)) throw Error("Invalid provider: use app");
+  const provider = input.provider ?? (member ? "nathan" : "app");
+  if (provider === "nathan" && !member)
+    throw Error("Invalid provider: nathan is reserved for Nathan's own identity tools on a mounted site");
+  if (member && (provider !== "nathan" || effect !== member.effect))
+    throw Error("Invalid tool: use the provider and effect of this Nathan member tool");
+  if (provider !== "app" && provider !== "nathan") throw Error("Invalid provider: use app");
   if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw Error("Invalid enabled flag for tool " + input.name);
   return {
     name: input.name,
@@ -159,11 +163,12 @@ export function toolState(tool, catalogScopes) {
   const known = asSet(catalogScopes);
   const scopes = Array.isArray(tool?.scopes) ? tool.scopes : [];
   const missingScopes = scopes.filter(s => !known.has(s));
+  const knownProvider = tool.provider === "app" || (tool.provider === "nathan" && Boolean(memberTool(tool.name)));
   const state = tool?.enabled !== true ? "off" : !scopes.length ? "unmapped" : missingScopes.length ? "missing_scope"
-    : !TOOL_PROVIDERS.includes(/** @type {any} */ (tool.provider)) || !isToolName(tool.name) ? "unavailable" : "ok";
+    : !knownProvider || !isToolName(tool.name) ? "unavailable" : "ok";
   // Callable needs every condition, not only the first one reported.
   const callable = tool?.enabled === true && scopes.length > 0 && !missingScopes.length &&
-    TOOL_PROVIDERS.includes(/** @type {any} */ (tool.provider)) && isToolName(tool.name);
+    knownProvider && isToolName(tool.name);
   return { state, callable, missingScopes };
 }
 
@@ -329,6 +334,8 @@ export function planToolSync(current, manifest, catalogScopes, { prune = false, 
       else differences.push({ name: tool.name, field: "scopes", catalog: tool.scopes, manifest: want.scopes,
         reason: "the catalog requires " + extra.join(", ") + "; a required scope is removed only with --remove-scopes" });
     }
+    if (scopes.length > MAX_TOOL_SCOPES)
+      throw Error("Too many required scopes for tool " + tool.name + ": at most " + MAX_TOOL_SCOPES);
     let enabled = tool.enabled;
     if (want.enabled === false && tool.enabled)
       differences.push({ name: tool.name, field: "enabled", catalog: true, manifest: false, reason: "switched on in Identity Studio; the manifest's switch applies only when a tool is created" });
@@ -362,6 +369,13 @@ export const toolRelaxConfirmation = identifier => "CONFIRM RELAX MCP TOOLS " + 
 /** Canonical stored form of a tool's required scopes. @param {string[]} scopes */
 export const storedScopes = scopes => JSON.stringify(sorted(new Set(scopes)));
 
+/** Fail the whole atomic mutation when its guarded operation no longer matches the catalog. */
+export const requireToolChange = () => ({
+  sql: "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+    "SELECT lower(hex(randomblob(16))),'system','mcp_tool_conflict','-',NULL WHERE changes()<>1",
+  params: []
+});
+
 /**
  * Statements of a planned import, ending with its audit row. Each one changes a tool only while
  * the import still owns it and (for updates) its scopes are the ones the plan was made against, so
@@ -374,7 +388,8 @@ export function toolSyncStatements(identifier, ops, current, actor) {
   /** @type {Statement[]} */
   const statements = [];
   const counts = { created: 0, updated: 0, deleted: 0 };
-  for (const op of ops) {
+  const ordered = [...ops.filter(op => op.op === "tool.delete"), ...ops.filter(op => op.op !== "tool.delete")];
+  for (const op of ordered) {
     if (op.op === "tool.create") {
       counts.created++;
       statements.push({
@@ -397,6 +412,7 @@ export function toolSyncStatements(identifier, ops, current, actor) {
       counts.deleted++;
       statements.push({ sql: "DELETE FROM nathan_mcp_tools WHERE resource=? AND name=? AND source='manifest'", params: [identifier, op.name] });
     } else throw Error("Unknown MCP tool sync operation");
+    statements.push(requireToolChange());
   }
   statements.push(auditStatement(actor, "mcp_tools_sync",
     identifier + " created=" + counts.created + " updated=" + counts.updated + " deleted=" + counts.deleted, "succeeded"));

@@ -427,6 +427,7 @@ test("hosts in a verified realm go through the realm flow; a realm client keeps 
     assert.match(refused.error.message, /domain-wide SSO flow/);
   }
   assert.equal((await t.api("/clients/logout", { clientId: "outside", endSession: true, postLogoutRedirectUris: ["https://shop.realm.test/bye"] })).status, 409);
+  assert.equal((await t.api("/clients/logout", { clientId: "outside", endSession: true, postLogoutRedirectUris: ["https://shop.realm.test./bye"] })).status, 409);
   // A realm host the client already has may stay while its other URIs change; a new realm host may not come in.
   assert.equal((await change("already", ["https://legacy.realm.test/cb", "https://legacy.realm.test/cb2"])).status, 200);
   assert.equal((await change("already", ["https://legacy.realm.test/cb", "https://other.realm.test/cb"])).status, 409);
@@ -452,6 +453,16 @@ test("hosts in a verified realm go through the realm flow; a realm client keeps 
   // A realm that is configured but no longer verified refuses the change instead of skipping the check.
   t.run("PRAGMA foreign_keys=OFF"); t.run("DELETE FROM nathan_domain_realms"); t.run("PRAGMA foreign_keys=ON");
   assert.match((await change("outside", ["https://outside.example.test/cb2"])).error.message, /realm configuration/);
+});
+
+test("a pairwise client can change its callback path and preserves its subject sector", async () => {
+  const t = await setup();
+  await t.client("pairwise", { redirectUris: ["https://same.example.test/callback"] });
+  t.run('UPDATE "oauthClient" SET "subjectType"=? WHERE "clientId"=?', "pairwise", "pairwise");
+  const change = redirectUris => t.api("/clients/redirects", { clientId: "pairwise", redirectUris, confirm: "CONFIRM REDIRECTS pairwise" });
+  assert.equal((await change(["https://changed.example.test/callback"])).status, 409);
+  assert.equal((await change(["https://same.example.test/callback", "https://changed.example.test/callback"])).status, 409);
+  assert.equal((await change(["https://same.example.test/new-callback"])).status, 200);
 });
 
 test("a redirect change that races another one is refused and rolls back", async () => {
@@ -548,6 +559,22 @@ test("a client with a secret and no stored auth method is confidential: it rotat
   const rotated = await t.api("/clients/rotate", { clientId: "legacy", confirm: "CONFIRM ROTATE legacy" });
   assert.equal(rotated.status, 200, rotated.text);
   assert.equal(t.row("legacy").clientSecret, await hashClientSecret(rotated.data.client_secret));
+});
+
+test("a concurrent secret rotation returns success to the request that updated the checked secret", async () => {
+  const t = await setup();
+  await t.client("web");
+  const previous = t.row("web").clientSecret;
+  const original = t.env.DB.batch.bind(t.env.DB);
+  t.env.DB.batch = async statements => {
+    t.env.DB.batch = original;
+    t.run('UPDATE "oauthClient" SET "clientSecret"=? WHERE "clientId"=?', "another-rotation", "web");
+    return original(statements);
+  };
+  const result = await t.api("/clients/rotate", { clientId: "web", confirm: "CONFIRM ROTATE web" });
+  assert.equal(result.status, 409);
+  assert.notEqual(t.row("web").clientSecret, previous);
+  assert.equal(t.row("web").clientSecret, "another-rotation");
 });
 
 test("a client that lost its secret between the check and the write is not given one", async () => {
@@ -869,12 +896,13 @@ test("Studio registers an admin MCP client: public, PKCE, exact redirects, linke
   assert.deepEqual(t.rows('SELECT "resourceId" FROM "oauthClientResource" WHERE "clientId"=\'created-1\''), [{ resourceId: ISSUER + "/mcp" }]);
   assert.deepEqual(t.audit("admin_mcp_client_register").map(r => r.outcome), ["attempted", "succeeded_disabled"]);
 
-  // It has no MCP registration, so the MCP tools cannot change it, and MCP can never enable it.
+  // It has no MCP registration. Enabling it still requires a person's passkey approval.
   const principal = { actor: ADMIN.id, scopes: ["nathan:admin"], sessionId: "s-admin" };
   assert.equal(t.rows("SELECT 1 FROM nathan_mcp_client_registrations").length, 0);
   await assert.rejects(updateRedirects(t.env, principal, { clientId: "created-1", redirectUris: ["https://attacker.example/cb"] }), /Identity Studio/);
   await assert.rejects(deleteClient(t.env, principal, { clientId: "created-1" }), /Identity Studio/);
-  await assert.rejects(setOAuthClientDisabledWithMcp(t.env, "created-1", false, ADMIN.id), /Identity Studio/);
+  const approval = await setOAuthClientDisabledWithMcp(t.env, "created-1", false, ADMIN.id);
+  assert.equal(approval.approvalRequired, true);
   assert.equal(t.row("created-1").disabled, 1);
 
   // Listed with the built-in client, which appears once its row exists.

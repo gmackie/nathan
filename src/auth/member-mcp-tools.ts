@@ -18,7 +18,7 @@
  *   non-administrator, so ownership, the self-admission rule, frozen groups, SCIM-mapped groups and
  *   the service's own audit rows (refusals included) apply unchanged.
  * - Writes need what the /groups page needs: a passkey verification within the last 15 minutes
- *   (recentPasskeyOnLiveSession, over all of the caller's live sessions) and, as for the
+ *   on the session that authorized the MCP connection and, as for the
  *   administrator group tools, an exact confirmation.
  * - Arguments are checked against the tool's advertised input schema, and every result against its
  *   output schema (closed objects, bounded strings and arrays) before it is returned.
@@ -42,8 +42,8 @@ export { MEMBER_LIMITS, MEMBER_READ_TOOLS, MEMBER_SCOPES, MEMBER_TOOLS, MEMBER_W
 
 /**
  * Who is calling. `sessionId` is the session the caller's authorization is bound to, when the
- * transport knows it (an access token's `sid`): it must then be the caller's own live session and
- * not an App Review session. It does not have to be the session a passkey was verified on.
+ * transport knows it (an access token's `sid` or a mounted-site consent): it must be the caller's
+ * own live session and carry any passkey verification required for the operation.
  */
 export type MemberCaller = { userId: string; sessionId?: string };
 
@@ -118,19 +118,10 @@ async function activeCaller(env: AuthEnv, caller: MemberCaller): Promise<string>
 export type PasskeyAssurance = { verified: boolean; verifiedAt: number | null; expiresAt: number | null };
 
 /**
- * The /groups page's step-up, for a caller who is not in a browser: has this person verified a
- * passkey within the last 15 minutes on one of their live sessions? The evidence is the row the page
- * checks (nathan_admin_assurance, written when a passkey assertion is verified); the session it is
- * on must still exist, belong to the user, be unexpired and not be an App Review session.
- *
- * All of the person's live sessions count, because Nathan's passkey verification issues a new
- * session and records the evidence on that one: the session an access token was issued under is
- * normally an older one, so tying the check to it would refuse every write. With `sessionId` only
- * that session counts, which is what the page itself does for the browser's own session.
- *
- * The member write tools call this themselves, without `sessionId`. The transport may also call it,
- * for example to tell the person to confirm in Nathan before a write is attempted. It checks nothing
- * about the account; executeMemberTool does that first.
+ * Check the passkey evidence used by the /groups page. The session must be live, belong to the
+ * user, and be eligible for regular sign-in. For an MCP authorization, the transport supplies the
+ * session bound to the connection. A passkey sign-in creates a new session, so a stale connection
+ * needs to be authorized again.
  */
 export async function recentPasskeyOnLiveSession(env: AuthEnv, userId: string, sessionId?: string): Promise<PasskeyAssurance> {
   const none = { verified: false, verifiedAt: null, expiresAt: null };
@@ -292,11 +283,11 @@ async function myGroup(env: AuthEnv, userId: string, args: Record<string, any>):
  * SCIM-mapped and frozen groups) and audits it. A caller who is not an owner is passed to the service
  * too, so the refusal is the page's ("Unknown group") and is audited like the page's.
  */
-async function changeMember(env: AuthEnv, userId: string, name: string, args: Record<string, any>): Promise<Json> {
+async function changeMember(env: AuthEnv, userId: string, name: string, args: Record<string, any>, sessionId?: string): Promise<Json> {
   const add = name === "nathan_my_group_add_member";
-  const assurance = await recentPasskeyOnLiveSession(env, userId);
+  const assurance = await recentPasskeyOnLiveSession(env, userId, sessionId);
   if (!assurance.verified) throw refuse("step_up_required",
-    "Confirm it's you with your passkey in Nathan (open the /groups page in a browser), then try again. A confirmation lasts 15 minutes.", 403);
+    "Sign in with your passkey and authorize this MCP connection again. The verification lasts 15 minutes.", 403);
   if (args.confirm !== memberRequiredConfirm(name, args)) throw refuse("confirmation_required", "Explicit confirmation string does not match the requested change");
   const actor = member(userId);
   const role = await ownerRole(env, args.group, userId);
@@ -367,7 +358,7 @@ export async function executeMemberTool(env: AuthEnv, caller: MemberCaller, name
   try {
     const input = checkedArguments(tool, args);
     if (write) target = tool.name + ":" + input.group;
-    result = write ? await changeMember(env, userId, tool.name, input) : await READS[tool.name](env, userId, input);
+    result = write ? await changeMember(env, userId, tool.name, input, caller.sessionId) : await READS[tool.name](env, userId, input);
   } catch (error) {
     if (write) await audit(env, userId, "member_mcp_write", target, "rejected").catch(() => {});
     throw refusalOf(error);

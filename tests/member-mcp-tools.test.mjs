@@ -446,7 +446,7 @@ const REMOVE = (group, email, extra = {}) => ({ group, email, confirm: "CONFIRM 
 test("the passkey requirement: no recent verification on a live session, no write", async () => {
   const t = await setup();
   const args = ADD("team", "eng3@example.test");
-  const stepUp = "Confirm it's you with your passkey in Nathan (open the /groups page in a browser), then try again. A confirmation lasts 15 minutes.";
+  const stepUp = "Sign in with your passkey and authorize this MCP connection again. The verification lasts 15 minutes.";
   // No session at all; a session without a verification; one that is too old; one on an expired session; someone else's.
   await refused(call(t, "vp", "nathan_my_group_add_member", args), "step_up_required", stepUp);
   const plain = t.session("vp");
@@ -480,16 +480,16 @@ test("the passkey requirement: no recent verification on a live session, no writ
   for (const sessionId of [plain, old, dead, foreign, review, "missing", ""]) assert.equal((await recentPasskeyOnLiveSession(t.env, "vp", sessionId)).verified, false, String(sessionId));
   assert.equal((await recentPasskeyOnLiveSession(t.env, "eng2", good)).verified, false);
   assert.deepEqual(t.members("team").map(m => m.user_id), ["eng2"]);
-  // A passkey verification issues a new session, so the evidence is normally on a different session from the
-  // one the caller's authorization names. That named session must be live; it need not carry the evidence.
+  // The authorization has to name the verified session itself.
   await refused(call(t, { userId: "vp", sessionId: dead }, "nathan_my_group_add_member", args), "account_unavailable");
-  assert.equal((await call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_add_member", args)).changed, true);
+  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_add_member", args), "step_up_required");
+  assert.equal((await call(t, { userId: "vp", sessionId: good }, "nathan_my_group_add_member", args)).changed, true);
   // When that evidence ages out, or its session ends, writes stop again.
   t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch()-901 WHERE session_id=?", good);
-  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "step_up_required");
+  await refused(call(t, { userId: "vp", sessionId: good }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "step_up_required");
   t.run("UPDATE nathan_admin_assurance SET verified_at=unixepoch() WHERE session_id=?", good);
   t.run('DELETE FROM "session" WHERE "id"=?', good);
-  await refused(call(t, { userId: "vp", sessionId: plain }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "step_up_required");
+  await refused(call(t, { userId: "vp", sessionId: good }, "nathan_my_group_remove_member", REMOVE("team", "eng3@example.test")), "account_unavailable");
   assert.deepEqual(t.members("team").map(m => m.user_id), ["eng2", "eng3"]);
   // Reads never need it.
   assert.equal((await call(t, "eng1", "nathan_my_group", { group: "team" })).members.total, 2);

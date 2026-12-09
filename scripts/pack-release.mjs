@@ -15,7 +15,8 @@ const out=join(root,"installer/public/release");
 const compiled=join(root,".nathan/build-auth");
 const config=JSON.parse(stripJsonc(await readFile("wrangler.auth.jsonc","utf8")));
 const version=JSON.parse(await readFile("package.json","utf8")).version;
-const run=spawnSync("npm",["run","build:auth"],
+// The sealed installer asset must meet the per-module byte limit.
+const run=spawnSync("npm",["run","build:auth","--","--minify"],
   {stdio:"inherit"});
 if(run.status!==0)throw Error("Worker dry-run build failed");
 async function walk(path){

@@ -506,13 +506,14 @@ test("an admin MCP client registered in Studio is public, PKCE, disabled until S
   const stored = await row(id);
   assert.deepEqual({ disabled: stored.disabled, method: stored.tokenEndpointAuthMethod, secret: stored.clientSecret, pkce: stored.requirePKCE, skip: stored.skipConsent ?? 0, type: stored.applicationType },
     { disabled: 1, method: "none", secret: null, pkce: 1, skip: 0, type: "native" });
-  assert.deepEqual((await db.prepare('SELECT "resourceId" FROM "oauthClientResource" WHERE "clientId"=?').bind(id).all()).results, [{ resourceId: ORIGIN + "/mcp" }]);
+  assert.deepEqual((await db.prepare('SELECT "resourceId" FROM "oauthClientResource" WHERE "clientId"=? ORDER BY "resourceId"').bind(id).all()).results,
+    [{ resourceId: ORIGIN + "/admin/mcp" }, { resourceId: ORIGIN + "/mcp" }]);
   assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_mcp_client_registrations WHERE client_id=?").bind(id).first()).n, 0);
 
-  // Disabled: no token. MCP cannot enable it; Studio can.
+  // Disabled: no token. MCP may request a person's passkey approval.
   await assert.rejects(nathanUserToken(worker, { issuer: ISSUER, cookie: admin.cookie, clientId: id, redirectUri: redirect, scope: "openid nathan:read", resource: ORIGIN + "/mcp" }));
   const viaMcp = await mcpCall("nathan_client_set_disabled", { clientId: id, disabled: false, confirm: "CONFIRM ENABLE " + id });
-  assert.ok(viaMcp.isError);
+  assert.equal(viaMcp.value?.approvalRequired, true);
   assert.equal((await row(id)).disabled, 1);
   assert.equal((await post("/clients/status", { clientId: id, disabled: false })).status, 200);
 

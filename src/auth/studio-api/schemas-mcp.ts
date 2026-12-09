@@ -8,7 +8,7 @@ import { z } from "zod";
 import { emailAddress, mcpScopeCatalog } from "./schemas";
 
 const text = (max: number) => z.string().max(max);
-const confirm = text(600);
+const confirm = text(800);
 /** An HTTPS resource identifier (the MCP endpoint URL); the service checks the audience rules. */
 const identifier = z.string().min(1).max(2048);
 const scopeName = text(200);
@@ -44,7 +44,7 @@ export const mcpScopeInput = z.discriminatedUnion("op", [
 
 const toolFields = {
   title: text(80).optional(), description: text(500).optional(), effect: z.enum(["read", "write", "destructive"]).optional(),
-  /** `nathan` is reserved and refused by the service; the schema names it so the refusal is the service's. */
+  /** The service restricts `nathan` to known member tools on a mounted site. */
   provider: z.enum(["app", "nathan"]).optional(),
   scopes: z.array(scopeName).max(20).optional(), enabled: z.boolean().optional()
 };

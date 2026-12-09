@@ -35,6 +35,8 @@ export const AUDIT_PAGE = { default: 50, max: 200 } as const;
 /** Rows in one export. */
 export const AUDIT_EXPORT = { default: 1000, max: 5000 } as const;
 export const AUDIT_RECORD_KINDS = ["user", "connection", "record"] as const;
+/** A registered MCP endpoint can use all 512 characters. */
+export const AUDIT_RECORD_ID_MAX = 512;
 
 const filter = (max: number) => z.string().max(max).optional();
 /** `target` is a case-sensitive prefix. `from` and `to` are Unix seconds or ISO 8601, both inclusive. */
@@ -46,7 +48,7 @@ const queryLimit = z.string().regex(/^\d{1,3}$/).refine(value => Number(value) >
 const cursor = z.string().regex(/^\d{1,11}\.\d{1,15}\.\d{1,15}$/).optional();
 
 export const auditSearchQuery = z.looseObject({ ...auditFilter, from: queryTime, to: queryTime, limit: queryLimit, cursor });
-export const auditRecordQuery = z.looseObject({ id: z.string().min(1).max(256), kind: z.enum(AUDIT_RECORD_KINDS).optional(), limit: queryLimit, cursor });
+export const auditRecordQuery = z.looseObject({ id: z.string().min(1).max(AUDIT_RECORD_ID_MAX), kind: z.enum(AUDIT_RECORD_KINDS).optional(), limit: queryLimit, cursor });
 const bodyTime = z.union([z.string().max(40), z.number().int().nonnegative()]).optional();
 export const auditExportInput = z.looseObject({
   format: z.enum(["csv", "json"]), ...auditFilter, from: bodyTime, to: bodyTime,

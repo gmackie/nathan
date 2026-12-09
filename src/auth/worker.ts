@@ -39,13 +39,13 @@ export { NathanAppAuth } from "./app-auth";
 export {NathanScimDirectory} from "./scim/directory";
 export { NathanAppProvisioner } from "./app-provisioning";
 import { studioPage } from "../ui/pages/studio/StudioPage.tsx";
-import { directoryPageSize, usersPage, type OpenInvite } from "../ui/pages/users/UsersPage";
 import { signInPage, consentPage, hostedAppearance } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
 import { loadVerifiedRealm, listRealmClients,registerRealmClient,registerRealmClientsBatch } from "./domain-realm";
 import { browserOrigin, managementEmail, mayUseAdminSurface, type AuthEnv, type ParentProof } from "./env";
 import { scopedApplication, outOfScope, type BindingProps } from "./app-binding";
 import { handleMcp, protectedResourceMetadata } from "./mcp";
+import { ADMIN_MCP_PATH, MCP_METADATA_PATH, MCP_PATH, nathanMcpResources, siteMcpEnabled } from "./mcp-endpoints";
 import { mcpServerCardResponse } from "./mcp-extras";
 import { pickupHandoff } from "./mcp-clients";
 import { ensureNathanMcpClient, firstPartyMcpClientEnabled, NATHAN_MCP_CLIENT_ID, AGENT_CALLBACK_PATH } from "./first-party-mcp-client";
@@ -106,12 +106,14 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (uiAsset) return uiAsset;
   // The hosted installer uploads inactive code before it creates a public route.
   if (env.NATHAN_INSTALL_ACTIVE === "false") return reject(503, "Installation not active");
-  if (url.pathname === "/mcp/server-card") {
+  if (url.pathname === MCP_PATH + "/server-card" || url.pathname === ADMIN_MCP_PATH + "/server-card") {
     if (!mayUseAdminSurface(env)) return reject(404, "MCP discovery unavailable");
-    return mcpServerCardResponse(request, env.NATHAN_ISSUER);
+    const endpoint = siteMcpEnabled(env) || url.pathname.startsWith(ADMIN_MCP_PATH) ? ADMIN_MCP_PATH : MCP_PATH;
+    return mcpServerCardResponse(request, env.NATHAN_ISSUER, endpoint);
   }
-  if (url.pathname === "/.well-known/oauth-protected-resource" ||
-      url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+  if (url.pathname === MCP_METADATA_PATH + ADMIN_MCP_PATH) return protectedResourceMetadata(env, ADMIN_MCP_PATH);
+  if (url.pathname === MCP_METADATA_PATH || url.pathname === MCP_METADATA_PATH + MCP_PATH) {
+    if (siteMcpEnabled(env)) return reject(404, "Site MCP metadata is served by the mounted application");
     return protectedResourceMetadata(env);
   }
   if(url.pathname.startsWith("/scim/v2/"))return handleScim(request,env);
@@ -127,7 +129,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === managementPasswordPath) return managementPassword(request,env,auth);
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
-  if (url.pathname === "/mcp") return handleMcp(request,env,auth);
+  if (url.pathname === MCP_PATH || url.pathname === ADMIN_MCP_PATH) return handleMcp(request,env,auth);
   // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
   if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
   // NATH-68: a person approves, with a fresh passkey, enabling a client an agent asked for (./client-approval.ts).
@@ -205,10 +207,13 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const { secret } = await auth.$context;
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
     const clientId = url.searchParams.get("client_id") ?? "Application";
-    return consentPage(Boolean(verified), clientId, url.searchParams.get("scope") ?? "",
+    const scope = url.searchParams.get("scope") ?? "";
+    const administratorAccess = scope.split(/\s+/).some(value => value === "nathan:read" || value === "nathan:admin");
+    return consentPage(Boolean(verified), clientId, scope,
       { issuer: issuer.host, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.
-        ...(clientId === NATHAN_MCP_CLIENT_ID ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
+        ...(verified && clientId === NATHAN_MCP_CLIENT_ID && administratorAccess
+          ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
   // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.
   if (url.pathname.startsWith("/people/api/")) {
@@ -299,14 +304,10 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if (!await mayAdminister(env,session!.user.id,session!.session.id)) return Response.redirect(issuer.origin+"/security?setup=admin",302);
     if (url.pathname === "/studio/users") {
       const query = (url.searchParams.get("q") ?? "").trim();
-      const page = url.searchParams.get("page") ?? "1";
-      if (query.length > 254 || !/^[1-9]\d{0,5}$/.test(page)) return reject(400,"Invalid directory search");
-      const [users, invites] = await Promise.all([
-        listUsers(env,query,(Number(page)-1)*directoryPageSize,directoryPageSize+1),
-        env.DB.prepare("SELECT id,email,expires_at AS expiresAt FROM nathan_invitations WHERE uses=0 AND revoked_at IS NULL " +
-          "AND expires_at>unixepoch() AND instr(lower(email),lower(?))>0 ORDER BY created_at DESC,id LIMIT 51").bind(query).all<OpenInvite>()
-      ]);
-      return usersPage(users,invites.results,session!.user.id,query,Number(page),env.NATHAN_APP_ID === "classcheck");
+      if (query.length > 254) return reject(400, "Invalid directory search");
+      const destination = new URL("/studio#/people/directory", issuer);
+      if (query) destination.searchParams.set("q", query);
+      return Response.redirect(destination.href, 302);
     }
     return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin, {
       fleet: isFleetOperator(env, session!.user.email), fleetChild: await showChildConsent(env, session!.user),
@@ -941,9 +942,8 @@ async function adminMcpAuthorization(request: Request, url: URL, env: AuthEnv): 
   if (!named.length) return null;
   // Better Auth reads one client_id; more than a few, or an oversized one, is not a real request.
   if (named.length > 5 || named.some(id => id.length > 200)) return "invalid";
-  const resource = new URL(env.NATHAN_ISSUER).origin + "/mcp";
-  const linked = await env.DB.prepare('SELECT DISTINCT "clientId" AS id FROM "oauthClientResource" WHERE "resourceId"=? AND "clientId" IN (' +
-    named.map(() => "?").join(",") + ")").bind(resource, ...named).all<{ id: string }>();
+  const linked = await env.DB.prepare('SELECT DISTINCT "clientId" AS id FROM "oauthClientResource" WHERE "resourceId" IN (?,?) AND "clientId" IN (' +
+    named.map(() => "?").join(",") + ")").bind(...nathanMcpResources(env), ...named).all<{ id: string }>();
   const found = new Set((linked.results ?? []).map(r => r.id));
   if (named.includes(NATHAN_MCP_CLIENT_ID)) found.add(NATHAN_MCP_CLIENT_ID);
   return found.size ? [...found] : null;

@@ -208,6 +208,8 @@ The child owner opens **Parent connection**, pastes the one-time JSON from the p
 
 `POST /clients` accepts `startDisabled: true`. Nathan reserves the registration before the Better Auth insert, and a trigger (migration 0037) disables the new client in the same statement. The response returns the one-time secret only after it confirms that the client is disabled and linked to the reservation. Otherwise it disables the client, withholds the secret and returns 409. The audit outcome is `succeeded_disabled`. Studio checks **Start disabled** by default. Enable the client with `POST /clients/status` once the application is configured. Apps that sign in through their own child follow [app-signin-gmacko.md](app-signin-gmacko.md).
 
+The Applications API tab sends `startDisabled: true` for `POST /tokens` with `op: "machine.create"`. The trigger in migration 0056 recognizes the empty redirect list for client credentials. Enable the machine or agent client explicitly after configuring it. Calls that omit the flag keep their previous behavior.
+
 ### Client lifecycle
 
 Schemas for this section and the next are in `src/auth/studio-api/schemas-applications.ts`. The service is `src/auth/client-lifecycle.ts`, which the admin MCP client tools use as well ([mcp.md](mcp.md#registering-app-clients-nath-57)). The MCP tools keep their narrower rules: clients registered over MCP only, the live-client lockdown and sealed secret delivery.

@@ -21,7 +21,7 @@
  */
 import type { AuthEnv } from "./env";
 import { audit } from "./admin-service";
-import { AUDIT_PAGE, AUDIT_EXPORT, AUDIT_RECORD_KINDS } from "./studio-api/schemas-account";
+import { AUDIT_PAGE, AUDIT_EXPORT, AUDIT_RECORD_ID_MAX, AUDIT_RECORD_KINDS } from "./studio-api/schemas-account";
 
 export { AUDIT_PAGE, AUDIT_EXPORT };
 /** Distinct values returned per facet; more than this sets `truncated`. */
@@ -240,7 +240,7 @@ export type RecordKind = typeof AUDIT_RECORD_KINDS[number];
  * `relation` says why a row matched: "target", "actor" or "both".
  */
 export async function recordActivity(env: AuthEnv, input: any) {
-  const id = text(input?.id, "record id", 256);
+  const id = text(input?.id, "record id", AUDIT_RECORD_ID_MAX);
   if (id === undefined) throw invalid("Invalid record id");
   const kind: RecordKind = input?.kind === undefined || input?.kind === "" ? "record" : input.kind;
   if (!AUDIT_RECORD_KINDS.includes(kind)) throw invalid("Invalid record kind");

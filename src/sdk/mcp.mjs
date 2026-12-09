@@ -353,11 +353,16 @@ export function nathanMcp(env, options) {
     const key = await digest(token);
     const hit = cache.get(key);
     if (hit && hit.until > Date.now()) return makeUser(hit.status);
+    const started = Date.now();
     let status;
-    try { status = await check(token, checkIn === true); }
+    try {
+      status = await check(token, checkIn === true);
+      if (status?.active && Date.now() - started >= MAX_CACHE_SECONDS * 1000)
+        throw Error("The MCP grant check is stale");
+    }
     catch { return new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 503, headers: { ...headers, "Retry-After": "5" } }); }
-    const until = Date.now() + Math.min(cacheSeconds * 1000, Math.max(0, ((status?.exp ?? 0) * 1000) - Date.now()));
-    if (cacheSeconds > 0) {
+    const until = Math.min(started + cacheSeconds * 1000, (status?.exp ?? 0) * 1000);
+    if (until > Date.now()) {
       if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(/** @type {string} */ (cache.keys().next().value));
       cache.set(key, { until, status });
     }
@@ -436,6 +441,13 @@ export function nathanMcp(env, options) {
     return rpcResponse(withheldError(id), 502);
   }
 
+  function filteredHeaders(response) {
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "private, no-store");
+    for (const name of ["Content-Length", "ETag", "Last-Modified", "Digest", "Content-Digest", "Repr-Digest", "Content-MD5"]) headers.delete(name);
+    return headers;
+  }
+
   /**
    * An event-stream response to a tools/list request. Enforced: every event is read, tool lists are
    * filtered and the event is written again; an event that is not JSON or is too large ends the
@@ -453,6 +465,7 @@ export function nathanMcp(env, options) {
     };
     /** @param {string} raw @returns {string|null} the event to write, or null when it cannot be vetted */
     const vet = raw => {
+      if (raw.length > MAX_LIST_BYTES || encoder.encode(raw).byteLength > MAX_LIST_BYTES) return null;
       const event = eventData(raw);
       if (!event.hasData || !event.data.trim()) return raw;
       let parsed;
@@ -489,8 +502,7 @@ export function nathanMcp(env, options) {
         catch { if (enforced) withhold(controller); }
       }
     });
-    const responseHeaders = new Headers(response.headers);
-    if (enforced) responseHeaders.delete("Content-Length");
+    const responseHeaders = enforced ? filteredHeaders(response) : response.headers;
     return new Response(/** @type {ReadableStream<Uint8Array>} */ (response.body).pipeThrough(through),
       { status: response.status, statusText: response.statusText, headers: responseHeaders });
   }
@@ -526,8 +538,7 @@ export function nathanMcp(env, options) {
     catch { return rpcResponse(withheldError(id), 502); }
     toolNamesIn(parsed, sawServed);
     const changed = filterToolLists(parsed, allowed);
-    const responseHeaders = new Headers(response.headers);
-    responseHeaders.delete("Content-Length");
+    const responseHeaders = filteredHeaders(response);
     return new Response(changed ? JSON.stringify(parsed) : bytes, { status: response.status, statusText: response.statusText, headers: responseHeaders });
   }
 
@@ -537,11 +548,18 @@ export function nathanMcp(env, options) {
    */
   async function gated(request, user, handler) {
     const rules = gateRules.get(user) ?? { enforced: true, allowed: new Set(), needScopes: {} };
-    // A request without a body carries no JSON-RPC message (GET streams, DELETE): inspect() skips it.
+    // A request without a body carries no JSON-RPC call. A GET can still resume a tool listing.
     // Any request with one is inspected, whatever its method.
     const inspected = await inspect(request, rules.enforced);
     if ("refuse" in inspected) return inspected.refuse;
-    if ("skip" in inspected) return handler(user);
+    if ("skip" in inspected) {
+      const response = await handler(user);
+      const sameEndpoint = new URL(request.url).pathname === resourceUrl.pathname;
+      const stream = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() === "text/event-stream";
+      return rules.enforced && sameEndpoint && request.method === "GET" && stream
+        ? listResponse(response, true, rules.allowed, null)
+        : response;
+    }
     const { messages, batch } = inspected;
     if (rules.enforced) {
       const denied = [];

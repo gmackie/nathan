@@ -88,6 +88,22 @@ async function setup(t) {
 }
 const tools = (path, body) => ["/mcp/servers/tools", { identifier: R, ...body }];
 
+test("the mounted site's member write scope remains explicit in stored and draft catalogs", async t => {
+  const s = await setup(t);
+  s.env.NATHAN_MCP_SITE_ENABLED = "true";
+  const identifier = ORIGIN + "/mcp";
+  s.run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES ('notes','groups:manage','Manage groups','code')");
+  const server = { op: "resource.register", identifier, app: "notes", name: "Notes", full: "notes:all" };
+  await s.refused("/mcp", { ...server, aliases: { "notes:basic": ["groups:manage"] } }, /sensitive/);
+  await s.ok("/mcp", server);
+  const query = "/mcp/servers/detail?identifier=" + encodeURIComponent(identifier);
+  assert.equal((await s.call(query)).json.data.scopes.find(s => s.scope === "groups:manage").sensitive, true);
+  await s.refused("/mcp/servers/scopes", { op: "scope.update", identifier, scope: "notes:read", requires: ["groups:manage"] }, /sensitive/);
+  await s.refused("/mcp/servers/consent-preview", { identifier, draft: { aliases: { "notes:basic": ["groups:manage"] } } }, /sensitive/);
+  await s.refused("/mcp/servers/scopes", { op: "scope.update", identifier, scope: "groups:manage", sensitive: false }, /must remain sensitive/);
+  assert.equal((await s.call(query)).json.data.scopes.find(s => s.scope === "groups:manage").sensitive, true);
+});
+
 test("the server list and detail carry what a page per server needs", async t => {
   const s = await setup(t);
   const list = (await s.call("/mcp/servers")).json.data;
@@ -331,6 +347,23 @@ test("the tool catalog is bounded, flags tools that cannot be called, and is aut
   for (let i = 0; i < MAX_TOOLS - 3; i++) s.run("INSERT INTO nathan_mcp_tools(resource,name,created_by) VALUES (?,?,'test')", R, "filler_" + i);
   await s.refused(...tools("", { op: "tool.create", name: "one_more" }), /Too many tools/);
   assert.equal((await s.detail()).tools.length, MAX_TOOLS);
+});
+
+test("a catalog edit preserves a concurrent tool switch-off and reports its conflict", async t => {
+  const s = await setup(t);
+  await s.ok(...tools("", { op: "tool.create", name: "notes_list", scopes: ["notes:read"] }));
+  const batch = s.env.DB.batch.bind(s.env.DB);
+  s.env.DB.batch = async statements => {
+    if (statements.some(statement => statement.sql.startsWith("UPDATE nathan_mcp_tools SET title"))) {
+      s.run("UPDATE nathan_mcp_tools SET enabled=0 WHERE resource=? AND name='notes_list'", R);
+    }
+    return batch(statements);
+  };
+  await s.refused(...tools("", { op: "tool.update", name: "notes_list", title: "Read notes" }), /reload the current catalog/);
+  const [tool] = (await s.detail()).tools;
+  assert.equal(tool.enabled, false);
+  assert.equal(tool.title, "");
+  assert.equal(s.audits("mcp_tool_update").at(-1).outcome, "failed");
 });
 
 test("deleting a scope never leaves a tool callable without it", async t => {

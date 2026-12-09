@@ -31,6 +31,7 @@ import { signInLabel } from "../shared/providers.mjs";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { signedOAuthQuery } from "./oauth-query.mjs";
 import type { AuthEnv } from "./env";
+import { nathanMcpResources } from "./mcp-endpoints";
 
 export interface HostedPageOptions {
   /** Issuer host for the fixed footer (for example id.example.com). */
@@ -68,8 +69,8 @@ export async function hostedAppearance(env: AuthEnv, search: string): Promise<Re
     if (clientId && /^[A-Za-z0-9._-]{1,200}$/.test(clientId)) {
       const row = await env.DB.prepare(
         'SELECT c."metadata" AS metadata FROM "oauthClient" c WHERE c."clientId"=?1 AND COALESCE(c."disabled",0)=0 ' +
-        'AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId"=?2) LIMIT 1'
-      ).bind(clientId, new URL(env.NATHAN_ISSUER).origin + "/mcp").first<{ metadata: string | null }>();
+        'AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId" IN (?2,?3)) LIMIT 1'
+      ).bind(clientId, ...nathanMcpResources(env)).first<{ metadata: string | null }>();
       const metadata = json(row?.metadata);
       if (metadata && typeof metadata === "object") app = (metadata as Record<string, unknown>).appearance;
     }
@@ -223,7 +224,9 @@ const OIDC_SCOPES: Readonly<Record<string, string>> = {
   openid: "Confirm who you are with your Nathan account",
   profile: "Your name and profile details",
   email: "Your email address and whether it is verified",
-  offline_access: "Keep access while you are away (refresh tokens)"
+  offline_access: "Keep access while you are away (refresh tokens)",
+  "nathan:member": "Read the employee directory and your groups",
+  "nathan:groups.manage": "Change membership in groups you own after verifying your passkey"
 };
 
 export function consentPage(verified: boolean, clientName: string, scope: string,

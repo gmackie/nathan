@@ -26,6 +26,10 @@ export interface AuthEnv {
   /** Dedicated application's ID, pinned separately in its service bindings. */
   NATHAN_APP_ID?: string;
   NATHAN_MCP_WRITE_ENABLED?: string;
+  /** Opt in to member tools on the issuer's registered-client MCP endpoint. */
+  NATHAN_MCP_BY_ROLE_ENABLED?: string;
+  /** Reserve the issuer's /mcp for a mounted application using the remote MCP grant service. */
+  NATHAN_MCP_SITE_ENABLED?: string;
   /** Opt-in Beta MCP extensions; absent or any value other than "true" leaves them disabled. */
   NATHAN_MCP_TASKS_ENABLED?: string;
   NATHAN_MCP_EVENTS_ENABLED?: string;

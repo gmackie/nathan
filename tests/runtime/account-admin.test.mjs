@@ -133,10 +133,11 @@ test("an ended session cannot refresh a token; the person's other session can", 
 
   const wrong = await api("/users/sessions/end", { userId: "u-alice", sessionId: phone.id, confirm: "CONFIRM END SESSION " + laptop.id });
   assert.equal(wrong.status, 409);
-  assert.equal((await refresh(phoneTokens.refresh_token)).status, 200, "a refused request ended nothing");
-  phoneTokens = await (await refresh((await one('SELECT 1')) && phoneTokens.refresh_token)).json().catch(() => phoneTokens);
-  const live = await one('SELECT "token" AS token FROM "oauthRefreshToken" WHERE "sessionId"=? AND "revoked" IS NULL ORDER BY "createdAt" DESC LIMIT 1', phone.id);
-  assert.ok(live, "the phone session has a live refresh token");
+  const stillActive = await refresh(phoneTokens.refresh_token);
+  assert.equal(stillActive.status, 200, "a refused request ended nothing");
+  phoneTokens = await stillActive.json();
+  const refreshIds = await all('SELECT "id" AS id FROM "oauthRefreshToken" WHERE "sessionId"=?', phone.id);
+  assert.ok(refreshIds.length >= 2, "the session has current and historical refresh rows");
 
   const deliveredBefore = logoutTokens.length;
   const ended = await api("/users/sessions/end", { userId: "u-alice", sessionId: phone.id, confirm: "CONFIRM END SESSION " + phone.id });
@@ -146,11 +147,8 @@ test("an ended session cannot refresh a token; the person's other session can", 
   assert.ok(result.refreshTokens >= 1);
 
   assert.equal(await sessionOf(phone.cookie), null, "the browser session is gone");
-  assert.equal(await one('SELECT count(*) AS n FROM "oauthRefreshToken" WHERE "userId"=\'u-alice\' AND "revoked" IS NULL AND "id" IN (SELECT "id" FROM "oauthRefreshToken" WHERE "sessionId"=?)', phone.id).then(r => r.n), 0);
-  const phoneRows = await all('SELECT "revoked" AS revoked FROM "oauthRefreshToken" WHERE "userId"=\'u-alice\' AND "token" IN (SELECT "token" FROM "oauthRefreshToken" WHERE "revoked" IS NOT NULL)');
-  assert.ok(phoneRows.length >= 1);
-  // Every refresh token the phone ever held is refused now.
-  for (const candidate of new Set([phoneTokens.refresh_token])) await refused(await refresh(candidate), "an ended session's refresh token");
+  for (const { id } of refreshIds) assert.equal(await one('SELECT "id" FROM "oauthRefreshToken" WHERE "id"=?', id), null);
+  await refused(await refresh(phoneTokens.refresh_token), "an ended session's refresh token");
   assert.equal((await userinfo(phoneTokens.access_token)).status, 401, "its access token is revoked too");
 
   assert.ok((await sessionOf(laptop.cookie))?.session, "the other session stays signed in");

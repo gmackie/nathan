@@ -15,14 +15,16 @@
  * tool-switch enforcement belong to the transport; nothing here grants access.
  */
 
-/** Default scopes. `groups:manage` is sensitive: never implied by an alias, Full access or `requires`. */
+export const MEMBER_GROUP_WRITE_SCOPE = "groups:manage";
+
+/** Default scopes. The group write scope always requires an explicit selection. */
 export const MEMBER_SCOPES = Object.freeze([
   Object.freeze({ scope: "people:read", label: "Read the employee directory", sensitive: false,
     description: "Search people, read profiles and the organization chart, limited to what the employee directory shows you." }),
   Object.freeze({ scope: "groups:read", label: "Read your groups", sensitive: false,
     description: "List the groups you own or belong to. Read a group you own (owners, members, overrides) or the name of one you belong to." }),
-  Object.freeze({ scope: "groups:manage", label: "Change members of groups you own", sensitive: true,
-    description: "Add and remove members in groups you own. Each change needs an exact confirmation and a recent passkey verification." })
+  Object.freeze({ scope: MEMBER_GROUP_WRITE_SCOPE, label: "Change members of groups you own", sensitive: true,
+    description: "Add and remove members in groups you own. Changes need an exact confirmation and a fresh passkey sign-in for this connection." })
 ]);
 
 /** Bounds on every result. The execution module clips to these; the schemas state them. */
@@ -154,17 +156,17 @@ export const MEMBER_READ_TOOLS = Object.freeze([
 ]);
 
 export const MEMBER_WRITE_TOOLS = Object.freeze([
-  { name: "nathan_my_group_add_member", title: "Add a member to a group I own", effect: "write", scope: "groups:manage",
+  { name: "nathan_my_group_add_member", title: "Add a member to a group I own", effect: "write", scope: MEMBER_GROUP_WRITE_SCOPE,
     description: "Add one person (email) to a group you own, as on the /groups page. In a static group this adds the member; in a rule or generated group it sets an include override " +
       "(permanent, or until expiresAt). You cannot add yourself: another owner or an administrator does. A frozen static group accepts no additions until its primary owner reviews it; " +
-      "in a frozen rule group the change is recorded and held. Needs a passkey verification in Nathan within the last 15 minutes. " +
+      "in a frozen rule group the change is recorded and held. Needs a passkey sign-in for this connection within the last 15 minutes. " +
       "confirm must be \"CONFIRM ADD MEMBER <group> <email>\".",
     inputSchema: WRITE_INPUT, outputSchema: WRITE_OUTPUT,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true } },
-  { name: "nathan_my_group_remove_member", title: "Remove a member from a group I own", effect: "write", scope: "groups:manage",
+  { name: "nathan_my_group_remove_member", title: "Remove a member from a group I own", effect: "write", scope: MEMBER_GROUP_WRITE_SCOPE,
     description: "Remove one person (email) from a group you own, as on the /groups page. In a static group this removes the member; in a rule or generated group it sets an exclude override " +
       "(permanent, or until expiresAt), which you can clear on the /groups page. They lose any access they have only through this group. " +
-      "Needs a passkey verification in Nathan within the last 15 minutes. confirm must be \"CONFIRM REMOVE MEMBER <group> <email>\".",
+      "Needs a passkey sign-in for this connection within the last 15 minutes. confirm must be \"CONFIRM REMOVE MEMBER <group> <email>\".",
     inputSchema: WRITE_INPUT, outputSchema: WRITE_OUTPUT,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true } }
 ]);

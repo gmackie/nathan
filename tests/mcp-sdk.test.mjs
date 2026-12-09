@@ -371,6 +371,18 @@ test("enforced: tools/list results are filtered to the allowed tools; other meth
   }
 });
 
+test("enforced: catalog rules also filter tool lists on a resumed MCP stream", async () => {
+  const { mcp } = gate({ enforced: true, allowed: ["notes_list"], needScopes: {} });
+  const get = new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN, Accept: "text/event-stream" } });
+  const { response } = await through(mcp, get, () => stream([
+    "data: " + JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: TOOLS } }) + "\n\n"
+  ], { "Content-Type": "text/event-stream", "Cache-Control": "public, s-maxage=3600", ETag: "\"upstream\"" }));
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(response.headers.has("ETag"), false);
+  const line = (await response.text()).trim();
+  assert.deepEqual(JSON.parse(line.slice("data: ".length)).result.tools.map(tool => tool.name), ["notes_list"]);
+});
+
 test("enforced: a tools/list answer the gate cannot read is withheld, never passed on", async () => {
   const { mcp } = gate({ enforced: true, allowed: ["whoami"], needScopes: {} });
   for (const [what, respond] of [

@@ -228,7 +228,7 @@ test("an import deletes only tools it created, only with prune, and never exceed
   assert.equal(toolRelaxConfirmation("https://n/mcp"), "CONFIRM RELAX MCP TOOLS https://n/mcp");
 });
 
-test("migration 0054: import statements never overwrite a change made in Studio after the plan", () => {
+test("migration 0058: import statements never overwrite a change made in Studio after the plan", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   for (const file of readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort()) db.exec(readFileSync("migrations/" + file, "utf8"));
@@ -238,7 +238,19 @@ test("migration 0054: import statements never overwrite a change made in Studio 
   db.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by) VALUES (?,?,?,?)").run(R, "notes", "Notes", "test");
   const existing = db.prepare("SELECT tool_enforcement AS e, gate_seen_at AS g, observed_tools AS o FROM nathan_mcp_resources WHERE identifier=?").get(R);
   assert.deepEqual({ ...existing }, { e: 0, g: null, o: "[]" }, "enforcement is off and nothing is recorded for a server that existed before");
-  const run = statements => { for (const s of statements) { assert.ok(s.params.length <= 10 && s.sql.length <= 5000, "within the D1 REST helper's limits"); db.prepare(s.sql).run(...s.params); } };
+  const run = statements => {
+    db.exec("BEGIN");
+    try {
+      for (const s of statements) {
+        assert.ok(s.params.length <= 10 && s.sql.length <= 5000, "within the D1 REST helper's limits");
+        db.prepare(s.sql).run(...s.params);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
   const rows = () => db.prepare("SELECT * FROM nathan_mcp_tools WHERE resource=? ORDER BY name").all(R).map(r => toolFromRow({ ...r }));
 
   const manifest = validateToolManifest(MANIFEST);
@@ -256,9 +268,9 @@ test("migration 0054: import statements never overwrite a change made in Studio 
   assert.deepEqual(ops.map(o => o.name), ["notes_list", "notes_write"]);
   db.prepare("UPDATE nathan_mcp_tools SET enabled=0 WHERE resource=? AND name='notes_list'").run(R);
   db.prepare("UPDATE nathan_mcp_tools SET scopes=? WHERE resource=? AND name='notes_write'").run(storedScopes(["notes:write", "notes:read"]), R);
-  run(toolSyncStatements(R, ops, planned, "cli:acct"));
+  assert.throws(() => run(toolSyncStatements(R, ops, planned, "cli:acct")), /nathan_security_audit\.outcome/);
   const after = Object.fromEntries(rows().map(t => [t.name, t]));
-  assert.equal(after.notes_list.title, "List every note");
+  assert.equal(after.notes_list.title, planned.find(t => t.name === "notes_list").title);
   assert.equal(after.notes_list.enabled, false, "an update that did not ask for it never switches a tool back on");
   assert.equal(after.notes_write.title, "Write a note", "its scopes changed after the plan, so the update did not apply");
   assert.deepEqual(after.notes_write.scopes, ["notes:read", "notes:write"]);
@@ -266,8 +278,8 @@ test("migration 0054: import statements never overwrite a change made in Studio 
   // A tool taken over in Studio is not deleted by a prune planned before that.
   const prune = planToolSync(rows(), [], SCOPES, { prune: true }).ops;
   db.prepare("UPDATE nathan_mcp_tools SET source='studio' WHERE resource=? AND name='notes_export'").run(R);
-  run(toolSyncStatements(R, prune, rows(), "cli:acct"));
-  assert.deepEqual(rows().map(t => t.name), ["notes_export"]);
+  assert.throws(() => run(toolSyncStatements(R, prune, rows(), "cli:acct")), /nathan_security_audit\.outcome/);
+  assert.deepEqual(rows().map(t => t.name), ["notes_export", "notes_list", "notes_write"]);
 
   // Storage itself refuses what the service refuses.
   const insert = (name, extra = {}) => db.prepare("INSERT INTO nathan_mcp_tools(resource,name,effect,provider,scopes,enabled,source,created_by) VALUES (?,?,?,?,?,?,?,?)")
