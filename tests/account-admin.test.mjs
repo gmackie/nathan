@@ -223,10 +223,10 @@ test("ending one session ends that session and the tokens issued through it, and
   assert.deepEqual(ended.json.data, { id: BOB.id, sessionId: "s-bob-1", ended: true, current: false, accessTokens: 1, refreshTokens: 1, logoutNotifications: 1, logoutDelivered: 0 });
   assert.equal(t.get('SELECT 1 AS ok FROM "session" WHERE "id"=\'s-bob-1\''), null);
   assert.ok(t.get('SELECT 1 AS ok FROM "session" WHERE "id"=\'s-bob-2\''), "the other session stays");
-  assert.deepEqual([t.revoked("oauthRefreshToken", t.tokens.r1), t.revoked("oauthAccessToken", t.tokens.a1)], [true, true]);
+  assert.equal(t.get('SELECT id FROM "oauthRefreshToken" WHERE "id"=?', t.tokens.r1), null);
+  assert.equal(t.revoked("oauthAccessToken", t.tokens.a1), true);
   assert.deepEqual([t.revoked("oauthRefreshToken", t.tokens.r2), t.revoked("oauthAccessToken", t.tokens.a2), t.revoked("oauthRefreshToken", t.tokens.offline), t.revoked("oauthRefreshToken", t.tokens.carol)],
     [false, false, false, false], "tokens of other sessions, offline tokens and other people's tokens stay");
-  assert.equal(t.get('SELECT "rotationReplayResponse" AS replay FROM "oauthRefreshToken" WHERE "id"=?', t.tokens.r1).replay, null, "no cached rotation replay survives");
   assert.deepEqual(t.deliveries(), [{ client: "c-web", user: BOB.id, session: "s-bob-1", reason: "admin.session-end", state: "pending" }],
     "only the client with a back-channel logout URI and a token of that session is notified");
   assert.deepEqual(t.auditSince(mark).slice(1), [[OWNER.id, "account_session_end", BOB.id + ":s-bob-1", "succeeded"]]);

@@ -61,3 +61,18 @@ Identity Studio → People → **Member directory settings** (`/studio#/people-d
 - the new-hire window in days (0 turns it off).
 
 The confirmation is flagged as destructive when it widens the directory to every account or shows email or phone.
+
+
+## Studio account controls
+
+The Studio account API shows a person's sessions, sign-in methods, connected applications
+and effective access. Its responses omit session tokens, OAuth tokens and authenticator secrets.
+
+Ending one session revokes its access and refresh tokens and queues any configured OIDC
+back-channel logout. Signing out everywhere revokes the account's OIDC tokens and ends all its
+sessions. Remote MCP grants can be revoked individually through the connected-apps controls.
+
+Blocking ends sessions and revokes OIDC tokens. Administrators cannot block or unblock themselves,
+and blocking protects the bootstrap owner and last active administrator. A directory-deprovisioned
+account requires the explicit, recorded SCIM override. Unblocking lets the person sign in again.
+The exact confirmations and response fields are in the [Studio API](studio-api.md#account-administration).

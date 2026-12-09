@@ -86,6 +86,17 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/bootstrap` | bootstrap.read | — | | `bootstrapStatus` (the administrator's own setup state; NATH-39) |
 | GET | `/audit` | audit.read | — | | `recentAudit` (latest 75) |
 | GET | `/users` | users.read | optional `q` (name or email, up to 254 characters) | | `listUsers` |
+| GET | `/users/account?id=` | users.account.read | `accountQuery` | | `accountView` |
+| POST | `/users/sessions/end` | users.sessions.end | `sessionEndInput` | 2 KB | `endSession` |
+| POST | `/users/sessions/end-all` | users.sessions.end-all | `signOutEverywhereInput` | 2 KB | `signOutEverywhere` |
+| POST | `/users/consents/revoke` | users.consents.revoke | `consentRevokeInput` | 2 KB | `revokeConsent` |
+| POST | `/users/mcp-connections/revoke` | users.mcp-connections.revoke | `mcpConnectionRevokeInput` | 2 KB | `revokeMcpConnection` |
+| POST | `/users/block` | users.block | `blockInput` | 2 KB | `blockAccount` |
+| POST | `/users/unblock` | users.unblock | `unblockInput` | 2 KB | `unblockAccount` |
+| GET | `/audit/search` | audit.search | `auditSearchQuery` | | `searchAudit` |
+| GET | `/audit/facets` | audit.facets | — | | `auditFacets` |
+| GET | `/audit/record` | audit.record.read | `auditRecordQuery` | | `recordActivity` |
+| POST | `/audit/export` | audit.export | `auditExportInput` | 4 KB | `exportAudit` |
 | GET | `/admins` | admins.read | — | | `listAdminGrants` |
 | POST | `/admins/grant` | admins.grant | `adminGrantInput` | 4 KB | `grantAdmin` |
 | POST | `/admins/revoke` | admins.revoke | `adminRevokeInput` | 4 KB | `revokeAdminGrant` |
@@ -193,3 +204,31 @@ The child owner opens **Parent connection**, pastes the one-time JSON from the p
 ### Clients that start disabled
 
 `POST /clients` accepts `startDisabled: true`. Nathan reserves the registration before the Better Auth insert, and a trigger (migration 0037) disables the new client in the same statement. The response returns the one-time secret only after it confirms that the client is disabled and linked to the reservation. Otherwise it disables the client, withholds the secret and returns 409. The audit outcome is `succeeded_disabled`. Studio checks **Start disabled** by default. Enable the client with `POST /clients/status` once the application is configured. Apps that sign in through their own child follow [app-signin-gmacko.md](app-signin-gmacko.md).
+
+
+## Account administration
+
+`GET /users/account?id=<userId>` returns `{user, block, sessions, signInMethods, connectedApps, access, truncated}`.
+Session records carry IDs, timestamps, and stored user agent and IP address. Sign-in methods
+include linked providers, passkey labels and dates, and enrollment and verification flags.
+Connected apps include OIDC clients and remote MCP grants. The access view uses the same
+principal grants as the directory API. See [People](people.md) for block and logout behavior.
+
+All account POSTs take `userId` and an exact `confirm` value. The email placeholder uses
+the current account email in lowercase.
+
+| Path | Additional input | Exact confirmation | Response data |
+| --- | --- | --- | --- |
+| `/users/sessions/end` | `sessionId` | `CONFIRM END SESSION <sessionId>` | `id, sessionId, ended, current, accessTokens, refreshTokens, logoutNotifications, logoutDelivered` |
+| `/users/sessions/end-all` | | `CONFIRM SIGN OUT EVERYWHERE <email>` | `id, email, sessions, accessTokens, refreshTokens, mcpConnections, logoutNotifications, logoutDelivered, note` |
+| `/users/consents/revoke` | `clientId` | `CONFIRM REVOKE CONSENT <clientId> <email>` | `id, clientId, revoked, consents, accessTokens, refreshTokens, logoutNotifications, logoutDelivered, note` |
+| `/users/mcp-connections/revoke` | `grantId` | `CONFIRM REVOKE CONNECTION <grantId>` | `id, grantId, clientId, resource, revoked` |
+| `/users/block` | optional `reason` | `CONFIRM BLOCK <email>` | `id, email, blocked, source, replaced, sessions, accessTokens, refreshTokens, logoutNotifications, logoutDelivered, note` |
+| `/users/unblock` | optional `directoryOverride` | `CONFIRM UNBLOCK <email>` or, when explicitly overriding, `CONFIRM UNBLOCK <email> OVERRIDE DIRECTORY <connection>` | `id, email, blocked, directoryOverride, note` |
+
+## Audit search and export
+
+- `GET /audit/search` accepts optional `actor`, `action`, `outcome`, case-sensitive `target` prefix, and inclusive `from` and `to` (Unix seconds or ISO 8601). Returns `{events, nextCursor, hasMore, limit}`. Pass `nextCursor` unchanged with the same filters to continue the snapshot. Pages default to 50 and cap at 200. Each event includes `id, actor, actorEmail, action, target, outcome, created_at`.
+- `GET /audit/facets` returns `{actions, outcomes, actors, oldest, newest, truncated}`. The actor list summarizes recent activity with entries shaped as `{actor, email, events}`.
+- `GET /audit/record` requires `id` and accepts `kind` (`user`, `connection`, or `record`), `limit` and `cursor`. Returns the search envelope plus `id` and `kind`. Events also include `relation` (`actor`, `target`, or `both`).
+- `POST /audit/export` requires `format` (`csv` or `json`) and accepts the search filters and cursor plus a numeric `limit`. Exports default to 1,000 rows and cap at 5,000. Returns `{format, contentType, filename, count, limit, truncated, nextCursor, content}` with the serialized file in `content`. Each export writes an audit event.
