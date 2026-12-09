@@ -210,7 +210,7 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
         ) : null}
         {notice && !onHome ? (
           <Banner variant="alert" icon={<Info size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />} title="Account admission changed"
-            description={notice} action={<LinkButton href={routeHref({ area: "people", page: "invitations" })} variant="secondary" size="sm">Choose the admission mode</LinkButton>} />
+            description={notice} action={<LinkButton href="#/admission" variant="secondary" size="sm">Choose the admission mode</LinkButton>} />
         ) : null}
         <Fragment key={area.id + "/" + page.id}>
           {shown.id !== null && page.record ? page.record({ ...context, id: shown.id, tab: shown.tab }) : page.render(context)}

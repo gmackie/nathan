@@ -590,7 +590,8 @@ test("Studio and sign-in pages carry the SAML UI with valid scripts", async () =
   assert.equal(studioPage.status, 200);
   // NATH-39: the Kumo Studio's SAML panel, from the SRI-pinned island bundle.
   const { html, code: studioCode } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN, studioPage);
-  assert.ok(html.includes('href="#/saml"'));
+  assert.ok(html.includes('href="#/sign-in"'));
+  assert.match(studioCode, /Enterprise SAML/);
   for (const control of ["Create disabled connection", "Enable connection", "Trust next certificate", "Retire certificate", "/api/auth/sso/saml2/sp/acs/",
     "CONFIRM ENABLE SAML ", "CONFIRM RETIRE CERTIFICATE "])
     assert.ok(studioCode.includes(control), control);

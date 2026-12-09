@@ -230,7 +230,7 @@ test("Identity Studio renders the Roles and access panel from its SRI-pinned isl
   const page = await get("/studio");
   assert.equal(page.status, 200, await page.clone().text());
   const { html, code } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN, page);
-  assert.ok(html.includes('href="#/roles"'));
+  assert.ok(html.includes('href="#/applications"'));
   assert.match(code, /Roles and access/);
   assert.doesNotMatch(html + code, /app-roles/, "the legacy required-roles field is gone");
   assert.match(code, /"\/rbac"/);
