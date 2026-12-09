@@ -8,7 +8,8 @@ import { runCli } from "./lib/wrangler.mjs";
 import { identityMigrationNames } from "./lib/identity-migrations.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const { version, engines } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+const consumerNodeEngine = ">=22.13.0";
 const output = join(root, "dist");
 const filename = "nathan-worker-" + version + ".tgz";
 await mkdir(join(root, ".nathan"), { recursive: true });
@@ -61,14 +62,14 @@ try {
   const admin = join(pkg, "bin/nathan-worker-admin.mjs");
   await build({
     entryPoints: [join(root, "scripts/worker-admin.mjs")], outfile: admin, bundle: true,
-    platform: "node", format: "esm", target: "node26"
+    platform: "node", format: "esm", target: "node22"
   });
   await chmod(admin, 0o755);
   await copyFile(join(root, "LICENSE"), join(pkg, "LICENSE"));
   await copyFile(join(root, "docs/embedded-worker.md"), join(pkg, "README.md"));
   const manifest = {
     name: "@nathan/worker", version, description: "Nathan identity and Kumo Studio for Cloudflare Workers",
-    license: "MIT", type: "module", engines,
+    license: "MIT", type: "module", engines: { node: consumerNodeEngine },
     main: "./worker/embedded.js", types: "./types/auth/embedded.d.ts",
     exports: { ".": { types: "./types/auth/embedded.d.ts", import: "./worker/embedded.js" } },
     bin: { "nathan-worker-admin": "./bin/nathan-worker-admin.mjs" }

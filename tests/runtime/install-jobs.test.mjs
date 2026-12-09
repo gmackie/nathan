@@ -1,14 +1,14 @@
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { bundle, migrate, randomKey, cookiesOf, start } from "./helpers.mjs";
+import { bundle, COMPAT, migrate, randomKey, cookiesOf, start } from "./helpers.mjs";
 
 const INSTALLER = "https://install.example.test";
 const ACCOUNT = "a".repeat(32), ZONE = "b".repeat(32);
 const API = "https://api.cloudflare.com/client/v4";
 const manifest = {
   version: 1, release: "0.0.0+runtime-test", builtAt: "2026-11-21T00:00:00Z",
-  worker: { mainModule: "worker.js", compatibilityDate: "2026-10-27", compatibilityFlags: ["nodejs_compat"], observability: { enabled: true } },
+  worker: { mainModule: "worker.js", ...COMPAT, observability: { enabled: true } },
   files: [{ type: "module", name: "worker.js", path: "modules/worker.js", sha256: "0".repeat(64), size: 1, contentType: "application/javascript+module" }]
 };
 

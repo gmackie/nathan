@@ -4,7 +4,7 @@ Use this mode when an application owns its users, sessions, passkeys, and Kumo I
 
 ## Install the Worker package
 
-From the Nathan checkout on Node 26.13.1, run `npm ci` and `npm run pack:worker`. Copy `dist/nathan-worker-0.1.0.tgz` to your application's `vendor/` directory, then run this in the application repository.
+From the Nathan checkout on Node 26.13.1, run `npm ci` and `npm run pack:worker`. Copy `dist/nathan-worker-0.1.0.tgz` to your application's `vendor/` directory, then run this in the application repository. The application can install the package on Node 22.13.0 or newer.
 
 ```sh
 npm install ./vendor/nathan-worker-0.1.0.tgz
@@ -48,7 +48,7 @@ Create a dedicated database with `npx wrangler d1 create library-identity`. Merg
 {
   "name": "library",
   "main": "src/worker.ts",
-  "compatibility_date": "2026-10-27",
+  "compatibility_date": "2026-11-17",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
