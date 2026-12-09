@@ -212,14 +212,19 @@ test("before publication, only a matching review code waits: other codes are ref
     let release;
     hold = new Promise(resolve => { release = resolve; });
     const published0 = await delivered(email);
-    const flow = await begin(parent, PARENT, email, { wait: false, expectMail: email === eligible });
-    const started = Date.now();
-    const response = await submit(flow, guess);
-    const elapsed = Date.now() - started;
-    release();
-    hold = null;
-    await refusedLike(response);
-    assert.ok(elapsed < 1500, email + " waited " + elapsed + " ms for a code that does not match");
+    try {
+      const flow = await begin(parent, PARENT, email, { wait: false, expectMail: email === eligible });
+      const started = performance.now();
+      const response = await submit(flow, guess);
+      const elapsed = performance.now() - started;
+      await refusedLike(response);
+      if (email === eligible) assert.equal(await delivered(email), published0, "the mail is still held");
+      // Leave room for slow runner I/O while still detecting the 8-second publication wait.
+      assert.ok(elapsed < 5000, email + " waited " + elapsed + " ms for a code that does not match");
+    } finally {
+      release();
+      hold = null;
+    }
     await published(email, published0 + 1);
   }
 });

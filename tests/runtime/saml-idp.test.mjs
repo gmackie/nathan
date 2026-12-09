@@ -141,7 +141,10 @@ function confirmPost(resume, session, token, action = "continue", headers = {}) 
  * user presses Continue unless `confirm` is false (then the confirmation page itself is returned).
  */
 async function continueWith(response, session, { confirm = true } = {}) {
-  assert.equal(response.status, 303, (await response.clone().text()).slice(0, 300));
+  if (response.status !== 303) {
+    const detail = response.bodyUsed ? "" : (await response.text()).slice(0, 300);
+    assert.equal(response.status, 303, detail);
+  }
   assert.equal(response.headers.get("location"), ORIGIN + "/saml/idp/continue");
   const resume = resumeCookie(response);
   const page = await dispatch(ORIGIN + "/saml/idp/continue", { redirect: "manual", headers: { Cookie: resume + (session ? "; " + session : "") } });

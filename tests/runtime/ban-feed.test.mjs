@@ -2,7 +2,7 @@
  * NATH-18 (c): the change-feed triggers for bans (migration 0011) and Nathan's SCIM ban-change trigger
  * (0016) exist in D1, and the ban/unban feed rows are written for the SQL Better Auth itself runs:
  * - Better Auth's admin banUser/unbanUser API. The identity Worker blocks the raw /api/auth/admin/*
- *   routes (management boundary), so the same Better Auth 1.7.14 admin plugin runs here, server-side
+ *   routes (management boundary), so the same Better Auth admin plugin runs here, server-side
  *   in Node, against the identity Worker's own D1 database;
  * - an expired ban lifted by Better Auth at the next sign-in, through the real identity Worker.
  */
@@ -98,11 +98,14 @@ test("Better Auth's admin banUser and unbanUser write user.banned and user.unban
 
 test("an expired ban lifted by Better Auth at sign-in writes user.unbanned", async () => {
   const before = (await feed("u-ban")).length;
-  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: 1 }, headers: asAdmin() });
+  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: 3600 }, headers: asAdmin() });
   assert.ok((await banOf("u-ban")).expires, "the ban has an expiry");
   assert.deepEqual((await feed("u-ban")).slice(before).map(r => r.kind), ["user.banned"]);
   assert.equal((await signIn()).status, 403, "still banned before the expiry");
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  // Move the expiry into the past after verifying the active ban. Slow CI
+  // requests can otherwise cross the expiry before the first sign-in completes.
+  await db.prepare('UPDATE "user" SET "banExpires"=? WHERE "id"=?')
+    .bind(new Date(0).toISOString(), "u-ban").run();
   const signedIn = await signIn();
   assert.equal(signedIn.status, 200, await signedIn.clone().text());
   assert.ok(cookiesOf(signedIn)["__Secure-nathan.session_token"], "the lapsed ban no longer blocks sign-in");
