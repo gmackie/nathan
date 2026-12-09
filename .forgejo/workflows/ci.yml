@@ -89,3 +89,29 @@ jobs:
       - name: Hosted installer Worker bundle (no deployment)
         if: steps.superseded.outputs.skip != 'true'
         run: npm run build:installer
+
+      - name: Report CI result to ForgeGraph
+        if: always() && steps.superseded.outputs.skip != 'true'
+        env:
+          FG_CI_TOKEN: ${{ secrets.FORGEGRAPH_TOKEN }}
+          FG_STATUS: ${{ job.status }}
+          FG_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          FG_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -o pipefail
+          node --input-type=module - <<'JS' | curl --fail --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $FG_CI_TOKEN" -H 'Content-Type: application/json' \
+            --data-binary @- https://forgegraf.com/api/fg/ci/report
+          const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
+          const { FG_SHA, FG_BRANCH, FG_STATUS, GITHUB_RUN_ID, GITHUB_SERVER_URL, GITHUB_REPOSITORY } = process.env;
+          process.stdout.write(JSON.stringify({
+            owner,
+            repo,
+            sha: FG_SHA,
+            branch: FG_BRANCH,
+            status: FG_STATUS,
+            runId: GITHUB_RUN_ID,
+            runUrl: `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`,
+            workflowName: 'Nathan CI',
+          }));
+          JS
