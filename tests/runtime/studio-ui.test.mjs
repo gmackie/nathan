@@ -49,11 +49,11 @@ test("the Studio shell renders under renderPage with one SRI-pinned island and n
 
 const BUNDLE_TITLES = {
   home: ["Needs attention", "Start here", "Your administrator setup"],
-  people: ["Account admission and invitations", "Reporting roots", "Create a group"],
-  applications: ["Register OIDC client", "Roles and access", "Protected applications", "Domain-wide SSO", "Access tokens", "SAML applications"],
+  people: ["Account admission and invitations", "Reporting roots", "Create a group", "Account status", "Connected apps", "Effective access"],
+  applications: ["Register OAuth client", "Roles and access", "Application settings", "Hosted sign-in branding", "Access tokens", "SAML applications"],
   mcp: ["Remote MCP servers", "MCP workspace"],
-  "sign-in": ["Social login providers", "Enterprise SSO (OIDC)", "Enterprise SAML", "SCIM directory connections", "Directory lifecycle", "Directory sources"],
-  activity: ["Security audit"],
+  "sign-in": ["Sign-in methods", "Enterprise connections", "SCIM directory connections", "Lifecycle settings", "Directory sources", "Registered hostnames"],
+  activity: ["Audit log", "Target prefix", "Export CSV", "Export JSON"],
   settings: ["Administrators and recovery", "Add an administrator", "Authentication and MFA policy", "Level ladder", "Fleet enrollment", "Parent connection"]
 };
 

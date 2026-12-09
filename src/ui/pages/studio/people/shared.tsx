@@ -7,6 +7,7 @@ import { ArrowRight } from "@phosphor-icons/react/dist/ssr/ArrowRight";
 import { TreeStructure } from "@phosphor-icons/react/dist/ssr/TreeStructure";
 import type { PeoplePerson } from "../../../../shared/people-directory.ts";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../../icon-defaults.ts";
+import type { RecordStatus } from "../kit.tsx";
 
 export const personHref = (id: string) => "#/people/" + encodeURIComponent(id);
 export const organizationHref = (id: string) => "#/org/" + encodeURIComponent(id);
@@ -35,10 +36,15 @@ export function PersonIdentity({ person, detail }: { person: Pick<PeoplePerson, 
   </span>;
 }
 
+export function personStatus(state: PeoplePerson["state"]): RecordStatus {
+  if (state === "active") return { label: "Active", variant: "success" };
+  if (state === "blocked") return { label: "Blocked", variant: "error" };
+  return { label: "Deprovisioned", variant: "neutral" };
+}
+
 export function PersonState({ state }: { state: PeoplePerson["state"] }) {
-  return <Badge variant={state === "active" ? "success" : state === "blocked" ? "error" : "neutral"}>
-    {state === "active" ? "Active" : state === "blocked" ? "Blocked" : "Deprovisioned"}
-  </Badge>;
+  const status = personStatus(state);
+  return <Badge variant={status.variant}>{status.label}</Badge>;
 }
 
 export function ReportCount({ count }: { count: number }) {

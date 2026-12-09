@@ -91,7 +91,7 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
     assert.ok(all.some(t => t.name === "a" && t.attrs.href === start.href), "start-here link " + start.href);
     assert.ok(ui.studioRoute(start.href), start.label + " goes to a real page");
   }
-  assert.ok(all.some(t => t.name === "a" && t.attrs.href === "/studio/users"), "without JavaScript, the page still links to account administration");
+  assert.match(html, /<noscript>.*Turn on JavaScript to use Identity Studio\./);
   assert.match(html, /Nathan/);
   assert.match(html, /People &amp; identity/);
 });
@@ -117,8 +117,8 @@ test("member surfaces use the public issuer when Studio is on a separate managem
     assert.equal(new URL(href, managementOrigin).origin, issuerOrigin);
     assert.ok(!hrefs.includes(path), "does not navigate to the management-only host");
   }
-  assert.ok(hrefs.includes("/studio/users"), "account administration remains on the management host");
-  assert.deepEqual(hrefs.filter(href => href.startsWith("/")), ["/studio/users", "/security", "/sign-in"]);
+  assert.ok(hrefs.includes("#/people/directory"), "account administration opens in the Studio directory");
+  assert.deepEqual(hrefs.filter(href => href.startsWith("/")), ["/security", "/sign-in"]);
   const html = await ui.studioPage("admin@example.com", issuerOrigin).text();
   assert.ok(tags(html).some(t => t.name === "button" && t.attrs["aria-label"] === "Account menu, signed in as admin@example.com"));
 });
@@ -155,9 +155,8 @@ const LEGACY = {
     ["#/admission", route("people", "invitations")]
   ],
   applications: [
-    ["#/applications", route("applications", "clients")],
+    ["#/applications", route("applications", "protected")],
     ["#/roles", route("applications", "access")],
-    ["#/domains", route("applications", "protected")],
     ["#/tokens", route("applications", "tokens")],
     ["#/saml-idp", route("applications", "saml")]
   ],
@@ -169,9 +168,10 @@ const LEGACY = {
   "sign-in": [
     ["#/providers", route("sign-in", "methods")],
     ["#/sso", route("sign-in", "oidc")],
-    ["#/saml", route("sign-in", "saml")],
+    ["#/saml", route("sign-in", "oidc")],
     ["#/scim", route("sign-in", "scim")],
-    ["#/sources", route("sign-in", "sources")]
+    ["#/sources", route("sign-in", "scim", "@sources")],
+    ["#/domains", route("sign-in", "domains")]
   ],
   activity: [
     ["#/audit", route("activity", "audit")]
@@ -221,6 +221,13 @@ test("record IDs are opaque: encoded once in a link and decoded once from it, in
   assert.deepEqual(ui.studioRoute("#/people/u-alice"), route("people", "directory", "u-alice"), "#/people/<id> from before the areas");
   assert.deepEqual(ui.studioRoute("#/org/u-alice"), route("people", "organization", "u-alice"));
   assert.deepEqual(ui.studioRoute("#/groups/core-team"), route("people", "groups", "core-team"));
+  assert.deepEqual(ui.studioRoute("#/applications/protected/billing/access"), route("applications", "protected", "billing", "access"));
+  assert.deepEqual(ui.studioRoute("#/applications/clients/client-1/redirects"), route("applications", "clients", "client-1", "redirects"));
+  assert.deepEqual(ui.studioRoute("#/applications/saml/grafana/certificates"), route("applications", "saml", "grafana", "certificates"));
+  assert.deepEqual(ui.studioRoute("#/sign-in/methods/nathan"), route("sign-in", "methods", "nathan"));
+  assert.deepEqual(ui.studioRoute("#/sign-in/oidc/acme-saml/certificates"), route("sign-in", "oidc", "acme-saml", "certificates"));
+  assert.deepEqual(ui.studioRoute("#/sign-in/scim/workforce/reviews"), route("sign-in", "scim", "workforce", "reviews"));
+  assert.deepEqual(ui.studioRoute("#/sign-in/domains"), route("sign-in", "domains"));
   const server = "https://notes.example.com/mcp?x=1#y%20z";
   const href = ui.routeHref({ area: "mcp", page: "servers", id: server, tab: "scopes" });
   assert.equal(href, "#/mcp/servers/" + encodeURIComponent(server) + "/scopes");
@@ -254,14 +261,15 @@ test("every page of every area can be reached by name from the command palette",
   assert.ok(find("mcp workspace").includes("#/mcp/servers/nathan"));
   assert.ok(find("admission").includes("#/people/invitations"));
   assert.ok(find("overview").includes("#/settings/instance"));
-  assert.ok(find("applications").includes("#/applications/clients"));
+  assert.ok(find("applications").includes("#/applications/protected"));
   assert.deepEqual(find("zzzz"), []);
   // Records: people, groups, applications, OIDC clients and MCP servers, each found the way its own area says.
   const finders = ui.recordFinders(ui.STUDIO_AREAS, { fleet: false, fleetChild: false });
   assert.deepEqual(finders.map(f => [f.key, f.label, f.remote]), [
     ["people/directory", "People", true], ["people/groups", "Groups", true],
-    ["applications/clients", "OIDC clients", false], ["applications/protected", "Applications", false],
-    ["mcp/servers", "MCP servers", false]
+    ["applications/protected", "Applications", true], ["applications/clients", "OIDC clients", true],
+    ["mcp/servers", "MCP servers", true], ["sign-in/methods", "Social providers", false],
+    ["sign-in/oidc", "Enterprise connections", false], ["sign-in/scim", "SCIM directories", false]
   ]);
 });
 
@@ -360,6 +368,22 @@ test("timestamps render as UTC", () => {
 });
 
 // ---- Exact confirmations -------------------------------------------------------------------------
+
+test("client confirmations distinguish grant revocation from secret rotation", () => {
+  const impact = { consents: 3, refreshTokens: 2, accessTokens: 1, people: 3, pendingHandoffs: 1,
+    confirm: { redirects: "CONFIRM REDIRECTS c1", rotate: "CONFIRM ROTATE c1", delete: "CONFIRM DELETE c1" },
+    note: "Issued JWTs stay usable until they expire." };
+  for (const op of ["redirects", "delete"]) {
+    const confirmation = ui.confirmations.clients.impact(op, "c1", impact);
+    assert.equal(confirmation.phrase, impact.confirm[op]);
+    assert.equal(confirmation.typed, true);
+    assert.match(confirmation.question, /3 consents, 2 refresh tokens and 1 stored access token/);
+    assert.match(confirmation.question, /Issued JWTs stay usable/);
+  }
+  const rotation = ui.confirmations.clients.impact("rotate", "c1", impact);
+  assert.equal(rotation.phrase, impact.confirm.rotate);
+  assert.match(rotation.question, /Consents and tokens are kept/);
+});
 
 test("every Studio confirmation sends the exact phrase its service requires", () => {
   const c = ui.confirmations;

@@ -17,6 +17,7 @@ import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../../../icon-defaults.ts";
 import { ApiError, apiGet } from "../../api.ts";
 import { EmptyState, ErrorBanner, Panel, Prose, RefreshButton, Row, Section, useLoad } from "../../kit.tsx";
 import { routeHref } from "../../routing.ts";
+import { ALL_APPLICATIONS, applicationHref } from "../applications/model.ts";
 import { attentionItems, type AttentionItem } from "./attention.ts";
 
 const TONE: Record<AttentionItem["tone"], { variant: "error" | "warning" | "info"; label: string }> = {
@@ -25,7 +26,7 @@ const TONE: Record<AttentionItem["tone"], { variant: "error" | "warning" | "info
 
 /** The five things an administrator most often comes to do. */
 export const START_HERE: readonly { label: string; detail: string; href: string; icon: Icon }[] = [
-  { label: "Add an application", detail: "Register an OIDC client and decide who gets in.", href: routeHref({ area: "applications", page: "clients" }), icon: AppWindow },
+  { label: "Add an application", detail: "Register an application policy and choose an integration.", href: applicationHref(ALL_APPLICATIONS), icon: AppWindow },
   { label: "Invite someone", detail: "Create an invitation for one email address.", href: routeHref({ area: "people", page: "invitations" }), icon: Envelope },
   { label: "Add an MCP server", detail: "Let MCP clients sign in and ask for consent through Nathan.", href: routeHref({ area: "mcp", page: "servers" }), icon: Plug },
   { label: "Connect a directory", detail: "Provision people and groups from your identity provider with SCIM.", href: routeHref({ area: "sign-in", page: "scim" }), icon: ArrowsClockwise },

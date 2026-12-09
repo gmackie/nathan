@@ -6,6 +6,7 @@
  * nothing else needs to change.
  */
 import type { Confirmation } from "./types.ts";
+import type { ClientImpact } from "../areas/applications/model.ts";
 
 export const apps = {
   status: (id: string, enabled: boolean): Confirmation => ({
@@ -21,7 +22,19 @@ export const clients = {
     question: disabled
       ? "Disable OIDC client " + clientId + "? It can no longer sign anyone in until it is re-enabled."
       : "Re-enable OIDC client " + clientId + "?"
-  })
+  }),
+  unlink: (clientId: string, app: string): Confirmation => ({
+    title: "Unlink client", question: `Remove ${clientId} from ${app}? Its OAuth settings and existing grants are kept.`
+  }),
+  impact: (op: "redirects" | "rotate" | "delete", id: string, impact: ClientImpact): Confirmation => {
+    const rotate = op === "rotate";
+    const title = rotate ? "Rotate client secret" : op === "redirects" ? "Replace redirect URIs" : "Delete OAuth client";
+    const count = (n: number, item: string) => `${n} ${item}${n === 1 ? "" : "s"}`;
+    const details = rotate
+      ? `The current secret for ${id} stops working immediately. Consents and tokens are kept.${impact.pendingHandoffs ? ` Pending deliveries canceled: ${impact.pendingHandoffs}.` : ""}`
+      : `${op === "delete" ? "Delete" : "Change the exact callbacks for"} ${id}? This ends ${count(impact.consents, "consent")}, ${count(impact.refreshTokens, "refresh token")} and ${count(impact.accessTokens, "stored access token")}. ${impact.note}`;
+    return { title, phrase: impact.confirm[op], typed: true, destructive: true, question: details };
+  }
 };
 
 export const realm = {

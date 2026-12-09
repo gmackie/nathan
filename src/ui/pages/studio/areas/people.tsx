@@ -29,11 +29,12 @@ export const peopleArea: StudioArea = {
   id: "people", label: "People", icon: areaIcon(UsersThree),
   pages: [
     { id: "directory", label: "Directory", icon: areaIcon(User), keywords: "people directory users accounts profiles",
-      render: () => <PeopleDirectory />, record: ctx => <PeopleDirectory selectedId={ctx.id} />, find: { label: "People", remote: true, load: findPeople } },
+      render: () => <PeopleDirectory />, record: ctx => <PeopleDirectory selectedId={ctx.id} tab={ctx.tab} />,
+      find: { label: "People", remote: true, load: findPeople } },
     { id: "organization", label: "Organization", icon: areaIcon(TreeStructure), keywords: "org chart managers reports",
       render: () => <Organization />, record: ctx => <Organization focusId={ctx.id} /> },
     { id: "groups", label: "Groups", icon: areaIcon(UsersThree), keywords: "teams rules generators owners attestation",
-      render: () => <Groups />, record: ctx => <Groups selectedId={ctx.id} />, find: { label: "Groups", remote: true, load: findGroups } },
+      render: () => <Groups />, record: ctx => <Groups selectedId={ctx.id} tab={ctx.tab} />, find: { label: "Groups", remote: true, load: findGroups } },
     { id: "invitations", label: "Invitations", icon: areaIcon(Envelope), keywords: "admission and invitations invite self-service",
       render: ctx => <Admission onNoticeChange={ctx.refreshNotice} /> }
   ],

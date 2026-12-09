@@ -1,33 +1,60 @@
 import { useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
-import { LayerCard } from "@cloudflare/kumo/components/layer-card";
-import { ArrowLeft } from "@phosphor-icons/react/dist/ssr/ArrowLeft";
 import { TreeStructure } from "@phosphor-icons/react/dist/ssr/TreeStructure";
 import type { PeoplePersonResult } from "../../../../shared/people-directory.ts";
 import { ICON_SIZE, ICON_WEIGHT, iconA11y } from "../../../icon-defaults.ts";
 import { apiGet } from "../api.ts";
-import { Loaded, RefreshButton, Section, useLoad } from "../kit.tsx";
+import { RecordActivity } from "../areas/activity/RecordActivity.tsx";
+import { Loaded, RecordPage, RefreshButton, Section, useLoad, type RecordStatus } from "../kit.tsx";
 import { DirectoryAttributes } from "../panels/People.tsx";
-import { PeopleEmpty, PersonIdentity, PersonInitials, PersonState, groupHref, organizationHref, personHref, personName } from "./shared.tsx";
+import { routeHref } from "../routing.ts";
+import { PersonAccount } from "./PersonAccount.tsx";
+import { PeopleEmpty, PersonIdentity, groupHref, organizationHref, personHref, personName, personStatus } from "./shared.tsx";
 
-export function PersonDetail({ id }: { id: string }) {
+export function PersonDetail({ id, tab }: { id: string; tab?: string | null }) {
   const view = useLoad(() => apiGet<PeoplePersonResult>("/directory/person", { id }), [id]);
+  return <PersonRecord id={id} tab={tab} view={view} reload={() => void view.reload()} />;
+}
+
+export function PersonRecord({ id, tab, view, reload }: {
+  id: string;
+  tab?: string | null;
+  view: { data?: PeoplePersonResult; error?: Error; loading: boolean };
+  reload: () => void;
+}) {
+  const person = view.data?.person;
+  const status: RecordStatus[] = person ? [personStatus(person.state)] : [];
+  if (person?.owner) status.push({ label: "Owner", variant: "info" });
+  else if (person?.administrator) status.push({ label: "Administrator", variant: "info" });
+  if (person && !person.emailVerified) status.push({ label: "Email verification pending", variant: "warning" });
+
+  return <RecordPage route={{ area: "people", page: "directory", id }} tab={tab}
+    breadcrumbs={[{ label: "Directory", href: routeHref({ area: "people", page: "directory" }) }]}
+    title={person ? personName(person) : "Person"}
+    description={person ? [person.title, person.email].filter(Boolean).join(" · ") : undefined}
+    status={status}
+    actions={<>
+      {person ? <LinkButton href={organizationHref(id)} variant="secondary" size="sm"
+        icon={<TreeStructure size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />}>View in organization</LinkButton> : null}
+      <RefreshButton label="Refresh profile" onClick={reload} />
+    </>}
+    tabs={[
+      { id: "profile", label: "Profile", render: () => <Loaded state={view}>{data => <ProfileTab data={data} reload={reload} />}</Loaded> },
+      { id: "account", label: "Account", render: () => <PersonAccount id={id} onStateChange={reload} /> },
+      { id: "activity", label: "Activity", render: () => <RecordActivity id={id} kind="user" /> }
+    ]} />;
+}
+
+function ProfileTab({ data, reload }: { data: PeoplePersonResult; reload: () => void }) {
   const [editingAttributes, setEditingAttributes] = useState(false);
-  return <div className="nathan-person-detail-stack">
-    <nav className="nathan-person-detail-toolbar" aria-label="Profile navigation">
-      <LinkButton href="#/people" variant="ghost" size="sm" icon={<ArrowLeft size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />}>All people</LinkButton>
-      <RefreshButton onClick={() => void view.reload()} label="Refresh profile" />
-    </nav>
-    <Loaded state={view}>{data => <>
-      <PersonProfile data={data} onManageAttributes={editingAttributes ? undefined : () => setEditingAttributes(true)}
-        attributeControls={editingAttributes ? <DirectoryAttributes userId={id} onClose={() => { setEditingAttributes(false); void view.reload(); }} /> : undefined} />
-    </>}</Loaded>
-  </div>;
+  return <PersonProfile data={data} onManageAttributes={editingAttributes ? undefined : () => setEditingAttributes(true)}
+    attributeControls={editingAttributes ? <DirectoryAttributes userId={data.person.id}
+      onClose={() => { setEditingAttributes(false); reload(); }} /> : undefined} />;
 }
 
 /** Current directory facts. Administrative changes stay in the existing attributes controls. */
-export function PersonProfile({ data, onManageAttributes, attributeControls }: {
+function PersonProfile({ data, onManageAttributes, attributeControls }: {
   data: PeoplePersonResult; onManageAttributes?: () => void; attributeControls?: ReactNode
 }) {
   const { person, groups, reports } = data;
@@ -38,27 +65,6 @@ export function PersonProfile({ data, onManageAttributes, attributeControls }: {
   ];
   const sources = Array.from(new Set(data.directory.values.map(value => value.source)));
   return <>
-    <LayerCard className="nathan-person-profile-card">
-      <LayerCard.Primary className="nathan-person-profile-heading">
-        <PersonInitials person={person} large />
-        <div className="nathan-person-profile-heading-copy">
-          <h2>{personName(person)}</h2>
-          {person.title ? <p>{person.title}</p> : null}
-          <p className="nathan-studio-muted">{person.email}</p>
-        </div>
-        <div className="nathan-person-profile-badges">
-          <PersonState state={person.state} />
-          <Badge variant={person.emailVerified ? "neutral" : "warning"}>{person.emailVerified ? "Email verified" : "Email not verified"}</Badge>
-          {person.owner ? <Badge variant="info">Owner</Badge> : person.administrator ? <Badge variant="info">Administrator</Badge> : null}
-        </div>
-      </LayerCard.Primary>
-      <LayerCard.Secondary className="nathan-person-profile-actions">
-        <LinkButton href={organizationHref(person.id)} variant="secondary" size="sm"
-          icon={<TreeStructure size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />}>View in organization</LinkButton>
-        <LinkButton href={"/studio/users?" + new URLSearchParams({ q: person.email })} variant="ghost" size="sm">Manage account</LinkButton>
-      </LayerCard.Secondary>
-    </LayerCard>
-
     <Section title="Work profile">
       <dl className="nathan-person-attributes">{attributes.map(([label, value]) => <div key={label}>
         <dt>{label}</dt><dd>{value || <span className="nathan-studio-muted">Not set</span>}</dd>

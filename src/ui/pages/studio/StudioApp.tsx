@@ -57,7 +57,7 @@ export function canonicalHash(route: StudioRoute): string {
  */
 export function accountLinks(issuerOrigin: string): { label: string; href: string }[] {
   return [
-    { label: "Account administration", href: "/studio/users" },
+    { label: "Account administration", href: routeHref({ area: "people", page: "directory" }) },
     { label: "Groups I own", href: issuerOrigin + "/groups" },
     { label: "Employee directory", href: issuerOrigin + "/people" },
     { label: "My security", href: "/security" },

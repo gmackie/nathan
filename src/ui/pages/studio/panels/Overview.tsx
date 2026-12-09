@@ -53,7 +53,7 @@ export function SecurityPolicyPage() {
   return <Panel title="Security policy"><SecurityPolicy /></Panel>;
 }
 
-function SecurityPolicy() {
+export function SecurityPolicy() {
   const policy = useLoad(() => apiGet("/security-policy"));
   const action = useAction();
   const tighten = (setting: "both-authenticators" | "recent-passkey") => action.run(

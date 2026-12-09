@@ -60,11 +60,11 @@ export function attentionItems(s: AttentionSources): AttentionItem[] {
   for (const p of s.providers?.providers ?? []) if (p.unavailable)
     items.push({ key: "provider-" + p.id, tone: "error", title: (p.name || p.id) + " sign-in is unavailable",
       detail: "Its credentials cannot be used, so the button is hidden. Other sign-in methods keep working.",
-      href: routeHref({ area: "sign-in", page: "methods" }), action: "Repair or disable it" });
+      href: routeHref({ area: "sign-in", page: "methods", id: p.id }), action: "Repair or disable it" });
 
   for (const c of s.saml?.connections ?? []) (c.warnings ?? []).forEach((warning, i) =>
     items.push({ key: "saml-" + c.providerId + "-" + i, tone: "warning", title: "Enterprise SAML: " + c.providerId, detail: warning,
-      href: routeHref({ area: "sign-in", page: "saml" }), action: "Open the connection" }));
+      href: routeHref({ area: "sign-in", page: "oidc", id: c.providerId }), action: "Open the connection" }));
 
   // A SAML IdP nobody uses yet has nothing to warn about.
   if (s.samlIdp?.serviceProviders?.length) (s.samlIdp.warnings ?? []).forEach((warning, i) =>

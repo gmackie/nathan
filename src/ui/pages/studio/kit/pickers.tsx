@@ -189,16 +189,16 @@ const scopes = (server: string): Source<PickedScope> => ({
  * Several scopes of one MCP server. `server` is the server's ID (its https endpoint); `value` is
  * the list of chosen scopes.
  */
-export function ScopePicker({ server, value, onChange, label, description, placeholder, required, disabled }: FieldProps & {
-  server: string | null | undefined; value: readonly PickedScope[]; onChange: (value: PickedScope[]) => void
+export function ScopePicker({ server, options, value, onChange, label, description, placeholder, required, disabled }: FieldProps & {
+  server: string | null | undefined; options?: readonly PickedScope[]; value: readonly PickedScope[]; onChange: (value: PickedScope[]) => void
 }) {
   const source = scopes(server ?? "");
-  const blocked = server ? undefined : "Choose an MCP server first.";
+  const blocked = server || options ? undefined : "Choose an MCP server first.";
   const off = Boolean(disabled || blocked);
-  const { items, error, loading } = useItems(source, !off);
+  const { items, error, loading } = useItems(source, !off && options === undefined);
   return (
     <div className="nathan-stack-tight nathan-studio-picker">
-      <Combobox<PickedScope, true> multiple label={label} required={required} description={blocked ?? description} disabled={off} items={items}
+      <Combobox<PickedScope, true> multiple label={label} required={required} description={blocked ?? description} disabled={off} items={options ?? items}
         value={[...value]} onValueChange={v => onChange((v as PickedScope[] | null) ?? [])} filter={matches(source)}
         itemToStringLabel={source.name} itemToStringValue={source.key} isItemEqualToValue={(a, b) => a.scope === b.scope}>
         <Combobox.TriggerMultipleWithInput<PickedScope> aria-label={label} placeholder={placeholder ?? "Search scopes"}
