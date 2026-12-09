@@ -3,7 +3,7 @@ import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } 
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import ts from "typescript";
+import { API } from "typescript/unstable/sync";
 import { runCli } from "./lib/wrangler.mjs";
 import { identityMigrationNames } from "./lib/identity-migrations.mjs";
 
@@ -32,10 +32,22 @@ try {
     "--noEmit", "false", "--declaration", "--emitDeclarationOnly", "--rootDir", ".", "--outDir", declarations], { cwd: root });
   const emitted = join(declarations, "src");
   // Follow the public entry's declaration imports so new API types ship with the same release.
-  const publicTypes = ts.createProgram([join(emitted, "auth/embedded.d.ts")], {
-    module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, types: [], noLib: true
-  });
-  for (const { fileName } of publicTypes.getSourceFiles()) {
+  const publicTypesConfig = join(stage, "tsconfig.json");
+  await writeFile(publicTypesConfig, JSON.stringify({
+    compilerOptions: { module: "esnext", moduleResolution: "bundler", types: [], noLib: true },
+    files: ["declarations/src/auth/embedded.d.ts"]
+  }));
+  const api = new API({ cwd: root });
+  let publicTypes;
+  try {
+    using snapshot = api.updateSnapshot({ openProjects: [publicTypesConfig] });
+    const project = snapshot.getProject(publicTypesConfig);
+    if (!project) throw new Error("Could not load embedded Worker declarations");
+    publicTypes = project.program.getSourceFileNames();
+  } finally {
+    api.close();
+  }
+  for (const fileName of publicTypes) {
     if (!fileName.startsWith(emitted + sep)) continue;
     const dest = join(pkg, "types", relative(emitted, fileName));
     await mkdir(dirname(dest), { recursive: true });
@@ -49,7 +61,7 @@ try {
   const admin = join(pkg, "bin/nathan-worker-admin.mjs");
   await build({
     entryPoints: [join(root, "scripts/worker-admin.mjs")], outfile: admin, bundle: true,
-    platform: "node", format: "esm", target: "node22"
+    platform: "node", format: "esm", target: "node26"
   });
   await chmod(admin, 0o755);
   await copyFile(join(root, "LICENSE"), join(pkg, "LICENSE"));

@@ -74,7 +74,7 @@ export function renderWranglerConfig(plan, { databaseId, parentWorker } = {}) {
     main: "../../../src/auth/worker.ts",
     // Wrangler runs the build from the process directory: run the kit from the repository root.
     build: { command: "node scripts/build-ui.mjs" },
-    compatibility_date: "2026-10-27",
+    compatibility_date: "2026-11-17",
     compatibility_flags: ["nodejs_compat"],
     workers_dev: false,
     preview_urls: false,

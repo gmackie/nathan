@@ -6,7 +6,7 @@ This is a standalone Cloudflare Worker that walks a customer through deploying a
 
 ## Launch your own installer
 
-Requires Node 22+, Wrangler, a Cloudflare Workers account with an active DNS zone, and a scoped \`CLOUDFLARE_API_TOKEN\` to bootstrap the installer infrastructure.
+Requires Node 26.13.1, Wrangler, a Cloudflare Workers account with an active DNS zone, and a scoped \`CLOUDFLARE_API_TOKEN\` to bootstrap the installer infrastructure.
 
 Create a Cloudflare OAuth client in **Manage Account → OAuth clients**:
 

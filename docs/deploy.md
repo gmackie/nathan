@@ -4,7 +4,7 @@
 
 ## Prerequisites
 
-- Node.js 22+, npm, Wrangler / Cloudflare Workers Paid account.
+- Node.js 26.13.1, npm, Wrangler / Cloudflare Workers Paid account.
 - A Cloudflare-managed active zone for your identity hostname (e.g. `login.example.com`).
 - A Cloudflare API token scoped to the chosen account/zone. Avoid global API keys.
 - A verified email account for administrator bootstrap.

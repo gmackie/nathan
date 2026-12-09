@@ -134,7 +134,7 @@ The bootstrap CLI asks for the installer hostname and Cloudflare OAuth client ID
 
 ## Local setup
 
-Requires **Node.js 22+**. Start by cloning this repository and using the preview commands:
+Requires **Node.js 26.13.1 or later in the 26.x series**. Start by cloning this repository and using the preview commands:
 
 ```sh
 git clone https://github.com/gmackie/nathan.git

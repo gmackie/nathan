@@ -4,7 +4,7 @@
   "account_id": "c07a7e704db1808e1fff91bed2b1cd49",
   "name": "nathan-classcheck-stg-auth",
   "main": "../../src/auth/worker.ts",
-  "compatibility_date": "2026-10-27",
+  "compatibility_date": "2026-11-17",
   "compatibility_flags": [
     "nodejs_compat"
   ],

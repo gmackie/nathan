@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Deployable Cloudflare-native Better Auth identity provider and access gateway",
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^26.13.1"
   },
   "scripts": {
     "build:site": "node scripts/build-site.mjs",
@@ -17,6 +17,7 @@
     "schema:generate": "auth generate --config src/auth/schema-config.ts --output migrations/0002_better_auth.sql --yes --adapter kysely",
     "test": "node scripts/build-ui.mjs && node --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit",
+    "lint": "oxlint src tests scripts",
     "build:ui": "node scripts/build-ui.mjs",
     "build:auth": "node scripts/build-ui.mjs && wrangler deploy --config wrangler.auth.jsonc --dry-run --outdir .nathan/build-auth",
     "build:gateway": "node scripts/build-ui.mjs && wrangler deploy --config wrangler.gateway.jsonc --dry-run --outdir .nathan/build-gateway",
@@ -38,38 +39,39 @@
     "test:gmacko-kit": "node kit/better-auth-gmacko/test/run-matrix.mjs"
   },
   "dependencies": {
-    "@better-auth/core": "1.7.14",
-    "@better-auth/oauth-provider": "1.7.14",
-    "@better-auth/passkey": "1.7.14",
-    "@better-auth/sso": "1.7.14",
+    "@better-auth/core": "1.7.26",
+    "@better-auth/oauth-provider": "1.7.26",
+    "@better-auth/passkey": "1.7.26",
+    "@better-auth/sso": "1.7.26",
     "@cloudflare/kumo": "2.19.0",
     "@phosphor-icons/react": "2.1.10",
-    "@xmldom/xmldom": "^0.9.12",
-    "better-auth": "1.7.14",
-    "jose": "^6.1.0",
+    "@xmldom/xmldom": "0.9.12",
+    "better-auth": "1.7.26",
+    "jose": "6.2.17",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "uqr": "0.1.3",
-    "xml-crypto": "^6.4.0",
+    "xml-crypto": "6.4.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@better-auth/utils": "0.5.1",
-    "@cloudflare/workers-types": "^5.20261001.1",
+    "@cloudflare/workers-types": "5.20261118.1",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@types/node": "^22.0.0",
+    "@types/node": "26.6.6",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
-    "auth": "1.7.14",
+    "auth": "1.7.26",
     "esbuild": "0.28.2",
-    "fast-xml-parser": "5.11.2",
-    "miniflare": "5.20261118.0-beta",
+    "fast-xml-parser": "5.12.1",
+    "miniflare": "4.20260730.0",
+    "oxlint": "1.94.0",
     "samlify": "2.15.1",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.165.0"
+    "typescript": "7.0.2",
+    "wrangler": "4.164.0"
   },
   "overrides": {
-    "@better-auth/core": "1.7.14",
+    "@better-auth/core": "1.7.26",
     "@better-fetch/fetch": "1.3.3"
   }
 }

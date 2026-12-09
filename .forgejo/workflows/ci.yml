@@ -32,7 +32,7 @@ jobs:
         if: steps.superseded.outputs.skip != 'true'
         uses: https://git.forgegraf.com/gmackie/ci-actions/fleet/setup@ddd693744c0254b1cb078eec0e4d5a1bc38f57eb
         with:
-          node-version: '22'
+          node-version: '26.13.1'
           install: "false"
       - name: Verify the original naming illustration
         if: steps.superseded.outputs.skip != 'true'
@@ -49,8 +49,11 @@ jobs:
         if: steps.superseded.outputs.skip != 'true'
         uses: https://git.forgegraf.com/gmackie/ci-actions/fleet/setup@ddd693744c0254b1cb078eec0e4d5a1bc38f57eb
         with:
-          node-version: '22'
+          node-version: '26.13.1'
           npm-install-command: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Lint
+        if: steps.superseded.outputs.skip != 'true'
+        run: npm run lint
       - name: Generate Better Auth SQL schema
         if: steps.superseded.outputs.skip != 'true'
         run: npm run schema:generate

@@ -4,7 +4,7 @@ Use this mode when an application owns its users, sessions, passkeys, and Kumo I
 
 ## Install the Worker package
 
-From the Nathan checkout on Node 22, run `npm ci` and `npm run pack:worker`. Copy `dist/nathan-worker-0.1.0.tgz` to your application's `vendor/` directory, then run this in the application repository.
+From the Nathan checkout on Node 26.13.1, run `npm ci` and `npm run pack:worker`. Copy `dist/nathan-worker-0.1.0.tgz` to your application's `vendor/` directory, then run this in the application repository.
 
 ```sh
 npm install ./vendor/nathan-worker-0.1.0.tgz

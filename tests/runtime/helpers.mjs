@@ -1,9 +1,13 @@
 /** Shared helpers for tests that run built Worker bundles in workerd via Miniflare. */
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { createRequire } from "node:module";
+import { Miniflare } from "miniflare";
 
-export const COMPAT = { compatibilityDate: "2026-10-27", compatibilityFlags: ["nodejs_compat"] };
+// Run the stable Miniflare harness with the same workerd version pinned by Wrangler.
+const wranglerRequire = createRequire(import.meta.resolve("wrangler/package.json"));
+process.env.MINIFLARE_WORKERD_PATH ??= wranglerRequire("workerd").default;
+export const COMPAT = { compatibilityDate: "2026-11-17", compatibilityFlags: ["nodejs_compat"] };
 
 export function bundle(name) {
   const path = ".nathan/build-" + name + "/worker.js";
@@ -62,11 +66,26 @@ export function cookiesOf(response) {
   return jar;
 }
 
-/** Miniflare 5 uses a config schema; convert from the documented v4 option shape. */
+function workerModules(options) {
+  const { modules, scriptPath, ...worker } = options;
+  if (modules !== true || !scriptPath) return options;
+  // These paths point to Wrangler bundles. Let workerd handle built-in dynamic
+  // imports, such as Better Auth's optional import of node:sqlite.
+  return { ...worker, modules: [{ type: "ESModule", path: scriptPath }] };
+}
+
 export async function start(options) {
-  const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, ...COMPAT, ...options }));
-  await mf.ready;
-  return mf;
+  const config = { modules: true, ...COMPAT, ...options };
+  const mf = new Miniflare(config.workers
+    ? { ...config, workers: config.workers.map(workerModules) }
+    : workerModules(config));
+  try {
+    await mf.ready;
+    return mf;
+  } catch (error) {
+    await mf.dispose().catch(() => {});
+    throw error;
+  }
 }
 
 /**

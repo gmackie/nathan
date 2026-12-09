@@ -1,0 +1,12 @@
+{
+  "ignorePatterns": [
+    "node_modules/",
+    ".nathan/",
+    ".wrangler/",
+    "dist/",
+    "coverage/",
+    "src/ui/generated/",
+    "tests/vendor/",
+    "**/*.min.*"
+  ]
+}
