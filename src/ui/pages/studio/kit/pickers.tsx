@@ -57,7 +57,7 @@ function useItems<T>(source: Source<T>, enabled: boolean) {
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(false);
   const latest = useRef(source);
-  latest.current = source;
+  useEffect(() => { latest.current = source; }, [source]);
   const wanted = source.remote ? query.trim() : "";
   useEffect(() => {
     if (!enabled) { setItems([]); setError(null); return; }

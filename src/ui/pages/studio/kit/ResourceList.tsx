@@ -97,7 +97,7 @@ export function ResourceList<T>(props: ResourceListProps<T>) {
   const [typed, setTyped] = useState(props.query ?? "");
   const [page, setPage] = useState(0);
   const notify = useRef(onQueryChange);
-  notify.current = onQueryChange;
+  useEffect(() => { notify.current = onQueryChange; }, [onQueryChange]);
   const first = useRef(true);
   useEffect(() => {
     if (first.current) { first.current = false; return; }

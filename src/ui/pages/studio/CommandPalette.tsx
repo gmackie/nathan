@@ -71,8 +71,9 @@ export function CommandPalette({ open, onClose, areas, flags }: {
   const [found, setFound] = useState<PaletteGroup[]>([]);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<{ lists: string[]; searches: string[] }>({ lists: [], searches: [] });
-  const pages = useMemo(() => pageItems(areas, flags), [areas, flags.fleet, flags.fleetChild]);
-  const finders = useMemo(() => recordFinders(areas, flags), [areas, flags.fleet, flags.fleetChild]);
+  const { fleet, fleetChild } = flags;
+  const pages = useMemo(() => pageItems(areas, { fleet, fleetChild }), [areas, fleet, fleetChild]);
+  const finders = useMemo(() => recordFinders(areas, { fleet, fleetChild }), [areas, fleet, fleetChild]);
 
   // Short lists: read once per opening.
   useEffect(() => {
