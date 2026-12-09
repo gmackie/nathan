@@ -309,8 +309,16 @@ test("sign out everywhere notifies exactly the clients a SCIM deprovisioning not
 
 // ---- Connected apps ------------------------------------------------------------------------------
 
-test("revoking a consent removes it and revokes only that client's tokens for that person", async () => {
+test("revoking a consent ends only that person's grant for that client", async () => {
   const t = setup();
+  const verification = (id, userId, clientId, type = "authorization_code") => t.run(
+    'INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (?,?,?,unixepoch()+600,unixepoch(),unixepoch())',
+    id, id, JSON.stringify({ type, userId, query: { client_id: clientId } }));
+  verification("target-code", BOB.id, "c-web");
+  verification("other-client", BOB.id, "c-cli");
+  verification("other-user", CAROL.id, "c-web");
+  verification("other-purpose", BOB.id, "c-web", "email-verification");
+  t.run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (\'plain\',\'plain\',\'text\',0,0,0)');
   const mark = t.mark();
   const confirm = "CONFIRM REVOKE CONSENT c-web " + BOB.email;
   assert.equal((await t.post("/users/consents/revoke", { userId: BOB.id, clientId: "c-web", confirm: "CONFIRM REVOKE CONSENT c-cli " + BOB.email })).json.error.message, "Exact confirmation required");
@@ -321,6 +329,8 @@ test("revoking a consent removes it and revokes only that client's tokens for th
   assert.ok(t.get('SELECT 1 AS ok FROM "oauthConsent" WHERE "userId"=? AND "clientId"=\'c-web\'', CAROL.id), "another person's consent for the client stays");
   assert.deepEqual([t.revoked("oauthRefreshToken", t.tokens.r1), t.revoked("oauthAccessToken", t.tokens.a1)], [true, true]);
   assert.deepEqual([t.revoked("oauthRefreshToken", t.tokens.r2), t.revoked("oauthRefreshToken", t.tokens.carol)], [false, false]);
+  assert.deepEqual(t.all('SELECT "id" FROM "verification" ORDER BY "id"').map(r => r.id),
+    ["other-client", "other-purpose", "other-user", "plain"]);
   assert.deepEqual(t.deliveries(), [{ client: "c-web", user: BOB.id, session: null, reason: "admin.consent-revoke", state: "pending" }]);
   assert.equal(t.all('SELECT "id" FROM "session" WHERE "userId"=?', BOB.id).length, 3, "sessions stay");
 
@@ -332,6 +342,19 @@ test("revoking a consent removes it and revokes only that client's tokens for th
   assert.deepEqual([cli.json.data.consents, cli.json.data.refreshTokens, cli.json.data.logoutNotifications], [0, 2, 0]);
   assert.deepEqual(t.auditSince(mark).map(r => [r[1], r[2], r[3]]), [["account_consent_revoke", BOB.id, "rejected"], ["account_consent_revoke", BOB.id + ":c-web", "succeeded"],
     ["account_consent_revoke", BOB.id, "rejected"], ["account_consent_revoke", BOB.id + ":c-cli", "succeeded"]]);
+});
+
+test("OIDC access can be revoked when only a pending authorization remains", async () => {
+  const t = setup();
+  t.run('INSERT INTO "oauthClient"("id","clientId","redirectUris","backchannelLogoutUri") VALUES (\'pending\',\'pending\',\'[]\',\'https://app.example.test/logout\')');
+  t.run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (\'pending\',\'pending\',?,unixepoch()+600,unixepoch(),unixepoch())',
+    JSON.stringify({ type: "authorization_code", userId: BOB.id, query: { client_id: "pending" } }));
+  const mark = t.mark();
+  const result = await t.post("/users/consents/revoke", { userId: BOB.id, clientId: "pending", confirm: "CONFIRM REVOKE CONSENT pending " + BOB.email });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.equal(t.get('SELECT id FROM "verification" WHERE id=\'pending\''), null);
+  assert.deepEqual(t.deliveries(), []);
+  assert.deepEqual(t.auditSince(mark).map(r => r.slice(1)), [["account_consent_revoke", BOB.id + ":pending", "succeeded"]]);
 });
 
 test("revoking an MCP connection uses the MCP operation and only works on that person's connection", async () => {

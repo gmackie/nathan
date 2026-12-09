@@ -32,6 +32,7 @@ import { adminOnlyMcpResource, ensureMcpClientLink, GROUP_OWNER_MCP_SCOPE, legac
 import { validateCallbackPath } from "../shared/realm.mjs";
 import { resolveAppearance, AppearanceError } from "../ui/appearance.ts";
 import { isPublicRoutableHost } from "@better-auth/core/utils/host";
+import { authorizationCodeForClient } from "./session-revocation";
 import {
   clientName, validateRedirectUris, validateAdminMcpRedirects, applicationTypeFor, newClientSecret, hashClientSecret,
   MAX_REDIRECT_URIS, ADMIN_MCP_PURPOSE, ADMIN_MCP_CLIENT_SCOPES
@@ -286,8 +287,7 @@ const future = (column: string) =>
  */
 export function grantRevocation(env: AuthEnv, clientId: string): Statement[] {
   return [
-    env.DB.prepare('DELETE FROM "verification" WHERE CASE WHEN json_valid("value") THEN ' +
-      "json_extract(\"value\",'$.type')='authorization_code' AND json_extract(\"value\",'$.query.client_id')=?1 ELSE 0 END").bind(clientId),
+    env.DB.prepare('DELETE FROM "verification" WHERE ' + authorizationCodeForClient("?1")).bind(clientId),
     // Access tokens reference refresh tokens, so they go first.
     ...["oauthAccessToken", "oauthRefreshToken", "oauthConsent"].map(table =>
       env.DB.prepare('DELETE FROM "' + table + '" WHERE "clientId"=?').bind(clientId))

@@ -430,6 +430,7 @@ test("one group: an owner sees what /groups shows them, a member sees their own 
   assert.deepEqual(Object.keys(mine), ["group", "relationship", "can"]);
   assert.deepEqual(mine.group, { id: "team", name: "Platform team", description: "Runs the platform", kind: "static" });
   assert.deepEqual([mine.relationship.member, mine.relationship.ownerRole, mine.relationship.reason, mine.can.changeMembers], [true, null, "manual", false]);
+  assert.equal(mine.relationship.since, page.members.items.find(item => item.id === "eng2").since);
   assert.ok(!JSON.stringify(mine).includes("@"));
   // Not theirs, and not there, look the same; so does a group the caller left.
   for (const group of ["other", "cc5100", "synced", "nope"]) await refused(call(t, "eng2", "nathan_my_group", { group }), "not_found", "Unknown group");

@@ -35,7 +35,7 @@
  */
 import type { AuthEnv } from "./env";
 import { audit } from "./admin-service";
-import { revokeUserSessions } from "./session-revocation";
+import { authorizationCodeForClient, revokeUserSessions } from "./session-revocation";
 import { issuerOf } from "./rbac";
 import { applyMcpOperation } from "./mcp-oauth";
 import { adminProtection, otherActiveAdmins, otherActiveAdminsCount, scimBanReason } from "./scim/lifecycle";
@@ -401,8 +401,9 @@ export async function signOutEverywhere(env: AuthEnv, input: any, actor: string)
 const CLIENT_GRANT = '(EXISTS (SELECT 1 FROM "oauthConsent" WHERE "userId"=?1 AND "clientId"=?2) ' +
   'OR EXISTS (SELECT 1 FROM "oauthAccessToken" WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL) ' +
   'OR EXISTS (SELECT 1 FROM "oauthRefreshToken" WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL))';
+const PENDING_AUTHORIZATION = 'EXISTS (SELECT 1 FROM "verification" WHERE ' + authorizationCodeForClient("?2", "?1") + ')';
 
-/** Removes one OIDC client's consent and revokes that client's tokens for this person. */
+/** Ends one OIDC client's consent, pending authorizations and tokens for this person. */
 export async function revokeConsent(env: AuthEnv, input: any, actor: string) {
   return guarded(env, actor, "account_consent_revoke", input?.userId, async () => {
     const id = accountId(input?.userId), clientId = clientIdOf(input?.clientId);
@@ -413,23 +414,25 @@ export async function revokeConsent(env: AuthEnv, input: any, actor: string) {
       statement('SELECT (SELECT count(*) FROM "oauthConsent" WHERE "userId"=?1 AND "clientId"=?2) AS consents, ' +
         '(SELECT count(*) FROM "oauthAccessToken" WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL) AS accessTokens, ' +
         '(SELECT count(*) FROM "oauthRefreshToken" WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL) AS refreshTokens, ' +
-        '(SELECT count(*) FROM "oauthClient" c WHERE c."clientId"=?2 AND ' + ENABLED_RECIPIENT + ") AS logoutNotifications", id, clientId),
-      // The audit row and the logout notification are written only when there is something to end.
-      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?3,?4,'account_consent_revoke',?5,'succeeded' WHERE " + CLIENT_GRANT,
+        PENDING_AUTHORIZATION + ' AS pendingAuthorization, ' +
+        '(SELECT count(*) FROM "oauthClient" c WHERE c."clientId"=?2 AND ' + ENABLED_RECIPIENT + ' AND ' + CLIENT_GRANT + ") AS logoutNotifications", id, clientId),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?3,?4,'account_consent_revoke',?5,'succeeded' WHERE " + CLIENT_GRANT + " OR " + PENDING_AUTHORIZATION,
         id, clientId, crypto.randomUUID(), actor, id + ":" + clientId),
       statement("INSERT INTO nathan_backchannel_deliveries(id,client_id,user_id,reason) SELECT lower(hex(randomblob(16))), c.\"clientId\", ?1, 'admin.consent-revoke' " +
         'FROM "oauthClient" c WHERE c."clientId"=?2 AND ' + ENABLED_RECIPIENT + " AND " + CLIENT_GRANT, id, clientId),
       statement('UPDATE "oauthAccessToken" SET "revoked"=?3 WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL', id, clientId, now),
       statement('UPDATE "oauthRefreshToken" SET "revoked"=?3 WHERE "userId"=?1 AND "clientId"=?2 AND "revoked" IS NULL', id, clientId, now),
       statement('UPDATE "oauthRefreshToken" SET "rotationReplayResponse"=NULL, "rotationReplayExpiresAt"=NULL WHERE "userId"=?1 AND "clientId"=?2 AND "rotationReplayExpiresAt" IS NOT NULL', id, clientId),
+      statement('DELETE FROM "verification" WHERE ' + authorizationCodeForClient("?2", "?1"), id, clientId),
       statement('DELETE FROM "oauthConsent" WHERE "userId"=?1 AND "clientId"=?2', id, clientId)
     ]);
     const row = (results[0].results?.[0] ?? {}) as Record<string, unknown>;
     const consents = Number(row.consents ?? 0), accessTokens = Number(row.accessTokens ?? 0), refreshTokens = Number(row.refreshTokens ?? 0);
-    if (consents + accessTokens + refreshTokens === 0) throw refuse("Nothing to revoke: this person has no consent or active token for that client");
+    if (!row.pendingAuthorization && consents + accessTokens + refreshTokens === 0)
+      throw refuse("Nothing to revoke: this person has no consent, pending authorization or active token for that client");
     return { id, clientId, revoked: true, consents, accessTokens, refreshTokens,
       logoutNotifications: Number(row.logoutNotifications ?? 0),
-      note: "Consent removed and the client's tokens for this person revoked. The client must ask for consent again." };
+      note: "Consent removed, pending authorizations canceled, and the client's tokens for this person revoked." };
   });
 }
 

@@ -102,6 +102,9 @@ test("the mounted site's member write scope remains explicit in stored and draft
   await s.refused("/mcp/servers/consent-preview", { identifier, draft: { aliases: { "notes:basic": ["groups:manage"] } } }, /sensitive/);
   await s.refused("/mcp/servers/scopes", { op: "scope.update", identifier, scope: "groups:manage", sensitive: false }, /must remain sensitive/);
   assert.equal((await s.call(query)).json.data.scopes.find(s => s.scope === "groups:manage").sensitive, true);
+  const preview = await s.ok("/mcp/servers/consent-preview", { identifier, scope: "notes:read groups:manage" });
+  assert.ok(preview.view.offered.includes("groups:manage"));
+  assert.deepEqual(preview.view.checked, ["notes:read"]);
 });
 
 test("the server list and detail carry what a page per server needs", async t => {
@@ -274,6 +277,46 @@ test("editing one scope at a time keeps the catalog rules: a sensitive scope is 
   // resource.register still replaces the whole catalog, as before.
   const again = await s.ok("/mcp", { op: "resource.register", identifier: R, app: "notes", ...CATALOG });
   assert.deepEqual(again.scopes.map(x => [x.scope, x.sensitive]), [["notes:export", true], ["notes:read", false], ["notes:write", false]]);
+});
+
+test("a scope or alias edit preserves catalog changes committed after its read", async t => {
+  const s = await setup(t);
+  const scopeEdit = body => ["/mcp/servers/scopes", { identifier: R, ...body }];
+  const batch = s.env.DB.batch.bind(s.env.DB);
+  let beforeWrite;
+  s.env.DB.batch = async statements => {
+    if (beforeWrite && statements.some(statement => statement.sql.startsWith("INSERT INTO nathan_security_audit"))) {
+      const mutate = beforeWrite;
+      beforeWrite = undefined;
+      mutate();
+    }
+    return batch(statements);
+  };
+  const restrictScope = scope => s.run("INSERT INTO nathan_mcp_scopes(resource,scope,label,description,sensitive,admin_only) " +
+    "VALUES (?,?,'Administrators','',1,1) ON CONFLICT(resource,scope) DO UPDATE SET sensitive=1,admin_only=1", R, scope);
+
+  // A label edit may start with stored metadata or with a plain application permission.
+  await s.ok(...scopeEdit({ op: "scope.update", scope: "notes:export", sensitive: false, confirm: mcpConfirmations.scopeRelax(R, "notes:export") }));
+  s.run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:archive')");
+  for (const scope of ["notes:export", "notes:archive"]) {
+    beforeWrite = () => restrictScope(scope);
+    await s.refused(...scopeEdit({ op: "scope.update", scope, label: "New label" }), /reload the current catalog/);
+    const current = (await s.detail()).scopes.find(entry => entry.scope === scope);
+    assert.equal(current.adminOnly, true);
+    assert.notEqual(current.label, "New label");
+  }
+
+  beforeWrite = () => {
+    s.run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:purge')");
+    restrictScope("notes:purge");
+  };
+  await s.refused(...scopeEdit({ op: "scope.create", scope: "notes:purge", label: "Purge notes" }), /reload the current catalog/);
+  assert.equal((await s.detail()).scopes.find(entry => entry.scope === "notes:purge").adminOnly, true);
+
+  beforeWrite = () => s.run("UPDATE nathan_mcp_resources SET aliases='{}' WHERE identifier=?", R);
+  await s.refused(...scopeEdit({ op: "alias.set", alias: "notes:reader", scopes: ["notes:read"] }), /reload the current catalog/);
+  assert.deepEqual((await s.detail()).aliases, {});
+  assert.equal(s.audits("mcp_alias_set").at(-1).outcome, "failed");
 });
 
 test("the tool catalog is bounded, flags tools that cannot be called, and is authoritative for the grant check", async t => {

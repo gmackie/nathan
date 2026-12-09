@@ -246,7 +246,7 @@ async function myGroup(env: AuthEnv, userId: string, args: Record<string, any>):
   try { detail = await groupDetail(env, member(userId), args.group, { offset, search: args.search }); }
   catch (error) { if (!(error instanceof GroupRefusal) || error.status !== 404) throw error; }
   const relationship = (role: string | null): Json => ({ member: Boolean(membership), ownerRole: role,
-    ...(membership ? { reason: clip(membership.reason, 16), since: count(membership.since) } : {}) });
+    ...(membership ? { reason: clip(membership.reason, 16), since: epoch(membership.since) ?? 0 } : {}) });
   if (!detail) {
     // Not an owner. A member sees the group's name and their own membership; anyone else sees nothing.
     if (!membership) throw refuse("not_found", "Unknown group", 404);

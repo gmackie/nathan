@@ -30,7 +30,7 @@ import {
   toolFromRow, toolState, validateTool, enforcementState, parseObservedTools, storedScopes,
   validateToolManifest, planToolSync, toolSyncStatements, requireToolChange, syncRelaxes, syncPrunes, toolPruneConfirmation, toolRelaxConfirmation
 } from "../shared/mcp-tools.mjs";
-import { buildConsentView, userPermissions, mcpIssuer, originOf } from "./mcp-oauth";
+import { buildConsentView, defaultConsentSelection, userPermissions, mcpIssuer, originOf } from "./mcp-oauth";
 
 type Statement = { sql: string; params: unknown[] };
 type StoredTool = ReturnType<typeof toolFromRow>;
@@ -121,7 +121,7 @@ async function loadServer(env: AuthEnv, identifierInput: unknown) {
   return {
     identifier, server, app: (apps[0] ?? null) as { id: string; hostname: string; enabled: number; accessMode: string } | null,
     permissions: permissions as { key: string; description: string; source: string }[],
-    metadata, aliases, catalog, scopeNames, sensitiveScopes, scopeSet: new Set(scopeNames),
+    metadata, metadataRows, aliases, catalog, scopeNames, sensitiveScopes, scopeSet: new Set(scopeNames),
     tools: toolRows.map(toolFromRow) as StoredTool[], toolRows, observed: parseObservedTools(server.observed_tools)
   };
 }
@@ -296,7 +296,7 @@ async function commit(env: AuthEnv, actor: string, action: string, target: strin
   } catch (failure) {
     const message = failure instanceof Error ? failure.message : "";
     const error = message.includes("nathan_security_audit.outcome")
-      ? Error("Invalid tool catalog change: reload the current catalog and try again.")
+      ? Error("Invalid catalog change: reload the current catalog and try again.")
       : message.includes("nathan_mcp_tool_limit") ? Error("Too many tools: a server holds at most " + MAX_TOOLS) : failure;
     await audit(env, actor, action, target, "failed").catch(() => {});
     if (error && typeof error === "object") auditedFailures.add(error);
@@ -347,6 +347,22 @@ const scopeMetadataUpsert = (identifier: string, s: { scope: string } & ScopeMet
 const touchServer = (identifier: string): Statement => ({ sql: "UPDATE nathan_mcp_resources SET updated_at=unixepoch() WHERE identifier=?", params: [identifier] });
 const flags = (s: ScopeMetadata) => (s.adminOnly ? " admin-only" : s.sensitive ? " sensitive" : "") + (s.requires.length ? " requires=" + s.requires.join(",") : "");
 
+/** Abort before writing if any part of the catalog used for validation has changed. */
+function requireScopeCatalog(state: ServerState): Statement {
+  const metadata = state.metadataRows.map(row => [row.scope, row.label, row.description, row.group, row.requires, row.sensitive, row.adminOnly]);
+  return {
+    sql: "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+      "SELECT lower(hex(randomblob(16))),'system','mcp_scope_conflict',?1,NULL WHERE " +
+      "NOT EXISTS (SELECT 1 FROM nathan_mcp_resources WHERE identifier=?1 AND app_id=?2 AND full_scope IS ?3 AND aliases=?4) " +
+      "OR (SELECT json_group_array(key) FROM (SELECT key FROM nathan_rbac_permissions WHERE app_id=?2 ORDER BY key LIMIT 500))<>?5 " +
+      "OR (SELECT count(*) FROM nathan_mcp_scopes WHERE resource=?1)<>json_array_length(?6) " +
+      "OR EXISTS (SELECT scope,label,description,group_key,requires,sensitive,admin_only FROM nathan_mcp_scopes WHERE resource=?1 " +
+      "EXCEPT SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6 FROM json_each(?6))",
+    params: [state.identifier, state.server.app_id, state.server.full_scope, state.server.aliases,
+      JSON.stringify(state.permissions.map(permission => permission.key)), JSON.stringify(metadata)]
+  };
+}
+
 export const MCP_SCOPE_OPERATIONS = ["scope.create", "scope.update", "scope.delete", "alias.set", "alias.remove", "full.set"] as const;
 /**
  * POST /mcp/servers/scopes. One scope at a time; the whole catalog is validated by
@@ -364,6 +380,8 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
   const config = storedConfig(state);
   const keys = state.permissions.map(p => p.key);
   const constraints = { sensitiveScopes: state.sensitiveScopes };
+  const save = (action: string, target: string, statements: Statement[]) =>
+    commit(env, actor, action, target, [requireScopeCatalog(state), ...statements]);
 
   if (op === "scope.create") {
     const scope = body.scope;
@@ -378,7 +396,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
     if (!isDescription(described)) throw Error("Invalid permission description: text up to 200 characters");
     // A scope is an application permission. It is created exactly as the RBAC service creates one
     // (the same statement, change-feed row and audit row), in the batch that stores its consent metadata.
-    await commit(env, actor, "mcp_scope_create", identifier + " scope=" + scope + flags(entry), [
+    await save("mcp_scope_create", identifier + " scope=" + scope + flags(entry), [
       permissionUpsert(app, scope, described, "studio"),
       changeStatement({ kind: "permission.upserted", appId: app, detail: { key: scope }, actor }),
       auditStatement(actor, "rbac_permission_upsert", app + ":" + scope, "succeeded"),
@@ -395,7 +413,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
     if (((before?.sensitive || before?.adminOnly) && !entry.sensitive) || (before?.adminOnly && !entry.adminOnly)) {
       if (body.confirm !== mcpConfirmations.scopeRelax(identifier, scope)) throw Error("Explicit confirmation required to make a scope less protected");
     }
-    await commit(env, actor, "mcp_scope_update", identifier + " scope=" + scope + flags(entry), [scopeMetadataUpsert(identifier, entry), touchServer(identifier)]);
+    await save("mcp_scope_update", identifier + " scope=" + scope + flags(entry), [scopeMetadataUpsert(identifier, entry), touchServer(identifier)]);
     return { identifier, app, scope: entry, updated: true };
   }
   if (op === "scope.delete") {
@@ -426,7 +444,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
       if (kept.length) aliases[alias] = kept;
     }
     statements.push({ sql: "UPDATE nathan_mcp_resources SET aliases=?, updated_at=unixepoch() WHERE identifier=?", params: [JSON.stringify(aliases), identifier] });
-    await commit(env, actor, "mcp_scope_delete", identifier + " scope=" + scope + " tools_blocked=" + blocked.length + " roles=" + roles.length, statements);
+    await save("mcp_scope_delete", identifier + " scope=" + scope + " tools_blocked=" + blocked.length + " roles=" + roles.length, statements);
     return { identifier, app, deleted: scope, roles: roles.map(r => r.role), toolsBlocked: blocked,
       note: "The application permission was deleted with the scope. Tools that require it stay in the catalog and cannot be called until they are mapped to existing scopes." };
   }
@@ -440,7 +458,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
     } else config.aliases[alias] = body.scopes;
     const validated = validateResourceConfig(config, keys, constraints);
     const members = validated.aliases[alias] ?? [];
-    await commit(env, actor, op === "alias.set" ? "mcp_alias_set" : "mcp_alias_remove", identifier + " alias=" + alias + (members.length ? " scopes=" + members.join(",") : ""),
+    await save(op === "alias.set" ? "mcp_alias_set" : "mcp_alias_remove", identifier + " alias=" + alias + (members.length ? " scopes=" + members.join(",") : ""),
       [{ sql: "UPDATE nathan_mcp_resources SET aliases=?, updated_at=unixepoch() WHERE identifier=?", params: [JSON.stringify(validated.aliases), identifier] }]);
     return { identifier, aliases: validated.aliases };
   }
@@ -451,7 +469,7 @@ async function scopeOperation(env: AuthEnv, body: any, actor: string): Promise<R
   if (current !== null && body.confirm !== mcpConfirmations.fullChange(identifier)) throw Error("Explicit confirmation required to change the Full access marker");
   config.full = full;
   const validated = validateResourceConfig(config, keys, constraints);
-  await commit(env, actor, "mcp_full_set", identifier + " full=" + (validated.full ?? "none"),
+  await save("mcp_full_set", identifier + " full=" + (validated.full ?? "none"),
     [{ sql: "UPDATE nathan_mcp_resources SET full_scope=?, updated_at=unixepoch() WHERE identifier=?", params: [validated.full, identifier] }]);
   return { identifier, full: validated.full, changed: true,
     ...(current !== null ? { note: "Connections that held " + current + " no longer hold anything through it" } : {}) };
@@ -662,7 +680,7 @@ export async function mcpConsentPreview(env: AuthEnv, body: any) {
   const { view, offered } = buildConsentView({
     ticket: "", clientName: client.client_name, clientId: "nmcp_preview", redirectUri: client.redirect_uris[0],
     resource: { identifier: state.identifier, name: config.name }, email: viewer.email ?? "", catalog, permissions: held, admin,
-    requested, checked: requested, issuerHost: new URL(env.NATHAN_ISSUER).host
+    requested, checked: defaultConsentSelection(env, state.identifier, requested), issuerHost: new URL(env.NATHAN_ISSUER).host
   });
   const { ticket, byScope, ...rest } = view;
   return {

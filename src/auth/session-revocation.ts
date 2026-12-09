@@ -1,3 +1,10 @@
+/** Better Auth stores pending OAuth authorizations with other, unrelated verification records. */
+export function authorizationCodeForClient(client: "?1" | "?2", user?: "?1") {
+  return 'CASE WHEN json_valid("value") THEN json_extract("value",\'$.type\')=\'authorization_code\' ' +
+    'AND json_extract("value",\'$.query.client_id\')=' + client +
+    (user ? ' AND json_extract("value",\'$.userId\')=' + user : '') + ' ELSE 0 END';
+}
+
 /** Revoke every pre-existing session and token, including offline grants. Callers
  * enqueue logout deliveries first, while the tokens still carry their session IDs. */
 export function revokeUserSessions(userId: string, now: string) {

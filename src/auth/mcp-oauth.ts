@@ -624,6 +624,12 @@ async function consentView(env: AuthEnv, ticket: string, data: Ticket, email: st
     catalog, permissions, admin, requested: data.requested, checked, error, issuerHost: new URL(env.NATHAN_ISSUER).host });
 }
 
+export function defaultConsentSelection(env: AuthEnv, resource: string, requested: ReadonlySet<string>) {
+  const checked = new Set(requested);
+  for (const scope of mcpSensitiveScopes(env, resource)) checked.delete(scope);
+  return checked;
+}
+
 async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL) {
   const params = url.searchParams;
   try { single(params); } catch { return mcpErrorPage("Invalid request", "Every authorization parameter must appear once."); }
@@ -655,9 +661,7 @@ async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL)
   const data: Ticket = { clientId: client.client_id, clientName: client.client_name, redirectUri, challenge, state, resource: resource.identifier,
     requested: [...requested], userId: session.user.id, sessionId: session.session.id };
   await putArtifact(env, ticket, "consent", data, MCP_TICKET_SECONDS);
-  const checked = new Set(requested);
-  if (isSiteMcpResource(env, resource.identifier)) checked.delete(MEMBER_GROUP_WRITE_SCOPE);
-  const built = await consentView(env, ticket, data, session.user.email, checked);
+  const built = await consentView(env, ticket, data, session.user.email, defaultConsentSelection(env, resource.identifier, requested));
   if (!built) return mcpErrorPage("Unavailable", "This MCP server is not available.");
   return consentPage(built.view);
 }
