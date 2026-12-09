@@ -12,7 +12,7 @@ Create a Cloudflare OAuth client in **Manage Account → OAuth clients**:
 
 - Authorization Code + Refresh Token; \`client_secret_basic\`; PKCE S256.
 - Redirect URI: \`https://install.example.com/api/callback\` (replace hostname).
-- Grant scopes: \`user-details.read\`, \`account-settings.read\`, \`zone.read\`, \`workers-scripts.admin\`, \`workers-routes.write\`, \`d1.write\`. Verify scope IDs against \`cf oauth-scopes list\` and your client settings. The installer must obtain every scope it needs.
+- Grant `user-details.read`, `account-settings.read`, `zone.read`, `dns.read`, `workers-scripts.write`, `workers-routes.write`, and `d1.write`. The installer reads existing DNS records before attaching a custom domain. Verify the scope names in your Cloudflare OAuth client settings.
 
 Then:
 

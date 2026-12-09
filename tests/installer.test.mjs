@@ -2,7 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
+import { stripJsonc } from "../scripts/lib/wrangler.mjs";
 import { validateAccountId, validateHostname, validateInstallPlan, validateWorkerName, isAllowedOrigin } from "../src/installer/validation.mjs";
+
+test("installer OAuth defaults can inspect DNS and provision Workers and D1", () => {
+  const { vars } = JSON.parse(stripJsonc(readFileSync("wrangler.installer.jsonc", "utf8")));
+  const scopes = new Set(vars.CF_OAUTH_SCOPES.split(/\s+/));
+  for (const scope of ["zone.read", "dns.read", "workers-scripts.write", "workers-routes.write", "d1.write"])
+    assert.ok(scopes.has(scope), "missing " + scope);
+});
+
 test("installer rejects malicious account names and origins",()=>{
   assert.equal(validateAccountId("a".repeat(32)),"a".repeat(32));
   assert.throws(()=>validateAccountId("a".repeat(31)));
