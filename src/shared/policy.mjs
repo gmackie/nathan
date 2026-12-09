@@ -36,8 +36,8 @@ export const isSubjectId = value => typeof value === "string" && value.length > 
  * @typedef {{ id: string, banned: boolean }} UserState
  * @typedef {{ role: string, principalType: "user"|"group", principalId: string }} Grant
  * @typedef {{ key: string, permissions: string[] }} RoleDefinition
- * @typedef {{ app: AppState|null, user: UserState|null, groups: string[], grants: Grant[], roles: RoleDefinition[] }} AccessInput
- * @typedef {"granted"|"signed_in"|"no_grant"|"unknown_app"|"unknown_user"|"app_disabled"|"user_blocked"|"invalid_input"} AccessReason
+ * @typedef {{ app: AppState|null, user: UserState|null, groups: string[], grants: Grant[], roles: RoleDefinition[], tenantGrants?: (Grant & {tenant: string})[] }} AccessInput
+ * @typedef {"granted"|"signed_in"|"no_grant"|"unknown_app"|"unknown_user"|"app_disabled"|"user_blocked"|"invalid_input"|"app_membership_revoked"} AccessReason
  * @typedef {{ allowed: boolean, reason: AccessReason, roles: string[], permissions: string[] }} AccessDecision
  */
 
@@ -65,7 +65,7 @@ const validRole = role => isObject(role) && isRoleKey(role.key)
  */
 export function evaluateAccess(input) {
   if (!isObject(input)) return deny("invalid_input");
-  const { app, user, groups, grants, roles } = input;
+  const { app, user, groups, grants, roles, tenantGrants = [] } = input;
   if (app === null) return deny("unknown_app");
   if (!validApp(app)) return deny("invalid_input");
   if (user === null) return deny("unknown_user");
@@ -73,6 +73,7 @@ export function evaluateAccess(input) {
   if (!Array.isArray(groups) || !groups.every(g => typeof g === "string")) return deny("invalid_input");
   if (!Array.isArray(grants) || !grants.every(validGrant)) return deny("invalid_input");
   if (!Array.isArray(roles) || !roles.every(validRole)) return deny("invalid_input");
+  if (!Array.isArray(tenantGrants) || !tenantGrants.every(g => validGrant(g) && typeof g.tenant === "string")) return deny("invalid_input");
   if (!app.enabled) return deny("app_disabled");
   if (user.banned) return deny("user_blocked");
 
@@ -84,7 +85,9 @@ export function evaluateAccess(input) {
     const applies = grant.principalType === "user" ? grant.principalId === user.id : memberOf.has(grant.principalId);
     if (applies) granted.add(grant.role);
   }
-  if (granted.size === 0)
+  const tenantAccess = tenantGrants.some(grant => definitions.has(grant.role) &&
+    (grant.principalType === "user" ? grant.principalId === user.id : memberOf.has(grant.principalId)));
+  if (granted.size === 0 && !tenantAccess)
     return app.accessMode === "any_signed_in" ? { allowed: true, reason: "signed_in", roles: [], permissions: [] } : deny("no_grant");
   const permissions = new Set();
   for (const role of granted) for (const permission of definitions.get(role) ?? []) permissions.add(permission);

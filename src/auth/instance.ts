@@ -24,7 +24,10 @@ import { supersedeUnprovenAccount } from "./admission-policy.mjs";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, guardRefreshGrantAge, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
-const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE];
+import { APP_API_SCOPES, appApiResource, appClaimExtension, boundApp } from "./app-claims";
+import { APP_CLAIM_NAME } from "../shared/app-claim.mjs";
+
+const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE, ...APP_API_SCOPES];
 import {ssoPluginOptions} from "./saml-policy.mjs";
 import { nathanDatabaseHooks } from "./database-hooks";
 import { enrollmentCodeRefusal, enrollmentGuardedD1 } from "./enrollment-code-guard";
@@ -119,6 +122,13 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           (["/sign-in/email", "/sign-up/email", "/send-verification-email"].includes(ctx.path) &&
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
+        if (ctx.path === "/oauth2/authorize") {
+          const settings = (ctx as { authorizeSettings?: { isAuthorize?: boolean } }).authorizeSettings ?? { isAuthorize: true };
+          const input = ctx.method === "POST" && settings.isAuthorize === true ? ctx.body : ctx.query;
+          if (typeof input?.client_id === "string" && await boundApp(env, input.client_id, "oidc") &&
+              typeof input.scope === "string" && !input.scope.split(/\s+/).includes("openid"))
+            throw new APIError("BAD_REQUEST", { error: "invalid_scope", error_description: "This application requires the openid scope" });
+        }
         await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
         await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
@@ -310,7 +320,11 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         refreshTokenExpiresIn: 30 * 24 * 60 * 60,
         refreshTokenReuseInterval: 60,
         // NATH-15: principal_kind, the roles hint and passkey evidence claims (docs/gatekeeper.md).
-        extensions: [nathanAccessTokenExtension(env)],
+        extensions: [nathanAccessTokenExtension(env), appClaimExtension(env)],
+        advertisedMetadata: { claims_supported: [
+          "sub", "iss", "aud", "exp", "iat", "sid", "scope", "azp",
+          "name", "picture", "given_name", "family_name", "email", "email_verified", APP_CLAIM_NAME
+        ] },
         resources: [{
           identifier: issuer.origin + "/mcp",
           // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
@@ -321,6 +335,10 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           // NATH-13: Gatekeeper's directory reads (client-credentials machine clients only).
           identifier: issuer.origin + "/directory",
           allowedScopes: ["nathan:directory.read"],
+          accessTokenTtl: 300
+        }, {
+          identifier: appApiResource(env),
+          allowedScopes: APP_API_SCOPES,
           accessTokenTtl: 300
         }, {
           identifier: issuer.origin + "/people",

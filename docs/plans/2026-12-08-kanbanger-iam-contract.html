@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nathan as Kanbanger's IAM — Implementation Plan</title>
+<style>
+  :root {
+    --bg: #f4efe4; --surface: #fffaf0; --ink: #1d2433; --muted: #6b6457;
+    --line: #ddd3bf; --accent: #c4511c; --accent-soft: #f6dccb;
+    --warn: #8a5a00; --warn-soft: #f7e7bf; --bad: #a3271f; --bad-soft: #f5d3cf;
+    --info: #1f5c8a; --info-soft: #d6e6f2; --ok: #2d6a3e; --ok-soft: #d7ebd9;
+    --display: "Avenir Next Condensed", "Futura", "Avenir Next", "Segoe UI", sans-serif;
+    --body: "Iowan Old Style", Palatino, Georgia, serif;
+    --mono: "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.62 var(--body);
+    background-image: radial-gradient(circle at 1px 1px, rgba(29,36,51,.06) 1px, transparent 0); background-size: 18px 18px; }
+  main { max-width: 900px; margin: 0 auto; padding: 0 1.25rem 5rem; }
+  header.hero { background: linear-gradient(120deg, #1d2433 0%, #2b3550 55%, #c4511c 140%); color: #fbf3e4; padding: 3.5rem 1.25rem 2.25rem; margin-bottom: 2rem; border-bottom: 6px solid var(--accent); }
+  .hero-inner { max-width: 900px; margin: 0 auto; }
+  .kicker { font: 700 .78rem var(--display); text-transform: uppercase; letter-spacing: .22em; color: #f1a27c; margin-bottom: .6rem; }
+  h1 { font: 800 2.5rem/1.1 var(--display); letter-spacing: -.01em; margin: 0 0 .6rem; }
+  .meta { color: #d8cdb8; font: .9rem var(--display); }
+  .meta span + span::before { content: "·"; margin: 0 .5rem; }
+  .hero .meta code { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.2); color: #fbf3e4; }
+  h2 { font: 800 1.45rem var(--display); text-transform: uppercase; letter-spacing: .04em; margin: 2.8rem 0 .8rem; padding-bottom: .3rem; border-bottom: 3px double var(--line); }
+  h2::before { content: "▍"; color: var(--accent); }
+  h3 { font: 700 1.1rem var(--display); margin: 1.5rem 0 .5rem; }
+  p { margin: .5rem 0 1rem; }
+  .badge { display: inline-block; padding: .1rem .6rem; border-radius: 4px; font: 700 .72rem var(--display); letter-spacing: .05em; text-transform: uppercase; vertical-align: middle; }
+  .badge.draft { background: var(--info-soft); color: var(--info); }
+  .badge.inreview { background: var(--warn-soft); color: var(--warn); }
+  .badge.approved, .badge.done { background: var(--ok-soft); color: var(--ok); }
+  .badge.risk { background: var(--warn-soft); color: var(--warn); }
+  .badge.blocked { background: var(--bad-soft); color: var(--bad); }
+  .badge.todo { background: var(--line); color: var(--muted); }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; margin: 1.5rem 0; }
+  .stat { background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--accent); border-radius: 6px; padding: .9rem 1rem; }
+  .stat b { display: block; font: 800 2rem/1.1 var(--display); color: var(--accent); }
+  .stat span { color: var(--muted); font: .78rem var(--display); text-transform: uppercase; letter-spacing: .08em; }
+  .progress { display: flex; gap: 4px; height: 10px; margin: .5rem 0 2rem; }
+  .progress i { flex: 1; border-radius: 2px; background: var(--line); }
+  .progress i.done { background: var(--ok); } .progress i.active { background: var(--info); }
+  table { width: 100%; border-collapse: collapse; margin: .75rem 0 1.25rem; font-size: .9rem; background: var(--surface); }
+  th { text-align: left; color: var(--muted); font: 700 .74rem var(--display); text-transform: uppercase; letter-spacing: .06em; background: #efe6d3; }
+  th, td { padding: .5rem .6rem; border: 1px solid var(--line); vertical-align: top; }
+  .scroll { overflow-x: auto; }
+  code { background: #efe6d3; border: 1px solid var(--line); border-radius: 3px; padding: .05rem .3rem; font: .84em var(--mono); }
+  pre { background: #1d2433; color: #f3ead8; border-radius: 6px; padding: 1rem; overflow-x: auto; font: .83rem/1.5 var(--mono); }
+  pre code { border: none; background: none; padding: 0; color: inherit; }
+  ul, ol { padding-left: 1.3rem; } li { margin: .2rem 0; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 1rem 1.2rem; margin: 1rem 0; }
+  .goals, .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .modes { grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 760px) { .goals, .modes { grid-template-columns: 1fr; } }
+  .goals h3, .modes h3 { margin-top: 0; }
+  .modes .card { border-top: 4px solid var(--info); }
+  details { border: 1px solid var(--line); border-radius: 6px; padding: .55rem .9rem; margin: .6rem 0; background: var(--surface); }
+  summary { cursor: pointer; font: 700 1em var(--display); }
+  .callout { border-left: 4px solid var(--warn); background: var(--warn-soft); padding: .75rem 1rem; margin: 1rem 0; border-radius: 0 6px 6px 0; }
+  .callout.decide { border-color: var(--info); background: var(--info-soft); }
+  .callout.gate { border-color: var(--bad); background: var(--bad-soft); }
+  figure.diagram { margin: 1.25rem 0 .25rem; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 1rem; overflow-x: auto; text-align: center; }
+  figure.diagram svg { max-width: 100%; height: auto; }
+  figure.diagram figcaption { color: var(--muted); font: .85rem var(--display); margin-top: .6rem; }
+  svg text { font-family: "Avenir Next", "Segoe UI", sans-serif; }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="hero-inner">
+    <div class="kicker">Implementation Plan · Nathan side</div>
+    <h1>Nathan as Kanbanger's IAM: tenant roles, the <code style="font-size:.8em">kanbanger</code> claim and three auth modes <span class="badge approved">Approved</span></h1>
+    <p class="meta"><span>2026-12-08</span><span>Nathan</span><span>companion: Kanbanger appflare plan (auth section)</span></p>
+  </div>
+</header>
+<main>
+
+<div class="stats">
+  <div class="stat"><b>7</b><span>Phases</span></div>
+  <div class="stat"><b>1</b><span>Migration (0054)</span></div>
+  <div class="stat"><b>3</b><span>Claim, entitlements and tenant API</span></div>
+  <div class="stat"><b>v1</b><span>Versioned contract</span></div>
+  <div class="stat"><b>Local</b><span>Implementation and verification</span></div>
+</div>
+<div class="progress" aria-label="Phase progress"><i class="done"></i><i class="done"></i><i class="done"></i><i class="done"></i><i class="done"></i><i class="done"></i><i></i></div>
+
+<h2>Overview</h2>
+<p>The Nathan implementation is in the worktree. The <a href="#wire-contract">v1 wire contract</a> below is the Kanbanger adapter handoff. Production enablement requires the staging and independent review gates.</p>
+<p>Kanbanger needs three things from its identity provider: who the person is, whether they are an <b>instance administrator</b>, and <b>which workspaces they belong to with which role</b>. Nathan already covers the first two through per-application RBAC (<code>docs/rbac.md</code>). It cannot express the third: Nathan grants a role to a user or group <em>for a whole application</em>, and a workspace is a resource inside the application.</p>
+<p>This plan adds one narrow concept to Nathan: <b>application tenants</b>. An application can declare some of its roles as <em>tenant-scoped</em>, register tenant keys (Kanbanger workspaces), and grant tenant-scoped roles per tenant to users or groups. Everything else reuses what exists: the single evaluator, the change feed, the audit trail, Studio, the CLI and the manifest sync. Nathan then publishes the result in two forms that share a single schema:</p>
+<ul>
+  <li>a <b><code>kanbanger</code> claim</b> on the ID token and UserInfo for OIDC clients bound to the app (modes 2 and 3), and</li>
+  <li>an <b>app-scoped entitlements API</b> that returns the same object on demand (mode 1, and freshness between sign-ins in every mode).</li>
+</ul>
+<p>Kanbanger reads that object and reconciles its local membership rows. One reconcile function serves all three modes.</p>
+
+<div class="callout decide"><b>Decisions recorded 2026-12-08</b>
+<ul>
+<li>Workspace creation, member management and invitations work from Kanbanger through Nathan in v1.</li>
+<li>Kanbanger enforces 60-second entitlement freshness and fails closed at expiration.</li>
+<li>Access supplies identity in mode 1. Nathan supplies roles in all three modes.</li>
+<li>Instance administration requires Nathan passkey sign-in in every mode.</li>
+</ul></div>
+<div class="callout gate"><b>Nathan is experimental.</b> Nothing in this plan makes the hosted Kanbanger installation production-ready on Nathan IAM by itself. The gating work is listed under <a href="#gates">Production gates</a>. Per Nathan's release policy, PRs stay draft until the staging OIDC flows, the self-hosted install drill and an independent security review are complete.</div>
+
+<h2>Goals &amp; Non-goals</h2>
+<div class="goals">
+  <div class="card"><h3>Goals</h3><ul>
+    <li>Nathan is the source of truth for Kanbanger's instance admin flag, workspace membership and workspace role, in every mode.</li>
+    <li>A versioned, published claim contract (<code>v: 1</code>) that self-hosters can implement against with their own Nathan.</li>
+    <li>Demotion and revocation reach Kanbanger within a bounded time, not only at the next sign-in.</li>
+    <li>Generic in Nathan: "tenants" works for any app, and Kanbanger is its first profile.</li>
+    <li>No change to existing apps' decisions. The legacy RBAC behaviour is byte-for-byte unchanged unless an app declares tenant roles.</li>
+  </ul></div>
+  <div class="card"><h3>Non-goals</h3><ul>
+    <li>A policy language, conditions or per-issue/per-project rules. These stay in Kanbanger (or Gatekeeper).</li>
+    <li>Kanbanger's permission matrix (what a <code>member</code> may do). Kanbanger keeps it. Nathan supplies roles, not permissions, for tenants.</li>
+    <li>Editing the Kanbanger repo. Its side is specified in the <a href="#adapter">adapter section</a>.</li>
+    <li>Delivery of workspace invitation emails. Kanbanger sends them and Nathan stores and accepts the pending grant.</li>
+    <li>Moving the hosted Kanbanger installation's data. Kanbanger's D1 stays where it is.</li>
+  </ul></div>
+</div>
+
+<h2>The three modes</h2>
+<div class="modes">
+  <div class="card"><h3>1 · Access over everything</h3><p>Access is in front of Kanbanger and Nathan's admin host. Kanbanger trusts the verified <code>Cf-Access-Jwt-Assertion</code> for <b>authentication</b>. It still takes <b>roles from Nathan</b> through the entitlements API.</p></div>
+  <div class="card"><h3>2 · Access for the IAM suite</h3><p>Nathan's Studio, People and MCP admin run on an Access-protected admin host. Public OIDC stays on the issuer host. Kanbanger has no Access and signs users in with Nathan OIDC.</p></div>
+  <div class="card"><h3>3 · No Access</h3><p>Nathan protects Studio itself (allowlisted, enrolled admins with passkey step-up). Kanbanger signs in with Nathan OIDC. Kanbanger can't tell this mode from mode 2.</p></div>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 300" width="900" role="img" aria-label="Three deployment modes">
+  <defs><marker id="pm-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b6457"/></marker></defs>
+  <g font-size="12" fill="#1d2433">
+    <rect x="10" y="10" width="280" height="280" rx="8" fill="#fffaf0" stroke="#ddd3bf"/>
+    <text x="150" y="32" text-anchor="middle" font-weight="700">Mode 1 · Access over everything</text>
+    <rect x="100" y="50" width="100" height="30" rx="15" fill="#d6e6f2" stroke="#1f5c8a"/><text x="150" y="70" text-anchor="middle">Browser</text>
+    <rect x="80" y="105" width="140" height="32" rx="4" fill="#f7e7bf" stroke="#8a5a00"/><text x="150" y="126" text-anchor="middle">Cloudflare Access</text>
+    <rect x="25" y="175" width="110" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="80" y="196" text-anchor="middle">Kanbanger</text>
+    <rect x="165" y="175" width="110" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="220" y="196" text-anchor="middle">Nathan admin</text>
+    <rect x="95" y="240" width="110" height="34" rx="4" fill="#f6dccb" stroke="#c4511c"/><text x="150" y="261" text-anchor="middle">Nathan issuer</text>
+    <line x1="150" y1="80" x2="150" y2="104" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="130" y1="137" x2="90" y2="174" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="170" y1="137" x2="210" y2="174" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="95" y1="209" x2="130" y2="239" stroke="#c4511c" stroke-dasharray="4 3" marker-end="url(#pm-a)"/>
+    <text x="40" y="232" fill="#c4511c" font-size="10">entitlements</text>
+
+    <rect x="310" y="10" width="280" height="280" rx="8" fill="#fffaf0" stroke="#ddd3bf"/>
+    <text x="450" y="32" text-anchor="middle" font-weight="700">Mode 2 · Access for the IAM suite</text>
+    <rect x="400" y="50" width="100" height="30" rx="15" fill="#d6e6f2" stroke="#1f5c8a"/><text x="450" y="70" text-anchor="middle">Browser</text>
+    <rect x="325" y="115" width="110" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="380" y="136" text-anchor="middle">Kanbanger</text>
+    <rect x="465" y="115" width="110" height="32" rx="4" fill="#f7e7bf" stroke="#8a5a00"/><text x="520" y="136" text-anchor="middle">Access</text>
+    <rect x="465" y="175" width="110" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="520" y="196" text-anchor="middle">Nathan admin</text>
+    <rect x="325" y="240" width="130" height="34" rx="4" fill="#f6dccb" stroke="#c4511c"/><text x="390" y="261" text-anchor="middle">Nathan issuer (public)</text>
+    <line x1="435" y1="80" x2="395" y2="114" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="465" y1="80" x2="505" y2="114" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="520" y1="147" x2="520" y2="174" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="380" y1="149" x2="385" y2="239" stroke="#c4511c" marker-end="url(#pm-a)"/>
+    <text x="388" y="200" fill="#c4511c" font-size="10">OIDC + PKCE</text>
+
+    <rect x="610" y="10" width="280" height="280" rx="8" fill="#fffaf0" stroke="#ddd3bf"/>
+    <text x="750" y="32" text-anchor="middle" font-weight="700">Mode 3 · No Access</text>
+    <rect x="700" y="50" width="100" height="30" rx="15" fill="#d6e6f2" stroke="#1f5c8a"/><text x="750" y="70" text-anchor="middle">Browser</text>
+    <rect x="625" y="115" width="110" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="680" y="136" text-anchor="middle">Kanbanger</text>
+    <rect x="765" y="115" width="115" height="34" rx="4" fill="#fff" stroke="#1d2433"/><text x="822" y="131" text-anchor="middle">Nathan Studio</text><text x="822" y="144" text-anchor="middle" font-size="10">passkey step-up</text>
+    <rect x="625" y="240" width="130" height="34" rx="4" fill="#f6dccb" stroke="#c4511c"/><text x="690" y="261" text-anchor="middle">Nathan issuer</text>
+    <line x1="735" y1="80" x2="695" y2="114" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="765" y1="80" x2="805" y2="114" stroke="#6b6457" marker-end="url(#pm-a)"/>
+    <line x1="680" y1="149" x2="688" y2="239" stroke="#c4511c" marker-end="url(#pm-a)"/>
+    <text x="690" y="200" fill="#c4511c" font-size="10">OIDC + PKCE</text>
+  </g>
+</svg>
+<figcaption>Where the trust boundary sits in each mode. Dashed: the server-to-server entitlements call (available in every mode, required in mode 1).</figcaption>
+</figure>
+<details class="mermaid-source"><summary>Diagram source (mermaid)</summary><pre><code>flowchart LR
+  subgraph M1["Mode 1 · Access over everything"]
+    U1([Browser]) --&gt; A1{{Cloudflare Access}}
+    A1 --&gt;|Cf-Access-Jwt-Assertion| K1[Kanbanger]
+    A1 --&gt; S1[Nathan admin]
+    K1 -.-&gt;|entitlements API, client credentials| N1[(Nathan issuer)]
+  end
+  subgraph M2["Mode 2 · Access for IAM only"]
+    U2([Browser]) --&gt; K2[Kanbanger]
+    K2 --&gt;|OIDC code + PKCE| N2[(Nathan issuer, public)]
+    U2 --&gt; A2{{Access}} --&gt; S2[Nathan admin host]
+  end
+  subgraph M3["Mode 3 · No Access"]
+    U3([Browser]) --&gt; K3[Kanbanger]
+    K3 --&gt;|OIDC code + PKCE| N3[(Nathan issuer)]
+    U3 --&gt; S3[Nathan Studio, passkey step-up]
+  end</code></pre></details>
+
+<div class="callout decide"><b>Decision for mode 1: roles still come from Nathan, through the entitlements API.</b> Kanbanger does not fall back to its own roles.
+<ul>
+  <li><b>Access-forwarded claims are not relied on.</b> Access's application JWT is built from whatever login method Access used (Nathan, Google, one-time PIN…). Custom IdP claims are not part of a stable contract there, and they could not change between sign-ins anyway.</li>
+  <li><b>A pull API gives mode 1 the same freshness as modes 2 and 3</b>, and gives Kanbanger one code path: "get the claim object, reconcile".</li>
+  <li><b>Kanbanger-local roles stay available only as an explicit, separate configuration</b> (Access with no Nathan configured at all, bootstrapped by <code>ADMIN_EMAILS</code>). It is never an automatic fallback. If Nathan is configured but unreachable or misconfigured, Kanbanger fails closed.</li>
+</ul></div>
+
+<h2 id="model">Nathan model change: application tenants</h2>
+<p>Migration <code>0054_app_tenants.sql</code>. Only additive: no existing table is rebuilt and no existing grant changes meaning.</p>
+<div class="scroll"><table>
+<tr><th>Change</th><th>Holds</th><th>Notes</th></tr>
+<tr><td><code>nathan_rbac_roles.scope</code></td><td><code>'app'</code> (default) or <code>'tenant'</code></td><td>Existing roles stay <code>app</code>. A tenant role can be granted only per tenant, and an app role only app-wide.</td></tr>
+<tr><td><code>nathan_app_tenants</code></td><td><code>(app_id, key)</code>, <code>name</code>, <code>disabled</code>, <code>created_by</code></td><td>Key <code>^[a-z0-9][a-z0-9-]{0,47}$</code>, <b>immutable</b>. Kanbanger maps it to a workspace. 1,000 tenants per app.</td></tr>
+<tr><td><code>nathan_rbac_tenant_grants</code></td><td><code>(app, tenant, role) → user | group</code></td><td>FK-cascades with tenant and role. User-delete triggers emit feed rows like 0011's.</td></tr>
+<tr><td><code>nathan_app_claim_profiles</code></td><td><code>app_id</code>, <code>claim_name</code>, <code>tenants_field</code>, <code>admin_role</code>, <code>tenant_role_order</code> (JSON)</td><td>Kanbanger's profile: <code>kanbanger</code> / <code>workspaces</code> / <code>instance_admin</code> / <code>["owner","admin","member","guest"]</code>.</td></tr>
+<tr><td><code>nathan_client_apps</code></td><td><code>client_id → app_id</code></td><td>Administrator-set and audited. Only a bound client gets the claim, and its token exchange enforces the app decision (below).</td></tr>
+</table></div>
+<p><b>Evaluator.</b> <code>evaluateAccess</code> gains an optional <code>tenantGrants</code> input. A tenant grant counts toward <code>allowed</code> (reason <code>granted</code>) in <code>approved</code> mode, so admins don't have to grant twice. Tenant roles never appear in the app-wide <code>roles</code>/<code>permissions</code>. A new pure function, <code>tenantRoles(decision, tenantGrants, order)</code>, resolves one role per tenant: the highest in the declared order wins across direct and group grants. Disabled tenants are dropped. Blocked users, disabled apps and suspended app memberships still deny, with no tenants. Existing callers that pass no tenant grants get identical results. A property test over the current fixture set proves that.</p>
+<p><b>Manifest.</b> <code>applications[].rbac.roles.&lt;key&gt;.scope: "tenant"</code> and <code>applications[].rbac.claim</code> declare the profile as code. Tenants and grants are never code, as today. <code>nathan rbac plan|sync</code> and the Studio <code>sync</code> op learn both fields.</p>
+
+<details><summary>Kanbanger's Nathan manifest (shipped as <code>templates/apps/kanbanger.json</code>)</summary>
+<pre><code>{
+  "id": "kanbanger",
+  "kind": "oidc",
+  "rbac": {
+    "accessMode": "approved",
+    "permissions": { "kanbanger:use": "Use Kanbanger", "kanbanger:administer": "Administer the Kanbanger instance" },
+    "roles": {
+      "instance_admin": { "description": "Kanbanger instance administrator", "permissions": ["kanbanger:use", "kanbanger:administer"] },
+      "user":           { "description": "May sign in without a workspace", "permissions": ["kanbanger:use"] },
+      "owner":  { "scope": "tenant", "description": "Workspace owner",  "permissions": ["kanbanger:use"] },
+      "admin":  { "scope": "tenant", "description": "Workspace admin",  "permissions": ["kanbanger:use"] },
+      "member": { "scope": "tenant", "description": "Workspace member", "permissions": ["kanbanger:use"] },
+      "guest":  { "scope": "tenant", "description": "Workspace guest",  "permissions": ["kanbanger:use"] }
+    },
+    "claim": { "name": "kanbanger", "tenantsField": "workspaces", "adminRole": "instance_admin",
+               "tenantRoleOrder": ["owner", "admin", "member", "guest"] }
+  }
+}</code></pre></details>
+
+<h2 id="registration">Registering Kanbanger in Nathan</h2>
+<ol>
+  <li><b>App and roles:</b> <code>nathan rbac sync kanbanger --apply</code> with the template. This registers <code>kanbanger</code> <b>disabled</b> in <code>approved</code> mode (<code>docs/quickstart-rbac.md</code> step 2).</li>
+  <li><b>OIDC client</b> (all modes, for passkey administration in mode 1): a confidential web client in Studio with the exact callback <code>https://&lt;kanbanger host&gt;/api/auth/oauth2/callback/nathan</code>, public subjects, scopes <code>openid email profile</code>, back-channel logout to Kanbanger, then <b>Bind client to app → kanbanger</b> (new Studio op <code>client.app</code>, needs confirmation <code>CONFIRM BIND CLIENT &lt;id&gt; TO &lt;app&gt;</code>).</li>
+  <li><b>Entitlements client</b> (required for the 60-second freshness guarantee): <code>machine.create</code> with the new audience <code>&lt;issuer origin&gt;/entitlements</code>, scopes <code>nathan:entitlements.read</code> and, for provisioning, <code>nathan:tenants.write</code>, bound to <code>kanbanger</code>. Its secret is shown once.</li>
+  <li><b>Tenants and grants:</b> Studio → Roles and access → <b>Tenants</b> (new tab): create <code>acme</code>, grant <code>owner</code> to a user or group. Grant <code>instance_admin</code> app-wide to the operators.</li>
+  <li><b>Enable</b> the app (existing confirmation).</li>
+</ol>
+<p>Use <code>nathan app add kanbanger --template kanbanger</code> for the manifest entry and <code>nathan app verify kanbanger</code> to check the configured installation. The verifier reports the issuer, binding IDs and configuration results.</p>
+
+<h2 id="contract">The claim contract (<code>kanbanger</code>, v1)</h2>
+<pre><code>"kanbanger": {
+  "v": 1,
+  "admin": false,
+  "workspaces": { "acme": "owner", "ops": "member" }
+}</code></pre>
+<div class="scroll"><table>
+<tr><th>Field</th><th>Rule</th></tr>
+<tr><td><code>v</code></td><td>Contract major version. Kanbanger refuses a claim whose <code>v</code> it does not know. Fields added within v1 are optional and ignorable.</td></tr>
+<tr><td><code>admin</code></td><td><code>true</code> iff the evaluator allows the user and they hold the app role named by <code>adminRole</code> (directly or through a group). On the ID token and UserInfo, the exact live Nathan session must also have verified passkey evidence. Entitlements report the current role. Kanbanger requires both the verified session claim plus current <code>claim.admin</code> and <code>adminSessionActive</code> for effective instance administration.</td></tr>
+<tr><td><code>admin_step_up</code></td><td>Optional boolean. True when the administrator role exists and the sign-in session lacks passkey evidence.</td></tr>
+<tr><td><code>workspaces</code></td><td><b>Complete and authoritative</b> for Nathan-managed memberships. A key that is absent means "not a member". It holds one role per enabled tenant, the highest in <code>tenantRoleOrder</code>. Keys are tenant keys, not display names. Capped at 200 entries: Nathan refuses a grant that would take a user past it, and refuses to issue rather than truncate. A truncated claim would silently demote.</td></tr>
+<tr><td>absence</td><td>The claim is <b>omitted</b> for an unbound client. For a bound client, a denied user never gets tokens at all (below), so "bound client, no claim" is an error Kanbanger must treat as fail-closed.</td></tr>
+</table></div>
+<p><b>Where it goes: the ID token and UserInfo, both with the same object.</b> The ID token is the primary source. It is signed, its audience is Kanbanger's client, and better-auth's generic OAuth plugin already reads it at sign-in with no extra round trip. UserInfo carries the same object for RPs that prefer it. It is <b>not</b> placed on access tokens: Kanbanger mints its own sessions and tokens, and Nathan's existing access-token <code>roles</code> hint stays unchanged. Discovery advertises <code>kanbanger</code> in <code>claims_supported</code> alongside the standard claims, so Kanbanger can check at boot that its issuer speaks v1. Both hooks are the supported <code>oauthProvider({extensions:[{claims:{idToken, userInfo}}]})</code> API in better-auth 1.7.14, and they are strictly additive.</p>
+<p><b>Enforcement at Nathan.</b> For a client bound to an app, the token endpoint (code exchange and refresh) runs the evaluator and answers <code>invalid_grant</code> when the user is not allowed: no grant and no tenant grant, banned, app disabled or membership suspended. This extends the rule that already applies to dedicated customer issuers. The authorization endpoint shows a "You don't have access to Kanbanger" page before consent, so users don't land on a raw OAuth error.</p>
+<p><b>Entitlements API.</b> <code>GET /apps/v1/entitlements?subject=&lt;iss&gt;%23&lt;sub&gt;</code> or <code>?email=&lt;verified email&gt;</code>, with a bearer <code>at+jwt</code> from the bound machine client (<code>aud = &lt;origin&gt;/entitlements</code>, scope <code>nathan:entitlements.read</code>, re-checked on every call as the directory API does).</p>
+<pre><code>{ "sub": "u1", "subject": "https://login.example.com/api/auth#u1", "email": "a@example.com",
+  "active": true, "allowed": true, "reason": "granted",
+  "claim": { "v": 1, "admin": false, "workspaces": { "acme": "owner" } },
+  "adminSessionActive": false, "observedAt": "2026-12-08T12:00:00.000Z", "maxAgeSeconds": 60 }</code></pre>
+<ul>
+  <li>It answers <b>only for the client's bound app</b>. It never exposes other apps, groups or grants. The directory API stays Gatekeeper's.</li>
+  <li>An email lookup matches only a Nathan user whose email is <b>verified</b>. For users with no relation to the app (no grant, no tenant grant and no <code>any_signed_in</code>), it returns <code>404</code>, the same as for unknown addresses, so a Kanbanger client cannot probe Nathan's wider directory.</li>
+  <li>It is rate-limited per client (600 reads or 120 writes per fixed minute) and <code>Cache-Control: no-store</code>. Reads are not audited. Every write behind them is.</li>
+</ul>
+
+<h3 id="tenant-api">Tenant provisioning API</h3>
+<p>The app-bound machine client calls the API for the same app. The app asserts the acting Nathan subject for ordinary workspace operations. Nathan reloads the actor's current roles. Instance-admin operations additionally require a signed Nathan ID token for the same subject and a bound OIDC client, with a live passkey-authenticated session. The ID token stays server-side.</p>
+<div class="scroll"><table>
+<tr><th>Call</th><th>Authorization and effect</th></tr>
+<tr><td><code>POST /apps/v1/tenants</code> with <code>{actor,key,name}</code></td><td>An allowed actor if the profile permits self-service workspace creation, or a passkey-backed instance administrator. Atomically creates the tenant and grants the creator owner.</td></tr>
+<tr><td><code>PUT /apps/v1/tenants/{key}/members</code> with <code>{actor,subject|email,role}</code> (issuer-qualified subject)</td><td>A workspace owner or admin, or a passkey-backed instance administrator. Admins cannot promote to owner or modify an owner. An email without a verified account receives a pending grant.</td></tr>
+<tr><td><code>DELETE /apps/v1/tenants/{key}/members/{id}</code> with <code>{actor}</code> and <code>?kind=email</code> for email targets</td><td>The same authority, or the member removing their own app-managed grant, subject to the last-owner rule. Studio and group grants are outside the machine client's write authority.</td></tr>
+<tr><td><code>GET /apps/v1/tenants/{key}/members?actor=</code></td><td>A workspace member or passkey-backed instance administrator. Pending invitation details are limited to workspace managers.</td></tr>
+</table></div>
+<p>Invitations match exact verified email before materializing. A separate app policy permits creating a Nathan account-admission invitation for invitation-only instances. Account admission and workspace assignment have independent checks.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" width="760" role="img" aria-label="Sign-in and refresh sequence">
+  <defs><marker id="pf-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1d2433"/></marker></defs>
+  <g font-size="12" fill="#1d2433">
+    <rect x="40" y="10" width="110" height="30" rx="4" fill="#d6e6f2" stroke="#1f5c8a"/><text x="95" y="30" text-anchor="middle">Browser</text>
+    <rect x="320" y="10" width="110" height="30" rx="4" fill="#fff" stroke="#1d2433"/><text x="375" y="30" text-anchor="middle">Kanbanger</text>
+    <rect x="600" y="10" width="110" height="30" rx="4" fill="#f6dccb" stroke="#c4511c"/><text x="655" y="30" text-anchor="middle">Nathan</text>
+    <line x1="95" y1="40" x2="95" y2="320" stroke="#ddd3bf"/><line x1="375" y1="40" x2="375" y2="320" stroke="#ddd3bf"/><line x1="655" y1="40" x2="655" y2="320" stroke="#ddd3bf"/>
+    <line x1="95" y1="62" x2="372" y2="62" stroke="#1d2433" marker-end="url(#pf-a)"/><text x="235" y="57" text-anchor="middle">sign in</text>
+    <line x1="375" y1="88" x2="652" y2="88" stroke="#1d2433" marker-end="url(#pf-a)"/><text x="515" y="83" text-anchor="middle">authorize (PKCE, state, nonce)</text>
+    <text x="665" y="112" font-size="11" fill="#c4511c">bound client → evaluator allows?</text>
+    <line x1="652" y1="130" x2="378" y2="130" stroke="#1d2433" marker-end="url(#pf-a)"/><text x="515" y="125" text-anchor="middle">code → token exchange</text>
+    <line x1="652" y1="158" x2="378" y2="158" stroke="#1d2433" marker-end="url(#pf-a)"/><text x="515" y="153" text-anchor="middle">ID token + kanbanger {v, admin, workspaces}</text>
+    <text x="210" y="186" font-size="11" fill="#2d6a3e">link (iss, sub) · reconcile memberships</text>
+    <line x1="20" y1="205" x2="740" y2="205" stroke="#ddd3bf" stroke-dasharray="6 4"/><text x="380" y="220" text-anchor="middle" font-size="11" fill="#6b6457">between sign-ins</text>
+    <line x1="375" y1="245" x2="652" y2="245" stroke="#1d2433" stroke-dasharray="4 3" marker-end="url(#pf-a)"/><text x="515" y="240" text-anchor="middle">GET /apps/v1/entitlements (TTL ≤ 60 s)</text>
+    <line x1="652" y1="270" x2="378" y2="270" stroke="#1d2433" stroke-dasharray="4 3" marker-end="url(#pf-a)"/><text x="515" y="265" text-anchor="middle">same claim + active / allowed</text>
+    <line x1="652" y1="302" x2="378" y2="302" stroke="#a3271f" marker-end="url(#pf-a)"/><text x="515" y="297" text-anchor="middle" fill="#a3271f">signed back-channel logout (ban, session end, erasure)</text>
+  </g>
+</svg>
+<figcaption>Modes 2 and 3. In mode 1, the first half is replaced by the Access JWT. The entitlements call is the same.</figcaption>
+</figure>
+<details class="mermaid-source"><summary>Diagram source (mermaid)</summary><pre><code>sequenceDiagram
+  participant B as Browser
+  participant K as Kanbanger
+  participant N as Nathan
+  B-&gt;&gt;K: Sign in
+  K-&gt;&gt;N: /oauth2/authorize (PKCE, nonce)
+  N-&gt;&gt;N: client bound to app "kanbanger"? evaluator: allowed?
+  N--&gt;&gt;K: code
+  K-&gt;&gt;N: /oauth2/token
+  N--&gt;&gt;K: ID token + kanbanger claim {v, admin, workspaces}
+  K-&gt;&gt;K: link (iss, sub), reconcile memberships
+  Note over K,N: between sign-ins
+  K-&gt;&gt;N: GET /apps/v1/entitlements (≤60 s TTL)
+  N--&gt;&gt;K: same claim object + active/allowed
+  N-)K: back-channel logout on ban / session end</code></pre></details>
+
+<h2 id="modes-config">Configuring each mode on the Nathan side</h2>
+<div class="scroll"><table>
+<tr><th></th><th>Mode 1 · Access everywhere</th><th>Mode 2 · Access for IAM</th><th>Mode 3 · No Access</th></tr>
+<tr><td>Nathan admin surfaces</td><td colspan="2">Shared-issuer Access mode, as it exists today: <code>NATHAN_ADMIN_ORIGIN</code> (a separate admin hostname) plus <code>NATHAN_ACCESS_TEAM_DOMAIN</code> and <code>NATHAN_ACCESS_AUD</code>. Nathan verifies the Access app JWT on every admin-host request <b>and</b> still requires an allowlisted, enrolled local admin with session assurance (AGENTS.md invariant). For a dedicated install, the management origin plus <code>NATHAN_APP_ORIGIN</code> is the equivalent.</td><td>No admin origin. Studio on the issuer host, allowlisted admins, passkey step-up (<code>NATHAN_ADMIN_STEPUP_REQUIRED=true</code>).</td></tr>
+<tr><td>Public OIDC</td><td>Stays on the issuer host, <b>outside Access</b>, because Access's own login method can be Nathan.</td><td colspan="2">Stays on the issuer host, outside Access. Kanbanger's OIDC client is bound to <code>kanbanger</code>.</td></tr>
+<tr><td>Kanbanger sign-in</td><td>Access application on Kanbanger's hostname. <b>Recommended login method: Nathan itself</b>, registered as a generic OIDC login method in Zero Trust with a Nathan client whose callback is the team domain's <code>/cdn-cgi/access/callback</code>. Then Access, Kanbanger and Nathan agree on one verified email. The Access policy can be broad ("any Nathan identity"), because Nathan's entitlements decide.</td><td colspan="2">Kanbanger's Nathan OIDC client (<code>NATHAN_ISSUER</code>, <code>NATHAN_CLIENT_ID</code>, <code>NATHAN_CLIENT_SECRET</code>).</td></tr>
+<tr><td>Roles</td><td>Entitlements API by verified email, then by <code>subject</code> once linked. <b>Required.</b></td><td colspan="2">The ID-token claim at sign-in. The entitlements API between sign-ins: required wherever the 60-second guarantee applies.</td></tr>
+<tr><td>Machine paths</td><td>Access <b>bypass</b> for <code>/mcp</code>, <code>/.well-known/*</code>, <code>/graphql</code>, webhooks, device flow and the API-key paths. Kanbanger authenticates them itself, as the Kanbanger plan already specifies.</td><td colspan="2">Unchanged.</td></tr>
+</table></div>
+<p>Each mode gets a runbook in <code>docs/kanbanger.md</code> that lists the exact Studio steps, variables and a <code>nathan app verify kanbanger</code> check. The check covers: discovery advertises <code>kanbanger</code>, the client is bound, the app is enabled, the entitlements client is bound, and, in modes 1 and 2, the admin origin rejects a request without an Access JWT.</p>
+
+<h2 id="revocation">Revocation and demotion semantics</h2>
+<p><b>At every sign-in (JIT):</b> Kanbanger reconciles the full claim. It adds missing memberships, changes roles and removes Nathan-managed memberships whose key is absent. It checks current instance-admin authority against the verified passkey session. Absent workspaces that Kanbanger doesn't know yet are created on first sight.</p>
+<p><b>Between sign-ins:</b> Kanbanger keeps a per-user entitlement snapshot with <code>checkedAt</code>. On any authenticated request (browser session, API key, MCP token) older than <b>60 s</b>, it re-reads the entitlements API and reconciles. Once a snapshot reaches 60 seconds, fail closed with 503 if the API is unreachable.</p>
+<div class="scroll"><table>
+<tr><th>Event in Nathan</th><th>What Nathan does</th><th>Kanbanger effect, bound</th></tr>
+<tr><td>Tenant grant revoked or role lowered</td><td>Change feed row. The next claim and entitlements reflect it.</td><td>≤ 60 s. A failed refresh denies the request once the snapshot expires.</td></tr>
+<tr><td><code>instance_admin</code> revoked</td><td>Same</td><td>Same. Kanbanger should also re-check admin on each admin action (cheap, same cache).</td></tr>
+<tr><td>Last grant removed (<code>approved</code> app)</td><td>Token refresh and code exchange return <code>invalid_grant</code>. Entitlements return <code>allowed: false</code>.</td><td>Kanbanger ends that user's sessions and refuses API keys and MCP tokens (it doesn't delete them) until access returns.</td></tr>
+<tr><td>User banned or deleted</td><td>Sessions deleted, signed back-channel logout queued, tokens refused</td><td>Back-channel logout lands within about a minute (retried). Entitlements answer <code>active: false</code> / 404. Kanbanger suspends the user.</td></tr>
+<tr><td>App disabled</td><td>Every decision denies</td><td>All users blocked within 60 s. Instance-wide outage by design.</td></tr>
+<tr><td>Tenant disabled</td><td>Memberships are withheld and pending invitations are revoked</td><td>Memberships removed. Kanbanger keeps the workspace data and marks it orphaned for instance admins.</td></tr>
+</table></div>
+<p><b>Continuity.</b> Removing a membership never deletes the user, their API keys, MCP refresh tokens or consents. Linking the Nathan account to an existing user (verified email, as the pilot does) keeps all of them. A demoted user's existing credentials simply authorize less on the next check. That matches Kanbanger's MCP-continuity tests.</p>
+<p><b>Last owner.</b> The tenant API refuses to remove or demote the last effective owner. An owner can still lose access through account or group lifecycle changes. Passkey-authenticated instance administrators can recover those workspaces.</p>
+
+<h2 id="selfhost">Third parties with their own Nathan</h2>
+<ul>
+  <li>Nothing is specific to the hosted Kanbanger installation. The app id, issuer, hostnames and clients are all configuration. The claim name <code>kanbanger</code> and its shape are fixed by the template's profile, so every Nathan that applies the template emits the same contract.</li>
+  <li>The minimum Nathan version is the release that ships migration 0054. Kanbanger checks <code>claims_supported</code> at boot and logs a clear "this Nathan does not support the Kanbanger v1 contract" error instead of signing users in with no roles.</li>
+  <li>The flow is the hosted installer or CLI install of Nathan, then <code>nathan app add kanbanger --template kanbanger</code>, then use the issued credentials in Kanbanger's appflare install form or standalone Worker secrets.</li>
+  <li>Cross-account works: the claim travels in OIDC, and the entitlements API is plain HTTPS with client credentials. No service binding is required. (A same-account install may later swap in a pinned <code>NathanVerifier</code> binding. That's not needed in v1.)</li>
+  <li>The contract doc and JSON Schema are published in the Nathan repo, versioned (<code>docs/contracts/kanbanger-v1.md</code>, <code>…/kanbanger-v1.schema.json</code>). Breaking changes create <code>v2</code> files, and Nathan emits <code>v: 1</code> until an app's profile opts into v2.</li>
+</ul>
+
+<h2 id="adapter">Kanbanger adapter: what Kanbanger must implement</h2>
+<div class="card">
+<ol>
+  <li><b>Config:</b> <code>AUTH_MODE=nathan|access</code>. In <code>nathan</code> mode: <code>NATHAN_ISSUER</code>, <code>NATHAN_CLIENT_ID</code>, <code>NATHAN_CLIENT_SECRET</code>, plus <code>NATHAN_ENTITLEMENTS_CLIENT_ID</code> and <code>…_SECRET</code>. In <code>access</code> mode: <code>ACCESS_TEAM_DOMAIN</code>, <code>ACCESS_AUD</code> and the entitlements pair (required), or an explicit <code>ROLES_SOURCE=local</code> with <code>ADMIN_EMAILS</code>. A partial configuration refuses to boot.</li>
+  <li><b>Boot check:</b> fetch discovery, require the exact issuer, and require <code>kanbanger</code> in <code>claims_supported</code> (when <code>ROLES_SOURCE</code> isn't <code>local</code>).</li>
+  <li><b>Claim parser</b> (one pure function, shared by both modes): validate <code>v === 1</code>, <code>admin</code> boolean, at most 200 <code>workspaces</code>, keys <code>^[a-z0-9][a-z0-9-]{0,47}$</code>, values from the four roles. Anything else rejects the sign-in. Never fall back to local roles.</li>
+  <li><b>Sign-in (nathan mode):</b> verify the ID token (EdDSA via JWKS, issuer, audience, nonce, expiry), link by <code>(iss, sub)</code>, and on first link by verified email (existing pilot rule). Read the claim from the verified ID token. A missing claim fails closed.</li>
+  <li><b>Sign-in (access mode):</b> verify <code>Cf-Access-Jwt-Assertion</code> (team certs, <code>ACCESS_AUD</code>, <code>type: "app"</code>), then call entitlements by email. On <code>allowed: true</code>, store the returned <code>sub</code> as the Nathan link.</li>
+  <li><b>Reconcile:</b> membership rows get <code>source: "nathan" | "local"</code> and <code>nathanKey</code>. Nathan-sourced rows are fully replaced by the claim. Workspaces map by <code>nathanKey</code>, which defaults to the slug at creation and doesn't change if the slug is renamed. Unknown keys create a workspace named after the key (Kanbanger owns display names).</li>
+  <li><b>Freshness:</b> a per-user snapshot with a 60 s hard TTL, checked on browser, API-key, MCP and device-token requests. <code>active: false</code> or 404 suspends the user and ends their sessions. It doesn't delete credentials.</li>
+  <li><b>Back-channel logout receiver</b> at the registered URI: verify the <code>logout+jwt</code> (issuer, audience, event, <code>jti</code> replay, <code>toe</code> cutoff) and end the matching sessions.</li>
+  <li><b>Workspace and member management.</b> Use the tenant API for create, invite, role change and removal. Reconcile on success. Kanbanger sends workspace invitation emails. Show externally managed grants to workspace managers.</li>
+  <li><b>Instance administration.</b> Require the passkey-backed ID token claim and current entitlements. In mode 1, perform Nathan OIDC step-up and require the returned Nathan subject to match the user linked through Access. Send the signed Nathan ID token in <code>Nathan-Actor-Token</code> for privileged tenant API calls and admin entitlement refresh.</li>
+  <li><b>One-time import for the hosted Kanbanger installation:</b> export existing memberships as <code>{key, email, role}</code> JSON, which Nathan's new <code>nathan tenants import --app kanbanger --input memberships.json</code> applies (dry-run first). Switch the instance to Nathan-managed only after the import verifies.</li>
+  <li><b>Tests:</b> the parser (good, bad version, too many entries, bad role), reconcile (grant, change, revoke, admin flip), freshness (TTL, outage, suspend), and the Access path with a forged or wrong-aud JWT. Re-run the MCP-continuity suite across a demotion.</li>
+</ol>
+</div>
+
+<h2 id="phases">Phases (Nathan side)</h2>
+
+<h3>Phase 1 · Model and evaluator</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td>Migration 0054: role scope, tenants, tenant grants, claim profiles, client↔app, user-delete feed triggers</td><td><code>migrations/0054_app_tenants.sql</code></td><td><code>schema.test.mjs</code>, new <code>app-tenants-migration.test.mjs</code> (node:sqlite)</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td><code>evaluateAccess</code> tenant input + <code>tenantRoles</code> + <code>appClaim</code> (pure)</td><td><code>src/shared/policy.mjs</code>, new <code>src/shared/app-claim.mjs</code></td><td><code>policy.test.mjs</code>: unchanged legacy fixtures. New <code>app-claim.test.mjs</code>: precedence, groups, disabled tenant, ban, cap</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Store queries for tenant grants and the claim profile, in the same one-batch snapshot</td><td><code>src/shared/rbac-store.mjs</code></td><td>Store tests against SQLite</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 2 · Admin surfaces</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td>Manifest: <code>scope</code> and <code>claim</code>; plan/sync/prune</td><td><code>src/shared/rbac-manifest.mjs</code>, <code>scripts/nathan.mjs</code></td><td><code>rbac-manifest.test.mjs</code>, <code>rbac-cli.test.mjs</code></td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Studio API ops: <code>tenant.upsert and tenant.disable</code>, <code>tenant_grant.create/revoke</code>, <code>client.app</code>. Same auth, confirmation, audit and feed rules as today</td><td><code>src/auth/rbac.ts</code>, <code>src/auth/studio-api/*</code></td><td><code>studio-api.test.mjs</code>: unauthorised, rejected and audited paths</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Studio "Tenants" tab (stock Kumo, no theming), last-owner warning</td><td><code>src/ui/*</code></td><td><code>studio-ui.test.mjs</code>, render test</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td><code>nathan app add|verify</code>, <code>nathan tenants import</code> (dry-run default)</td><td><code>scripts/nathan.mjs</code>, <code>templates/apps/kanbanger.json</code></td><td>CLI tests with a fixture D1</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 3 · Claim emission and enforcement</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td><code>claims.idToken</code> / <code>claims.userInfo</code> / <code>metadata</code> extension for bound clients</td><td><code>src/auth/tokens.ts</code>, <code>src/auth/instance.ts</code></td><td>Runtime (workerd) test: bound client gets the claim, unbound gets none, UserInfo matches the ID token</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Token-endpoint denial for bound clients and the authorize-time "no access" page</td><td><code>src/auth/tokens.ts</code>, hosted pages</td><td>Runtime: bound-client access and refresh revocation. Legacy policy cases remain covered.</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 4 · Entitlements API</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td><code>/entitlements</code> resource, <code>nathan:entitlements.read</code> scope, <code>GET /apps/v1/entitlements</code>, per-client rate limit</td><td>new <code>src/auth/app-entitlements.ts</code>, <code>instance.ts</code>, <code>worker.ts</code></td><td>Runtime: wrong app, unbound client, user-delegated token, unverified email, unrelated user → 404, 401/403 paths</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 4b · Tenant provisioning</h3>
+<div class="scroll"><table>
+<tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td>Tenant management and pending verified-email invitations. Record changes and audits atomically.</td><td><code>migrations/0054_app_tenants.sql</code>, <code>src/auth/app-entitlements.ts</code></td><td>Runtime tests for cross-app access, actor role, owner preservation, invitation expiry, revocation and verified acceptance.</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 5 · Contract and docs</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td>Versioned contract and JSON Schema, generic tenants doc, mode runbooks, rbac.md and gatekeeper.md updates, threat-model entry</td><td><code>docs/contracts/kanbanger-v1.{md,schema.json}</code>, <code>docs/kanbanger.md</code></td><td>A test validates the emitted claim from the runtime test against the published schema</td><td><span class="badge done">Implemented</span></td></tr>
+</table></div>
+
+<h3>Phase 6 · Staging drill</h3>
+<div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
+<tr><td>Apply 0054 to a staging Nathan installation, register app and clients, run modes 2/3 then mode 1 against the staging Kanbanger installation</td><td><code>staging configuration</code></td><td><code>docs/staging-checklist.md</code> plus the revocation table measured end-to-end</td><td><span class="badge blocked">Pending staging</span></td></tr>
+</table></div>
+
+<h2 id="gates">Production gates for the hosted Kanbanger installation</h2>
+<div class="callout gate"><ol>
+  <li><b>A dedicated Nathan installation for production</b> (child kit), with its admin surfaces behind Access (mode 2) and owner bootstrap.</li>
+  <li><b>Independent security review</b> of the tenant grants, the claim extension, client↔app binding, token-endpoint enforcement and the entitlements API (enumeration, cross-app leakage, cap behaviour).</li>
+  <li><b>Staging evidence</b> for each row of the revocation table, measured, not assumed. Back-channel logout delivered to the staging Kanbanger installation.</li>
+  <li><b>Self-hosted install drill:</b> a fresh Nathan plus a fresh Kanbanger in a separate account, both from documented steps only.</li>
+  <li><b>Admin assurance:</b> verify a real passkey sign-in and session revocation in all deployment modes. Passkey proof here is an authentication-method claim. No AAL2 claim is made.</li>
+  <li><b>Tenant API review:</b> review actor binding, race handling for membership mutations, account-admission invitations and abuse limits.</li>
+  <li><b>Membership import verified</b>: every existing the hosted Kanbanger installation member has the same effective role before and after the switch, checked by a diff report.</li>
+</ol></div>
+
+<h2>Risks &amp; Mitigations</h2>
+<div class="scroll"><table>
+<tr><th>Risk</th><th>Mitigation</th></tr>
+<tr><td>Tenant roles widen existing apps' access</td><td>The evaluator change is opt-in by role scope. Legacy fixtures must decide identically (test).</td></tr>
+<tr><td>A claim for one app reaches another RP</td><td>Only clients that admins bind to the app get it. Binding is audited and confirmed. There's a runtime test for an unbound client.</td></tr>
+<tr><td>Silent mass demotion from a truncated or empty claim</td><td>No truncation (refuse at the cap). Kanbanger rejects malformed claims, and a bound client with a missing claim fails closed instead of reconciling to empty.</td></tr>
+<tr><td>Email-keyed lookup in mode 1 binds the wrong person</td><td>Verified emails only. Nathan is recommended as Access's login method. After the first link, look up by <code>subject</code>.</td></tr>
+<tr><td>Nathan outage locks users out</td><td>Fail closed when the snapshot expires after 60 seconds.</td></tr>
+<tr><td>Access bypass paths in mode 1 become unauthenticated</td><td>Kanbanger's credential middleware on every bypassed path. Kanbanger tests cover it, and the runbook lists the paths exactly.</td></tr>
+</table></div>
+
+<h2>Verification</h2>
+<ul>
+  <li><code>npm test</code>, <code>npm run typecheck</code>, <code>npm run build:auth</code>, <code>npm run pack:release</code>, <code>npm run verify:release</code> all green.</li>
+  <li>New runtime (workerd) suites: claim emission, token-endpoint denial and entitlements. The emitted claim validates against the published schema.</li>
+  <li>The existing <code>binding-trust</code>, <code>gatekeeper-tokens</code> and RBAC migration suites stay unchanged and green.</li>
+</ul>
+
+<h2 id="wire-contract">Stable Kanbanger v1 wire contract</h2>
+<p>The source contract and JSON Schema are versioned with Nathan. This copy gives the adapter the exact current contract.</p>
+
+<p>Requires a Nathan build with migration 0054. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.</p>
+<h3>OIDC contract</h3>
+<p>Request <code>openid email profile</code> from the issuer&#x27;s discovery document. Use the authorization-code flow with PKCE S256, state, nonce, and one registered HTTPS callback. Verify the ID token against the issuer&#x27;s JWKS, expected issuer, client audience, nonce, subject, and expiry. A client bound to the Kanbanger profile receives a <code>kanbanger</code> object in its ID token and UserInfo.</p>
+<pre><code>{
+  &quot;v&quot;: 1,
+  &quot;admin&quot;: false,
+  &quot;workspaces&quot;: { &quot;acme&quot;: &quot;owner&quot;, &quot;ops&quot;: &quot;member&quot; }
+}</code></pre>
+<p>Validate the v1 schema and fail closed on absent or invalid claims. Optional fields may be added within v1. Workspace keys are immutable and independent of display slugs. The complete membership map uses the highest applicable role in order <code>owner</code>, <code>admin</code>, <code>member</code>, <code>guest</code>. A missing key means there is no active membership. Nathan refuses an oversized projection.</p>
+<p>In the ID token and UserInfo, <code>admin</code> requires both the app-wide <code>instance_admin</code> role and verified passkey evidence for the exact live Nathan session. <code>admin_step_up: true</code> indicates the role exists and the current sign-in needs passkey authentication. UserInfo reflects current state and can differ from an older ID token. Nathan does not emit this workspace projection on access tokens. Only a bound OIDC client receives it.</p>
+<p>Key accounts by the exact issuer and public <code>sub</code>. First-time linking to an existing Kanbanger account requires Nathan&#x27;s verified email and the existing verified-account linking policy. Preserve the local user ID, API keys, MCP refresh tokens, and consents when reconciling.</p>
+<h3>Machine credentials and entitlements</h3>
+<p>POST an OAuth client-credentials form to the discovered token endpoint with HTTP Basic client authentication and the explicit <code>resource</code> set to the issuer <strong>origin</strong> plus <code>/entitlements</code>. For example, the resource for <code>https://login.example.test/api/auth</code> is <code>https://login.example.test/entitlements</code>. Use <code>scope=nathan:entitlements.read</code> for reads and request <code>nathan:tenants.write</code> when the client provisions workspaces.</p>
+<p><code>GET /apps/v1/entitlements</code> accepts exactly one query parameter. <code>subject</code> is the URL-encoded string <code>&lt;issuer&gt;#&lt;sub&gt;</code>. <code>email</code> is a verified-email bootstrap lookup, meant for Access mode. Kanbanger must verify the Access application JWT before using its email and bind subsequent lookups to the linked Nathan subject. A first email lookup can accept a pending invitation for a verified Nathan account.</p>
+<pre><code>{
+  &quot;sub&quot;: &quot;user-1&quot;,
+  &quot;subject&quot;: &quot;https://login.example.test/api/auth#user-1&quot;,
+  &quot;email&quot;: &quot;person@example.test&quot;,
+  &quot;active&quot;: true,
+  &quot;allowed&quot;: true,
+  &quot;reason&quot;: &quot;granted&quot;,
+  &quot;claim&quot;: { &quot;v&quot;: 1, &quot;admin&quot;: false, &quot;workspaces&quot;: { &quot;acme&quot;: &quot;owner&quot; } },
+  &quot;adminSessionActive&quot;: false,
+  &quot;observedAt&quot;: &quot;2026-12-08T12:00:00.000Z&quot;,
+  &quot;maxAgeSeconds&quot;: 60
+}</code></pre>
+<p>The machine projection reports whether the current app-wide admin role exists. For an instance administrator, send the server-held ID token in <code>Nathan-Actor-Token</code> when refreshing entitlements. Require both <code>claim.admin</code> and <code>adminSessionActive</code> for instance administration. <code>adminSessionActive</code> verifies that the presented token&#x27;s exact passkey session and client are still active, and defaults to false without proof. Refresh proactively or ask the user to sign in again when that ID token expires.</p>
+<p>A missing, unverified, or unrelated subject returns <code>404</code>. <code>active: false</code>, <code>allowed: false</code>, and <code>404</code> each deny authorization. Replace Nathan-managed memberships on sign-in and on each successful refresh. Treat the earlier of <code>observedAt + 60 seconds</code> and the adapter&#x27;s local cache deadline as expiration. Check this deadline on every protected browser, API key, MCP, and device-token request. Fail closed if the refresh fails. A known denial applies immediately. Preserve credentials so they can be used again if access returns. Verify signed back-channel logout separately and end matching browser sessions.</p>
+<h3>Tenant provisioning</h3>
+<p>Use the app-bound machine token and transmit an <code>actor</code> equal to the authenticated Nathan subject. Nathan checks current grants for that actor. The machine client is trusted to represent workspace actors within its bound app. An operation using instance-admin authority additionally needs <code>Nathan-Actor-Token: &lt;ID token&gt;</code>, issued to a bound OIDC client for that same app and actor. Nathan verifies the JWT and its exact live passkey session. Keep both credentials server-side.</p>
+<div class="scroll"><table><tr><th>Request</th><th>Payload or query</th><th>Success</th></tr><tr><td><code>POST /apps/v1/tenants</code></td><td>JSON <code>{actor,key,name}</code></td><td><code>201</code>, tenant and creator&#x27;s owner grant</td></tr><tr><td><code>GET /apps/v1/tenants/{key}/members</code></td><td><code>?actor=&lt;sub&gt;</code></td><td><code>200</code>, <code>{members:[{sub,email,role,sources}],invitations?}</code></td></tr><tr><td><code>PUT /apps/v1/tenants/{key}/members</code></td><td>JSON with <code>actor</code>, <code>role</code> and exactly one of qualified <code>subject</code> or <code>email</code></td><td><code>200</code> for a grant, <code>202</code> for a pending invitation</td></tr><tr><td><code>DELETE /apps/v1/tenants/{key}/members/{sub}</code></td><td>JSON <code>{actor}</code></td><td><code>200</code>, app-managed grant removed</td></tr><tr><td><code>DELETE /apps/v1/tenants/{key}/members/{email}?kind=email</code></td><td>JSON <code>{actor}</code></td><td><code>200</code>, pending invitation or app-managed grant removed</td></tr></table></div>
+<p>URL-encode subject and email path segments. Workspace creation requires an allowed actor and the self-service policy, or an instance admin with proof. Owners and workspace admins manage members. Owner grants require an owner or a passkey-authenticated instance admin. A member can remove their own direct app-managed grant. Changes that would remove the last effective owner return <code>409 last_owner</code>. Studio and group grants remain independently managed. Member changes include <code>managedElsewhere</code> sources where applicable. Only workspace managers receive pending invitation details in member listings.</p>
+<p>Invitations expire after 30 days and materialize for the exact verified Nathan email. Kanbanger sends the invitation email. The separately enabled app policy may also authorize a Nathan account-admission invitation for that address. The machine client cannot grant <code>instance_admin</code> or manage other Nathan apps.</p>
+<p>Error responses use <code>{error: &quot;&lt;code&gt;&quot;}</code>. Expect 400 for malformed input, 401 for invalid credentials, 403 for insufficient scope or authority, 404 for unavailable resources, 409 for conflict, 429 for rate limiting, and 503 for an unavailable authority. A <code>409 state_changed</code> means the underlying authorization state changed. Read current state before retrying. Limits are 600 reads and 120 writes per fixed minute per client. Responses carry <code>Cache-Control: no-store</code>.</p>
+<h3>Deployment modes</h3>
+<ul><li><strong>Access for Kanbanger and Nathan IAM.</strong> Kanbanger verifies Access&#x27;s signed application JWT for its exact team issuer and app audience on every Access-authenticated request. Use a login method that proves the email, preferably Nathan. Kanbanger calls Nathan for roles. For instance administration, require Nathan OIDC passkey authentication and match the subject to the existing Access link.</li><li><strong>Access for Nathan IAM only.</strong> Configure Nathan&#x27;s protected management origin and Access team and audience. Nathan verifies Access at the management origin and still enforces a verified, allowlisted local administrator and session assurance. Keep OIDC and the app machine API on the issuer hostname. Kanbanger authenticates through Nathan OIDC.</li><li><strong>Nathan without Access.</strong> Nathan protects management with local administrator enrollment and session assurance. Kanbanger uses the same OIDC and machine API configuration as mode 2.</li></ul>
+<p>For a self-hosted installation, use the operator runbook and its exact registration steps. The integration uses HTTPS and works across Cloudflare accounts.</p>
+
+<h2>Open Questions</h2>
+<p>The launch policy is approved. Each operator chooses whether to enable self-service workspace creation and account-admission invitations. Kanbanger stores Nathan's immutable workspace key independently of its display slug.</p>
+
+</main>
+</body>
+</html>

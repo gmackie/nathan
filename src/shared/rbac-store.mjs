@@ -16,6 +16,7 @@ export const INACTIVE_PROVISIONS =
   "SELECT p.app_id FROM nathan_app_provisions p WHERE p.user_id=? AND NOT EXISTS " +
   "(SELECT 1 FROM nathan_active_app_provisions a WHERE a.app_id=p.app_id AND a.user_id=p.user_id)";
 
+/** @returns {import("./policy.mjs").AccessDecision} */
 export const revokedMembership = () => ({ allowed: false, reason: "app_membership_revoked", roles: [], permissions: [] });
 
 /** The five reads that make one evaluator input. Run them in one D1 batch (one snapshot).
@@ -78,19 +79,24 @@ export function decideFromRows(results) {
 /** Reads behind the directory view of one user. Run them in one D1 batch.
  * @param {string} userId @returns {Statement[]} */
 export function directoryQueries(userId) {
-  const appsWithGrants = "SELECT app_id FROM nathan_rbac_grants WHERE " + GRANTS_FOR_USER;
+  const appsWithGrants = "SELECT app_id FROM nathan_rbac_grants WHERE " + GRANTS_FOR_USER +
+    " UNION SELECT app_id FROM nathan_effective_tenant_grants WHERE user_id=?";
+  const grantParams = [userId, userId, userId];
   return [
-    { sql: 'SELECT "id" AS id, "email" AS email, "banned" AS banned FROM "user" WHERE "id"=?', params: [userId] },
+    { sql: 'SELECT "id" AS id, "email" AS email, "banned" AS banned, "emailVerified" AS emailVerified FROM "user" WHERE "id"=?', params: [userId] },
     { sql: "SELECT g.id AS id, g.name AS name, g.source AS source FROM nathan_group_members m JOIN nathan_groups g ON g.id=m.group_id WHERE m.user_id=? ORDER BY g.id", params: [userId] },
     { sql: "SELECT app_id AS app, role_key AS role, principal_type AS principalType, principal_id AS principalId FROM nathan_rbac_grants WHERE " + GRANTS_FOR_USER + " ORDER BY app_id, role_key, principal_type, principal_id",
       params: [userId, userId] },
-    { sql: "SELECT id, enabled, access_mode AS accessMode FROM nathan_applications WHERE access_mode='any_signed_in' OR id IN (" + appsWithGrants +
-      ") OR id IN (SELECT app_id FROM nathan_app_provisions WHERE user_id=?) ORDER BY id LIMIT 500", params: [userId, userId, userId] },
+    { sql: "SELECT a.id, a.enabled, a.access_mode AS accessMode, p.app_id AS tenantProfile FROM nathan_applications a " +
+      "LEFT JOIN nathan_app_claim_profiles p ON p.app_id=a.id WHERE a.access_mode='any_signed_in' OR a.id IN (" + appsWithGrants +
+      ") OR a.id IN (SELECT app_id FROM nathan_app_provisions WHERE user_id=?) ORDER BY a.id LIMIT 500", params: [...grantParams, userId] },
     { sql: "SELECT r.app_id AS app, r.key AS key, rp.permission_key AS permission FROM nathan_rbac_roles r LEFT JOIN nathan_rbac_role_permissions rp " +
       "ON rp.app_id=r.app_id AND rp.role_key=r.key WHERE r.app_id IN (" + appsWithGrants + ") ORDER BY r.app_id, r.key, rp.permission_key",
-      params: [userId, userId] },
+      params: grantParams },
     { sql: "SELECT MAX(COALESCE((SELECT MAX(seq) FROM nathan_rbac_changes),0),(SELECT pruned_through FROM nathan_rbac_feed_state WHERE id='primary')) AS cursor", params: [] },
-    { sql: INACTIVE_PROVISIONS, params: [userId] }
+    { sql: INACTIVE_PROVISIONS, params: [userId] },
+    { sql: "SELECT g.app_id AS app,g.tenant_key AS tenant,g.role_key AS role,g.principal_type AS principalType,g.principal_id AS principalId " +
+      "FROM nathan_effective_tenant_grants g JOIN \"user\" u ON u.id=g.user_id WHERE g.user_id=? AND u.emailVerified=1", params: [userId] }
   ];
 }
 
@@ -109,7 +115,7 @@ export function parseQualifiedSubject(issuer, value) {
  * @param {{ issuer: string, observedAt: string, results: any[][] }} input results of {@link directoryQueries}
  */
 export function directoryView({ issuer, observedAt, results }) {
-  const [users, groups, grants, apps, roles, watermark, inactive] = results;
+  const [users, groups, grants, apps, roles, watermark, inactive, tenantGrants = []] = results;
   const user = userState(users[0]);
   if (!user) return null;
   const groupIds = groups.map(g => g.id);
@@ -119,10 +125,12 @@ export function directoryView({ issuer, observedAt, results }) {
   for (const row of apps) {
     const app = appState(row);
     if (!app) continue;
-    const decision = revoked.has(app.id) ? revokedMembership() : evaluateAccess({
+    const requiresVerifiedEmail = row.tenantProfile && !truthy(users[0].emailVerified);
+    const decision = revoked.has(app.id) || requiresVerifiedEmail ? revokedMembership() : evaluateAccess({
       app, user, groups: groupIds,
       grants: grants.filter(g => g.app === app.id).map(g => ({ role: g.role, principalType: g.principalType, principalId: g.principalId })),
-      roles: roleDefinitions(roles.filter(r => r.app === app.id))
+      roles: roleDefinitions(roles.filter(r => r.app === app.id)),
+      tenantGrants: tenantGrants.filter(g => g.app === app.id)
     });
     applications[app.id] = { enabled: app.enabled, accessMode: app.accessMode, ...decision };
   }

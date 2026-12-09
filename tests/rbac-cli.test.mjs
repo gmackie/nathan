@@ -123,3 +123,41 @@ test("a sync whose first change fails is audited as failed", async () => {
   assert.deepEqual(api.db.prepare("SELECT outcome FROM nathan_security_audit WHERE actor='cli:acct' ORDER BY rowid").all().map(r => r.outcome), ["attempted", "failed"]);
   assert.equal(api.db.prepare("SELECT count(*) AS n FROM nathan_applications").get().n, 0);
 });
+
+test("Kanbanger membership import previews, applies atomically, and refuses to overwrite a role", async () => {
+  const { importTenantMemberships } = await import("../scripts/lib/kanbanger-command.mjs");
+  const api = fakeApi();
+  // Node's SQLite driver binds ?NNN through named bindings. D1's REST interface uses arrays.
+  const statementArgs = (sql, params) => /\?\d/.test(sql)
+    ? [Object.fromEntries(params.map((value, index) => [index + 1, value]))] : params;
+  api.queryDatabase = async (_id, sql, params = []) => api.db.prepare(sql).all(...statementArgs(sql, params));
+  api.batchDatabase = async (_id, statements) => {
+    api.db.exec("BEGIN");
+    try {
+      const result = statements.map(({ sql, params }) => api.db.prepare(sql).all(...statementArgs(sql, params)));
+      api.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      api.db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  try {
+    const app = JSON.parse(readFileSync("templates/apps/kanbanger.json", "utf8"));
+    assert.deepEqual(validateConfig({ ...example, applications: [app] }), []);
+    await syncApplicationRbac({ api, databaseId: "db", app, actor: "cli:test", apply: true, confirm: async () => true });
+    api.db.exec(`INSERT INTO "user"(id,name,email,emailVerified,createdAt,updatedAt) VALUES ('member','Member','member@example.test',1,0,0)`);
+    const memberships = [{ key: "acme", email: "member@example.test", role: "owner" }];
+    const args = { api, databaseId: "db", app: app.id, actor: "cli:test", memberships };
+    const plan = await importTenantMemberships(args);
+    assert.deepEqual(plan, { app: app.id, workspaces: ["acme"], memberships: 1, applied: false });
+    assert.equal(api.db.prepare("SELECT count(*) AS n FROM nathan_app_tenants").get().n, 0);
+    assert.equal((await importTenantMemberships({ ...args, apply: true, confirm: async () => true })).applied, true);
+    const grant = api.db.prepare("SELECT role_key,source FROM nathan_rbac_tenant_grants").get();
+    assert.deepEqual({ ...grant }, { role_key: "owner", source: "app" });
+    await assert.rejects(importTenantMemberships({ ...args, memberships: [{ ...memberships[0], role: "guest" }] }), /existing_role_differs/);
+    await assert.rejects(importTenantMemberships({ ...args, memberships: [{ ...memberships[0], email: "missing@example.test" }] }), /missing_verified_user/);
+  } finally {
+    api.db.close();
+  }
+});

@@ -90,3 +90,7 @@ Open `https://app.example.com`, sign in, and the Worker sees `user.can("invoices
 - **Gatekeeper.** For conditions, approvals and resource rules, Gatekeeper reads these roles from Nathan's directory API. See [rbac.md](rbac.md#directory-api-for-gatekeeper).
 
 See [rbac.md](rbac.md) for the model, the legacy migration, the signed principal format and the directory API.
+
+## Kanbanger workspaces
+
+Use the [Kanbanger runbook](kanbanger.md) to register the app profile and bind separate OIDC and machine clients. The [v1 contract](contracts/kanbanger-v1.md) defines workspace membership and role freshness across all three deployment modes.

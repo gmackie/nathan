@@ -15,6 +15,7 @@
  * The same plan and statements serve the CLI (D1 REST API) and Identity Studio (D1 binding).
  */
 import { ACCESS_MODES, isPermissionKey, isRoleKey } from "./policy.mjs";
+import { APP_CLAIM_NAME, claimProfileUpsert, TENANT_ROLES } from "./app-claim.mjs";
 import { auditStatement, changeStatement } from "./rbac-store.mjs";
 
 export const MAX_APP_PERMISSIONS = 256;
@@ -22,9 +23,11 @@ export const MAX_APP_ROLES = 64;
 
 /** @typedef {import("./rbac-store.mjs").Statement} Statement */
 /** @typedef {{ key: string, description: string }} PermissionSpec */
-/** @typedef {{ key: string, description: string, permissions: string[] }} RoleSpec */
-/** @typedef {{ accessMode?: "approved"|"any_signed_in", permissions: PermissionSpec[], roles: RoleSpec[] }} Manifest */
-/** @typedef {{ op: string, key: string, description?: string, permissions?: string[], accessMode?: string }} SyncOp */
+/** @typedef {{ key: string, description: string, permissions: string[], scope?: "app"|"tenant" }} RoleSpec */
+/** @typedef {{ name: "kanbanger", tenantsField: "workspaces", adminRole: "instance_admin",
+  tenantRoleOrder: string[], tenantCreation: "admins"|"any_user", accountInvitations: boolean }} ClaimSpec */
+/** @typedef {{ claim?: ClaimSpec, accessMode?: "approved"|"any_signed_in", permissions: PermissionSpec[], roles: RoleSpec[] }} Manifest */
+/** @typedef {{ op: string, key: string, description?: string, permissions?: string[], scope?: "app"|"tenant", claim?: ClaimSpec, accessMode?: string }} SyncOp */
 
 /** @param {any} value */
 const plainObject = value => Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -38,7 +41,7 @@ export function validateManifest(value) {
   if (!plainObject(value)) invalid("expected an object with permissions and roles");
   const manifest = /** @type {Record<string, any>} */ (value);
   for (const key of Object.keys(manifest))
-    if (!["accessMode", "permissions", "roles"].includes(key)) invalid("unsupported field " + key + " (grants are managed in Identity Studio)");
+    if (!["accessMode", "permissions", "roles", "claim"].includes(key)) invalid("unsupported field " + key + " (grants are managed in Identity Studio)");
   if (manifest.accessMode !== undefined && !ACCESS_MODES.includes(manifest.accessMode)) invalid("accessMode must be approved or any_signed_in");
   if (!plainObject(manifest.permissions)) invalid("permissions must map permission keys to descriptions");
   if (!plainObject(manifest.roles)) invalid("roles must map role keys to {description, permissions}");
@@ -57,10 +60,26 @@ export function validateManifest(value) {
     if (!Array.isArray(role.permissions)) invalid("role " + key + " needs a permissions array");
     for (const permission of role.permissions)
       if (!declared.has(permission)) invalid("role " + key + " uses undeclared permission " + JSON.stringify(permission));
-    return { key, description, permissions: [...new Set(/** @type {string[]} */ (role.permissions))].sort() };
+    if (role.scope !== undefined && !["app", "tenant"].includes(role.scope)) invalid("role " + key + " scope must be app or tenant");
+    return { key, description, ...(role.scope ? { scope: role.scope } : {}), permissions: [...new Set(/** @type {string[]} */ (role.permissions))].sort() };
   }).sort((a, b) => a.key.localeCompare(b.key));
   if (roles.length > MAX_APP_ROLES) invalid("at most " + MAX_APP_ROLES + " roles");
-  return { ...(manifest.accessMode ? { accessMode: manifest.accessMode } : {}), permissions, roles };
+  let claim;
+  if (manifest.claim !== undefined) {
+    const c = manifest.claim;
+    if (!plainObject(c) || c.name !== APP_CLAIM_NAME || c.tenantsField !== "workspaces" || c.adminRole !== "instance_admin" ||
+        !Array.isArray(c.tenantRoleOrder) || JSON.stringify(c.tenantRoleOrder) !== JSON.stringify(TENANT_ROLES) ||
+        !["admins", "any_user"].includes(c.tenantCreation ?? "admins") ||
+        (c.accountInvitations !== undefined && typeof c.accountInvitations !== "boolean"))
+      invalid("claim must use the Kanbanger v1 profile and a valid workspace policy");
+    const rolesByKey = new Map(roles.map(role => [role.key, role]));
+    const admin = rolesByKey.get("instance_admin");
+    if (!admin || admin.scope === "tenant" || TENANT_ROLES.some(role => rolesByKey.get(role)?.scope !== "tenant"))
+      invalid("Kanbanger needs an app-scoped instance_admin and the four tenant-scoped roles");
+    claim = { name: c.name, tenantsField: c.tenantsField, adminRole: c.adminRole, tenantRoleOrder: c.tenantRoleOrder,
+      tenantCreation: c.tenantCreation ?? "admins", accountInvitations: c.accountInvitations ?? false };
+  }
+  return { ...(manifest.accessMode ? { accessMode: manifest.accessMode } : {}), ...(claim ? { claim } : {}), permissions, roles };
 }
 
 /** Current stored state of one application. @param {string} appId @returns {Statement[]} */
@@ -68,16 +87,18 @@ export function currentStateQueries(appId) {
   return [
     { sql: "SELECT id, access_mode AS accessMode FROM nathan_applications WHERE id=?", params: [appId] },
     { sql: "SELECT key, description, source FROM nathan_rbac_permissions WHERE app_id=? ORDER BY key", params: [appId] },
-    { sql: "SELECT key, description, source FROM nathan_rbac_roles WHERE app_id=? ORDER BY key", params: [appId] },
-    { sql: "SELECT role_key AS role, permission_key AS permission FROM nathan_rbac_role_permissions WHERE app_id=? ORDER BY role_key, permission_key", params: [appId] }
+    { sql: "SELECT key, description, source, scope FROM nathan_rbac_roles WHERE app_id=? ORDER BY key", params: [appId] },
+    { sql: "SELECT role_key AS role, permission_key AS permission FROM nathan_rbac_role_permissions WHERE app_id=? ORDER BY role_key, permission_key", params: [appId] },
+    { sql: "SELECT tenant_creation AS tenantCreation,account_invitations AS accountInvitations FROM nathan_app_claim_profiles WHERE app_id=?", params: [appId] }
   ];
 }
 /** @param {any[][]} results */
-export function currentState([apps, permissions, roles, links]) {
+export function currentState([apps, permissions, roles, links, profiles = []]) {
   return {
     app: apps[0] ? { id: apps[0].id, accessMode: apps[0].accessMode } : null,
+    ...(profiles[0] ? { claim: { tenantCreation: profiles[0].tenantCreation, accountInvitations: profiles[0].accountInvitations === 1 } } : {}),
     permissions: permissions.map(p => ({ key: p.key, description: p.description, source: p.source })),
-    roles: roles.map(r => ({ key: r.key, description: r.description, source: r.source,
+    roles: roles.map(r => ({ key: r.key, description: r.description, source: r.source, ...(r.scope === "tenant" ? { scope: r.scope } : {}),
       permissions: links.filter(l => l.role === r.key).map(l => l.permission).sort() }))
   };
 }
@@ -102,8 +123,9 @@ export function planSync(current, manifest, { prune = false } = {}) {
   for (const role of manifest.roles) {
     const existing = haveRoles.get(role.key);
     if (!existing || existing.description !== role.description || existing.source !== "code"
+        || (role.scope !== undefined && (existing.scope ?? "app") !== role.scope)
         || existing.permissions.join("\n") !== role.permissions.join("\n"))
-      ops.push({ op: "role.upsert", key: role.key, description: role.description, permissions: role.permissions });
+      ops.push({ op: "role.upsert", key: role.key, description: role.description, permissions: role.permissions, ...(role.scope ? { scope: role.scope } : {}) });
   }
   if (prune) {
     const wantRoles = new Set(manifest.roles.map(r => r.key));
@@ -113,6 +135,9 @@ export function planSync(current, manifest, { prune = false } = {}) {
     for (const permission of current.permissions)
       if (permission.source === "code" && !wantPermissions.has(permission.key)) ops.push({ op: "permission.delete", key: permission.key });
   }
+  if (manifest.claim && (current.claim?.tenantCreation !== manifest.claim.tenantCreation ||
+      current.claim?.accountInvitations !== manifest.claim.accountInvitations))
+    ops.push({ op: "claim.upsert", key: manifest.claim.name, claim: manifest.claim });
   if (manifest.accessMode && manifest.accessMode !== current.app.accessMode)
     ops.push({ op: "access_mode", key: manifest.accessMode, accessMode: manifest.accessMode });
   return ops;
@@ -129,11 +154,13 @@ export const permissionUpsert = (appId, key, description, source) => ({
 /** @param {string} appId @param {string} key @returns {Statement} */
 export const permissionDelete = (appId, key) => ({ sql: "DELETE FROM nathan_rbac_permissions WHERE app_id=? AND key=?", params: [appId, key] });
 /** Replaces the role's permission set. A failure part-way can only leave the role with fewer permissions.
- * @param {string} appId @param {string} key @param {string} description @param {string[]} permissions @param {"studio"|"code"} source @returns {Statement[]} */
-export const roleUpsert = (appId, key, description, permissions, source) => [
-  { sql: "INSERT INTO nathan_rbac_roles(app_id,key,description,source) VALUES (?,?,?,?) " +
-      "ON CONFLICT(app_id,key) DO UPDATE SET description=excluded.description,source=excluded.source,updated_at=unixepoch()",
-    params: [appId, key, description, source] },
+ * @param {string} appId @param {string} key @param {string} description @param {string[]} permissions @param {"studio"|"code"} source
+ * @param {"app"|"tenant"} [scope] @returns {Statement[]} */
+export const roleUpsert = (appId, key, description, permissions, source, scope) => [
+  { sql: "INSERT INTO nathan_rbac_roles(app_id,key,description,source,scope) VALUES (?,?,?,?,COALESCE(?,'app')) " +
+      "ON CONFLICT(app_id,key) DO UPDATE SET description=excluded.description,source=excluded.source,updated_at=unixepoch()," +
+      "scope=COALESCE(?,nathan_rbac_roles.scope)",
+    params: [appId, key, description, source, scope ?? null, scope ?? null] },
   { sql: "DELETE FROM nathan_rbac_role_permissions WHERE app_id=? AND role_key=?", params: [appId, key] },
   ...permissions.map(permission => ({
     sql: "INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES (?,?,?)", params: [appId, key, permission]
@@ -157,7 +184,8 @@ export function syncStatements(appId, ops, actor) {
   for (const op of ops) {
     if (op.op === "permission.upsert") statements.push(permissionUpsert(appId, op.key, op.description ?? "", "code"));
     else if (op.op === "permission.delete") statements.push(permissionDelete(appId, op.key));
-    else if (op.op === "role.upsert") statements.push(...roleUpsert(appId, op.key, op.description ?? "", op.permissions ?? [], "code"));
+    else if (op.op === "role.upsert") statements.push(...roleUpsert(appId, op.key, op.description ?? "", op.permissions ?? [], "code", op.scope));
+    else if (op.op === "claim.upsert" && op.claim) statements.push(claimProfileUpsert(appId, op.claim.tenantCreation, op.claim.accountInvitations));
     else if (op.op === "role.delete") statements.push(roleDelete(appId, op.key));
     else if (op.op === "access_mode") statements.push(accessModeUpdate(appId, op.key));
     else throw Error("Unknown RBAC sync operation");

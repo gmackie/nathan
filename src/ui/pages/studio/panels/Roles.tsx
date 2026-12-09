@@ -5,6 +5,7 @@
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
+import { AppTenants } from "./AppTenants.tsx";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
 import {
@@ -55,8 +56,9 @@ function ApplicationRoles({ applicationId }: { applicationId: string }) {
     let m: any;
     try { m = manifest(); } catch { return action.run(async () => { throw Error("The manifest is not valid JSON"); }); }
     const c = confirmations.rbac.sync(applicationId, f.values.prune, m.accessMode === "any_signed_in");
-    return action.run(() => apiPost("/rbac", { op: "sync", app: applicationId, manifest: m, prune: f.values.prune, confirmPrune: c.confirmPrune, confirm: c.phrase }),
-      { confirm: { ...c, phrase: undefined }, after: () => { void overview.reload(); } });
+    return action.run(() => apiPost("/rbac", { op: "sync", app: applicationId, manifest: m, prune: f.values.prune, confirmPrune: c.confirmPrune, confirm: c.phrase,
+      ...(m.claim ? { confirmClaim: "CONFIRM KANBANGER " + applicationId } : {}) }),
+      { confirm: { ...c, question: m.claim ? c.question + " This also applies the Kanbanger workspace and invitation policy in the manifest." : c.question, phrase: undefined }, after: () => { void overview.reload(); } });
   };
   return (
     <Loaded state={overview}>{(o: any) => (
@@ -119,6 +121,7 @@ function ApplicationRoles({ applicationId }: { applicationId: string }) {
             <Row><Button type="submit" variant="secondary-destructive">Revoke grant</Button></Row>
           </Form>
         </Section>
+        <AppTenants app={applicationId} />
         <Section title="Permissions and roles as code" description={<Prose>
           Paste the <Code>rbac</Code> object from <Code>nathan.config.json</Code>, or run <Code>nathan rbac sync &lt;app&gt; --apply</Code>. Grants are never part of code.</Prose>}>
           <AreaField label="Manifest (JSON)" rows={8} placeholder={'{"permissions":{"invoices:read":"Read invoices"},"roles":{"viewer":{"permissions":["invoices:read"]}}}'} {...f.text("manifest")} />

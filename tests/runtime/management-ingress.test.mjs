@@ -278,7 +278,7 @@ test("a shared issuer keeps public OIDC on the login host and admits Studio oper
     assert.equal(discovery.status, 200);
     assert.equal((await discovery.json()).issuer, origin + "/api/auth");
     assert.equal((await worker.dispatchFetch(origin + "/sign-in")).status, 200);
-    for (const path of ["/studio", "/studio/api/clients", "/studio/api/v1/status"]) {
+    for (const path of ["/studio", "/studio/api/clients", "/studio/api/v1/status", "/studio/api/v1/app-tenants"]) {
       assert.equal((await fetcher.dispatchFetch(origin + path, { headers: { Cookie: local.cookie } })).status, 403);
       assert.equal((await worker.dispatchFetch(adminOrigin + path)).status, 403);
     }

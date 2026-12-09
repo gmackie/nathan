@@ -14,6 +14,14 @@ Nathan is an identity provider. An attacker who compromises its signing keys, OA
 
 The public issuer and the administrator hostname share a Worker and database. The public host refuses the Studio namespace. The administrator host checks the exact Cloudflare application assertion, local email allowlist and current custodian status before opening any management cookie. Nathan checks its session and factor policy for privileged calls. A separate Access policy controls external MFA. Access application or IdP policy changes therefore require an administrator sign-in rehearsal. The public issuer remains the audience and source of metadata for relying applications.
 
+### Application tenants and Kanbanger
+
+A confidential app machine client can request entitlements only for its bound application. It may assert workspace actors for tenant operations when it has the write scope. A compromised client with that scope can act as other workspace members within the same application. Nathan checks current grants before each mutation and guards the write against concurrent authority changes. Store the machine secret only on the app server and give readers a separate read-only client.
+
+Passkey-backed instance administration additionally requires a signed ID token for the same Nathan subject and a client bound to the same app. Nathan checks the exact current passkey session. Account admission is separately opt-in because it can let new verified identities create Nathan accounts. Direct tenant grants cannot create app-wide administrators. Workspace keys and subject mappings must be immutable in the app.
+
+Staging must exercise the 60-second fail-closed boundary on browser and machine requests, trust in the Access email issuer, cross-app isolation, last-owner races, admission invitation expiry and revocation, and back-channel logout. A local runtime suite is one part of verification.
+
 ## Threat register
 
 | ID | Threat | Required defense | Current state |

@@ -18,6 +18,7 @@ import { APIError } from "better-auth/api";
 import type { SchemaClient } from "@better-auth/oauth-provider";
 import { recordAppRefreshSession } from "./app-rp-session";
 import { audit } from "./admin-service";
+import { APP_API_SCOPES, boundApp, boundUserClaim } from "./app-claims";
 import { resolveAccess } from "./rbac";
 import { principalKind, evidenceClaims, rolesClaim, audienceApp, validateAudience, liveSession, userBanned, apiScopeAllowed,
   MAX_ACCESS_TOKEN_SECONDS, API_SCOPE, AUDIENCE_SCOPES } from "../shared/token-claims.mjs";
@@ -82,6 +83,11 @@ export async function accessTokenClaims(env: AuthEnv, input: ClaimInput): Promis
   const claims: Record<string, unknown> = { principal_kind: kind };
   if (!userId) return claims;
 
+  if (input.scopes?.some(scope => APP_API_SCOPES.includes(scope)))
+    throw tokenError("invalid_scope", "Application API scopes require client credentials");
+  // Opaque-token introspection invokes this hook without the grant session. UserInfo's
+  // own extension receives the verified token's sid and checks the binding there.
+  if (input.grantType) await boundUserClaim(env, input.client.clientId, userId, sessionId ?? undefined);
   const now = Date.now();
   if (userBanned(userRows[0], now)) throw tokenError("invalid_grant", "The user is banned");
   if (!apiScopeAllowed({ hasUser: true, clientKind, scopes: input.scopes }))
@@ -247,9 +253,16 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
   // configuring either would stop this guard matching (the replay-after-ban test catches that).
   const stored = await storedRefreshToken(token);
   const row = await env.DB.prepare('SELECT "clientId","userId","sessionId","resources","scopes","rotationReplayExpiresAt" FROM "oauthRefreshToken" ' +
-    'WHERE "token"=? AND "revoked" IS NOT NULL AND "rotatedAt" IS NOT NULL AND "rotationReplayExpiresAt" IS NOT NULL LIMIT 1')
+    'WHERE "token"=? AND (("revoked" IS NOT NULL AND "rotatedAt" IS NOT NULL AND "rotationReplayExpiresAt" IS NOT NULL) ' +
+    "OR EXISTS(SELECT 1 FROM nathan_client_apps b WHERE b.client_id=oauthRefreshToken.clientId AND b.kind='oidc')) LIMIT 1")
     .bind(stored).first<{ clientId: string; userId: string; sessionId: string | null; resources: string | null; scopes: string; rotationReplayExpiresAt: unknown }>();
   if (!row) return;
+  if (await boundApp(env, row.clientId, "oidc")) {
+    await boundUserClaim(env, row.clientId, row.userId, row.sessionId ?? undefined);
+    // Cached replay would return the previous ID token's workspace roles and passkey state.
+    if (row.rotationReplayExpiresAt !== null && !(storedTime(row.rotationReplayExpiresAt) < Date.now()))
+      throw tokenError("invalid_grant", "Start a new sign-in for this application");
+  }
   // Past the interval Better Auth revokes the family itself; an unreadable time is checked as a replay.
   if (storedTime(row.rotationReplayExpiresAt) < Date.now()) return;
   const requested = ctx.body.resource;

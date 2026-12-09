@@ -52,6 +52,8 @@ import { listApplications, listSso, upsertApplication, registerEnterpriseOidc, r
   createOAuthClient, listUsers, isAdminPrincipal, isBootstrapOwner, listAdminGrants, grantAdmin, revokeAdminGrant, AdminGrantRefusal,
   listClients, recentAudit } from "./admin-service";
 import { resolveAccess, directoryPrincipal, directoryChanges, pruneRbacChanges, rbacOverview, listGroups, groupMembers, applyRbacOperation } from "./rbac";
+import { handleAppEntitlements } from "./app-entitlements";
+import { boundApp, canAuthorizeBoundApp } from "./app-claims";
 import { handleDirectory, createDirectoryClient } from "./directory";
 import { tokenOverview, applyTokenOperation, pruneRefreshReplays } from "./tokens";
 import { isMcpOAuthPath, handleMcpOAuth, mcpReturnRedirect, MCP_RETURN_COOKIE, mcpGrantStatus, mcpOverview, applyMcpOperation, pruneMcp } from "./mcp-oauth";
@@ -128,6 +130,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === "/mcp") return handleMcp(request,env,auth);
   // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
   if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
+  if (url.pathname.startsWith("/apps/v1/")) return handleAppEntitlements(request, env, auth);
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
   if (url.pathname.startsWith("/people/v1/")) return handlePublishedPeopleApi(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
@@ -142,6 +145,17 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     // client such as T3 Code registered with nathan_client_register purpose admin-mcp, or Studio's
     // "MCP administrator" kind).
     if (url.pathname === "/api/auth/oauth2/authorize") {
+      const clientId = url.searchParams.get("client_id");
+      const prompt = url.searchParams.get("prompt")?.split(" ") ?? [];
+      if (request.method === "GET" && clientId && request.headers.has("Cookie") &&
+          !prompt.includes("login") && !prompt.includes("select_account")) {
+        const profile = await boundApp(env, clientId, "oidc");
+        if (profile) {
+          const session = await auth.api.getSession({ headers: request.headers });
+          if (session?.user?.id && !await canAuthorizeBoundApp(env, profile.app_id, session.user.id))
+            return reject(403, "Your account cannot use this application.");
+        }
+      }
       const adminMcp = await adminMcpAuthorization(request, url, env);
       if (adminMcp === "invalid") return reject(400, "Invalid client_id");
       if (adminMcp) {
