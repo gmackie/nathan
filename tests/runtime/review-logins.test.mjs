@@ -239,10 +239,8 @@ test("a review code is bound to its exact client: the driver and web flows refus
   const before = (await audits("review_code_sign_in", "rejected")).length;
   for (const [client, redirect] of [[driver, DRIVER], [web, WEB]]) {
     const flow = await begin(client, redirect, email);
-    const wrongEmailed = await submit(flow, flow.emailed === "000000" ? "111111" : "000000");
-    const review = await submit(flow, code);
-    await refusedLike(wrongEmailed);
-    await refusedLike(review);
+    await refusedLike(await submit(flow, flow.emailed === "000000" ? "111111" : "000000"));
+    await refusedLike(await submit(flow, code));
   }
   assert.equal((await audits("review_code_sign_in", "rejected")).length, before + 2);
   assert.equal((await one("SELECT use_count FROM nathan_review_logins WHERE client_id=? AND email=?", parent.client_id, email)).use_count, 0);

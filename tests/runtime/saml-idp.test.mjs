@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import * as samlify from "samlify";
 import { XMLValidator } from "fast-xml-parser";
 import { deflateRawSync } from "node:zlib";
-import { authWorker, cookiesOf, randomKey, enrollAdmin, insertSession, studioPost, rawHttp, openEndedBody } from "./helpers.mjs";
+import { authFixtureModules, authWorker, cookiesOf, randomKey, enrollAdmin, insertSession, studioPost, rawHttp, openEndedBody } from "./helpers.mjs";
 import { makeCertificate } from "../fixtures/x509.mjs";
 
 // samlify's XSD schema validation is replaced by a well-formedness check (it needs a JVM or a
@@ -44,7 +44,9 @@ async function seedUser(id, { emailVerified = 1, banned = 0, name = "User " + id
 }
 const grant = (appId, userId, role = "viewer") =>
   run("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES (?,?,?,'user',?,'admin-1')", crypto.randomUUID(), appId, role, userId);
-const studio = (body, cookie = admin) => studioPost({ fetch: (url, init) => dispatch(url, init) }, ORIGIN, "/studio/api/saml-idp", body, cookie);
+const studio = (body, cookie = admin, headers = {}) => studioPost({
+  fetch: (url, init) => dispatch(url, { ...init, headers: { ...init.headers, ...headers } })
+}, ORIGIN, "/studio/api/saml-idp", body, cookie);
 async function ok(response) {
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));
@@ -190,7 +192,7 @@ async function outboundService(request) {
 }
 
 before(async () => {
-  mf = await authWorker(HOST, { BETTER_AUTH_SECRET: SECRET }, { outboundService });
+  mf = await authWorker(HOST, { BETTER_AUTH_SECRET: SECRET }, { modules: authFixtureModules(), outboundService });
   db = await mf.getD1Database("DB");
   admin = (await enrollAdmin(db, SECRET)).cookie;
   user = await seedUser("jane");
@@ -857,7 +859,7 @@ test("rate limit (429) and size limits (413, 414) at runtime", async () => {
 test("rotation gates: one next key, retire a next key, the exact 24 h boundary, previous retired first, no active key, 3072/4096-bit keys", { timeout: 120_000 }, async () => {
   await resetKeys();
   const keys = async () => (await ok(await dispatch(ORIGIN + "/studio/api/saml-idp", { headers: { Cookie: admin } }))).keys;
-  const activate = sha256 => studio({ op: "key.activate", sha256, confirm: "CONFIRM ACTIVATE SAML IDP KEY" });
+  const activate = (sha256, headers) => studio({ op: "key.activate", sha256, confirm: "CONFIRM ACTIVATE SAML IDP KEY" }, admin, headers);
   const retire = sha256 => studio({ op: "key.retire", sha256, confirm: "CONFIRM RETIRE SAML IDP KEY" });
   const refusedWith = async (response, pattern) => { assert.equal(response.status, 409); assert.match((await response.json()).error, pattern); };
   const first = (await keys()).find(k => k.status === "active");
@@ -868,14 +870,13 @@ test("rotation gates: one next key, retire a next key, the exact 24 h boundary, 
   assert.equal((await ok(await retire(next.sha256))).status, "retired");
   assert.equal((await idpFromMetadata()).certificates, 1);
   assert.equal((await db.prepare("SELECT private_key FROM nathan_saml_idp_keys WHERE id=?").bind(next.id).first()).private_key, null);
-  // The overlap boundary: 86399 s is too early, 86400 s is enough (start early in a second so it does not tick over).
+  // Control the request clock at the exact overlap boundary.
   const big = await ok(await studio({ ...GENERATE, bits: 4096 }));
   assert.deepEqual([big.status, big.bits], ["next", 4096]);
-  if (Date.now() % 1000 > 300) await new Promise(r => setTimeout(r, 1050 - Date.now() % 1000));
-  await run("UPDATE nathan_saml_idp_keys SET created_at=? WHERE id=?", Math.floor(Date.now() / 1000) - 86399, big.id);
-  await refusedWith(await activate(big.sha256), /24 hours/);
-  await run("UPDATE nathan_saml_idp_keys SET created_at=? WHERE id=?", Math.floor(Date.now() / 1000) - 86400, big.id);
-  assert.equal((await ok(await activate(big.sha256))).status, "active");
+  const boundary = Math.floor(Date.now() / 1000);
+  await run("UPDATE nathan_saml_idp_keys SET created_at=? WHERE id=?", boundary - 86400, big.id);
+  await refusedWith(await activate(big.sha256, { "X-Test-Now": String((boundary - 1) * 1000) }), /24 hours/);
+  assert.equal((await ok(await activate(big.sha256, { "X-Test-Now": String(boundary * 1000) }))).status, "active");
   assert.equal((await keys()).find(k => k.status === "previous").sha256, first.sha256);
   // The 4096-bit key signs responses the SP accepts.
   const s = await freshSp();
