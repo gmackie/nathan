@@ -421,8 +421,12 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
       const existing = await env.DB.prepare('SELECT "identifier" FROM "oauthResource" WHERE "identifier"=? LIMIT 1').bind(identifier).first();
       if (existing) await auth.api.adminUpdateOAuthResource({ headers, params: { identifier }, body: policy });
       else await auth.api.adminCreateOAuthResource({ headers, body: { identifier, name: identifier, ...policy } });
-      await env.DB.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?) " +
-        "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, updated_at=unixepoch()").bind(identifier, app, actor).run();
+      // keepOwner (admin MCP): never move an audience that another application owns, even under a race.
+      const keep = body.keepOwner === true ? 1 : 0;
+      const saved = await env.DB.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?) " +
+        "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, updated_at=unixepoch() WHERE ?=0 OR nathan_token_audiences.app_id IS excluded.app_id RETURNING identifier")
+        .bind(identifier, app, actor, keep).first();
+      if (!saved) throw Error("Invalid audience: it belongs to another application; move it in Identity Studio");
       return { identifier, app, accessTokenTtl: MAX_ACCESS_TOKEN_SECONDS, allowedScopes: AUDIENCE_SCOPES };
     });
   }

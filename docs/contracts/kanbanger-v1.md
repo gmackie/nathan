@@ -1,6 +1,6 @@
 # Nathan integration for Kanbanger v1
 
-Requires a Nathan build with migration 0054. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.
+Requires a Nathan build with migration 0056. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.
 
 ## OIDC contract
 
