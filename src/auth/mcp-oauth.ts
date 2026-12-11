@@ -878,9 +878,18 @@ export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) 
   const audience = await env.DB.prepare("SELECT app_id FROM nathan_token_audiences WHERE identifier=? LIMIT 1").bind(identifier).first<{ app_id: string | null }>();
   const mcp = await loadResource(env, identifier);
   if (audience && !mcp) throw Error("Invalid resource: it is already a token audience; use another identifier");
+  // The admin MCP never moves a resource to another application (that ends its connections).
+  if (body.keepOwner === true && mcp && mcp.app_id !== body.app) throw Error("Invalid resource: it belongs to another application; move it in Identity Studio");
   const permissionKeys = ((await env.DB.prepare("SELECT key FROM nathan_rbac_permissions WHERE app_id=? LIMIT 500").bind(body.app).all<{ key: string }>()).results ?? []).map(p => p.key);
   const config = validateResourceConfig({ name: body.name, full: body.full, aliases: body.aliases, scopes: body.scopes }, permissionKeys);
-  await env.DB.batch([
+  // Admin MCP callers (keepOwner, expectNew) checked what they read; a statement that fails a NOT NULL
+  // constraint rolls the whole batch back if a concurrent change has moved or created the resource since.
+  const guarded = body.keepOwner === true || body.expectNew === true;
+  const guard = guarded ? [env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,NULL WHERE " +
+    "(?=1 AND EXISTS(SELECT 1 FROM nathan_mcp_resources WHERE identifier=? AND app_id<>?)) OR (?=1 AND EXISTS(SELECT 1 FROM nathan_mcp_resources WHERE identifier=?))")
+    .bind(crypto.randomUUID(), actor, "mcp_resource_register_guard", identifier, body.keepOwner === true ? 1 : 0, identifier, body.app, body.expectNew === true ? 1 : 0, identifier)] : [];
+  try { await env.DB.batch([
+    ...guard,
     env.DB.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?) " +
       "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, updated_at=unixepoch()").bind(identifier, body.app, actor),
     env.DB.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,full_scope,aliases,created_by) VALUES (?,?,?,?,?,?) " +
@@ -893,7 +902,10 @@ export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) 
       .bind(identifier, s.scope, s.label, s.description, s.group, JSON.stringify(s.requires), s.sensitive ? 1 : 0, s.adminOnly ? 1 : 0)),
     env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
       .bind(crypto.randomUUID(), actor, "mcp_resource_register", identifier + " app=" + body.app, "succeeded")
-  ]);
+  ]); } catch (error) {
+    if (guarded) throw Error("Invalid resource: it changed while this request ran; read it again");
+    throw error;
+  }
   return { identifier, app: body.app, name: config.name, full: config.full, aliases: config.aliases, scopes: config.scopes,
     protectedResourceMetadata: { resource: identifier, authorization_servers: [mcpIssuer(env)] } };
 }
