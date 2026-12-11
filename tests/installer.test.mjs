@@ -8,7 +8,7 @@ import { validateAccountId, validateHostname, validateInstallPlan, validateWorke
 test("installer OAuth defaults can inspect DNS and provision Workers and D1", () => {
   const { vars } = JSON.parse(stripJsonc(readFileSync("wrangler.installer.jsonc", "utf8")));
   const scopes = new Set(vars.CF_OAUTH_SCOPES.split(/\s+/));
-  for (const scope of ["zone.read", "dns.read", "workers-scripts.write", "workers-routes.write", "d1.write"])
+  for (const scope of ["user-details.read", "account-settings.read", "zone.read", "dns.read", "workers-scripts.admin", "workers-routes.write", "d1.write"])
     assert.ok(scopes.has(scope), "missing " + scope);
 });
 
