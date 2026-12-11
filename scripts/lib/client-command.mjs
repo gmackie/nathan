@@ -22,6 +22,8 @@ import { openSealed, validHandoffId, SEAL_ALG } from "../../src/mcp/client-regis
 import { checkForge, setForgeSecrets, SECRET_KEY, STAGE } from "./forge-secrets.mjs";
 
 const OPTIONS = {
+  origin: { type: "string" }, connection: { type: "string" },
+  input: { type: "string" }, output: { type: "string" },
   handoff: { type: "string" }, issuer: { type: "string" }, stage: { type: "string" }, cwd: { type: "string" },
   app: { type: "string" }, "key-dir": { type: "string" }, apply: { type: "boolean" }, "skip-issuer": { type: "boolean" },
   "issuer-key": { type: "string" }, "client-id-key": { type: "string" }, "client-secret-key": { type: "string" }
@@ -63,7 +65,7 @@ export async function makeKey({ keyDir = defaultKeyDir() } = {}) {
   const keyFile = join(keyDir, thumbprint + ".jwk");
   await writeFile(keyFile, JSON.stringify(await exportJWK(privateKey)), { mode: 0o600, flag: "wx" });
   return { sealTo, keyThumbprint: thumbprint, keyFile,
-    next: "Pass sealTo to nathan_client_register or nathan_client_rotate_secret, then run the deliver command it returns." };
+    next: "Pass sealTo to nathan_client_register or nathan_client_rotate_secret and run the returned deliver command. For nathan_scim_create, use client open-scim." };
 }
 
 function checkIssuer(value) {
@@ -136,11 +138,39 @@ export async function deliver(values, { fetchImpl = fetch, forge = {} } = {}) {
     note: "No value was printed. Deploy the app, then enable the client with nathan_client_set_disabled." };
 }
 
+/** Decrypt an MCP SCIM result to a new private file for import into the directory provider. */
+export async function openScimCredential(values) {
+  const origin = URL.parse(values.origin ?? "");
+  if (origin?.protocol !== "https:" || origin.origin !== values.origin)
+    throw Error("--origin must be the exact HTTPS Nathan origin");
+  if (!/^[a-z][a-z0-9-]{1,62}$/.test(values.connection ?? "") || !values.input || !values.output)
+    throw Error("--connection, --input and --output are required");
+
+  const keyDir = values["key-dir"] ?? defaultKeyDir();
+  await secureKeyDir(keyDir);
+  const { sealed, keyThumbprint } = JSON.parse(await readFile(values.input, "utf8"));
+  if (typeof sealed !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(keyThumbprint ?? ""))
+    throw Error("The input must contain the sealed SCIM result and keyThumbprint");
+  const keyFile = join(keyDir, keyThumbprint + ".jwk");
+  const privateJwk = await readPrivate(keyFile);
+  if (!privateJwk) throw Error("No local private key for this SCIM credential");
+  const key = await importJWK(JSON.parse(privateJwk), SEAL_ALG);
+  const payload = await openSealed(key, sealed, keyThumbprint);
+  if (payload.v !== 1 || payload.purpose !== "scim" || payload.origin !== values.origin ||
+      payload.id !== values.connection || !/^nathscim_[A-Za-z0-9_-]{43}$/.test(payload.bearerToken ?? ""))
+    throw Error("The sealed credential does not match the requested SCIM connection");
+
+  await writeFile(values.output, payload.bearerToken, { mode: 0o600, flag: "wx" });
+  await rm(keyFile, { force: true });
+  return { connection: payload.id, output: values.output };
+}
+
 export async function clientCommand(argv) {
   const [sub, ...rest] = argv;
   const { values } = parseArgs({ args: rest, options: OPTIONS, strict: true });
   const out = value => console.log(JSON.stringify(value, null, 2));
   if (sub === "key") return out(await makeKey({ keyDir: values["key-dir"] }));
   if (sub === "deliver") return out(await deliver(values));
-  console.log("Usage: node scripts/nathan.mjs client key | client deliver --handoff <id> --issuer <issuer> --app <app> --stage <stage> [--cwd <app repo>] [--skip-issuer] --apply (see docs/mcp.md)");
+  if (sub === "open-scim") return out(await openScimCredential(values));
+  console.log("Usage: node scripts/nathan.mjs client key | client deliver --handoff <id> --issuer <issuer> --app <app> --stage <stage> [--cwd <app repo>] [--skip-issuer] --apply | client open-scim --origin <origin> --connection <id> --input <result.json> --output <token-file> (see docs/mcp.md)");
 }

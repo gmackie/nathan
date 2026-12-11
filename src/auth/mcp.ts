@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { browserOrigin, mayUseAdminSurface, type AuthEnv } from "./env";
-import {listScimConnections} from "./scim/admin";
+import {createScimConnection, listScimConnections, setScimConnectionEnabled} from "./scim/admin";
+import { importSealKey, sealPayload } from "../mcp/client-registration.mjs";
 import { listClients, listApplications, listSso, listUsers, recentAudit,
   setApplicationEnabled, setOAuthClientDisabledWithMcp, audit } from "./admin-service";
 import {loadVerifiedRealm,listRealmClients} from "./domain-realm";
@@ -93,6 +94,16 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
       if(typeof args.disabled!=="boolean")throw Error("Invalid disabled flag");
       return setOAuthClientDisabledWithMcp(env,args.clientId,args.disabled,principal.actor,principal.clientId);
     }
+    if(name==="nathan_scim_create"){
+      const {key,thumbprint}=await importSealKey(args.sealTo);
+      return createScimConnection(env,args,principal.actor,async (token,id)=>({
+        keyThumbprint:thumbprint,
+        sealed:await sealPayload(key,thumbprint,{
+          v:1,purpose:"scim",origin:new URL(env.NATHAN_ISSUER).origin,id,bearerToken:token
+        })
+      }));
+    }
+    if(name==="nathan_scim_set_enabled")return setScimConnectionEnabled(env,args,principal.actor);
     // NATH-57: client registration with sealed secret delivery (./mcp-clients.ts).
     if(name==="nathan_client_register")return registerClient(env,auth,principal,args);
     if(name==="nathan_client_update_redirects")return updateRedirects(env,principal,args);

@@ -77,6 +77,14 @@ export const READ_TOOLS = Object.freeze([
 export const WRITE_TOOLS = Object.freeze([
   { name:"nathan_app_set_enabled",title:"Enable/disable protected application",description:"Change application policy after explicit confirmation", inputSchema:{type:"object",properties:{id:{type:"string"},enabled:{type:"boolean"},confirm:{type:"string"}},required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation. Enabling a client that only a person may enable (administrator MCP clients, and live clients changed or disabled over MCP) does not enable it: the result has approvalRequired true and an approvalUrl for an administrator to approve with a passkey within 10 minutes.",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_scim_create",title:"Create SCIM connection",
+    description:"Create a disabled, directory-only SCIM connection. The bearer token is encrypted to sealTo (the public JWK from the Nathan CLI client key command). Use client open-scim to decrypt it locally. confirm must be 'CONFIRM CREATE SCIM <id>'.",
+    inputSchema:{type:"object",properties:{id:{type:"string"},domain:{type:"string"},organizationId:{type:"string"},sealTo:{type:"object"},confirm:{type:"string"}},
+      required:["id","domain","sealTo","confirm"],additionalProperties:false},annotations:{destructiveHint:false,readOnlyHint:false} },
+  { name:"nathan_scim_set_enabled",title:"Enable or disable SCIM connection",
+    description:"Change SCIM connection status. confirm must be 'CONFIRM ENABLE <id>' or 'CONFIRM DISABLE <id>'.",
+    inputSchema:{type:"object",properties:{id:{type:"string"},enabled:{type:"boolean"},confirm:{type:"string"}},
+      required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
   // NATH-57: client registration with sealed secret delivery (src/auth/mcp-clients.ts, docs/mcp.md).
   { name:"nathan_client_register",title:"Register OIDC client",
     description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only in Identity Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
@@ -175,6 +183,8 @@ export const WRITE_TOOLS = Object.freeze([
 ]);
 export function isWriteTool(name) { return WRITE_TOOLS.some(t=>t.name===name); }
 export function requiredConfirm(name, input) {
+  if(name==="nathan_scim_create")return "CONFIRM CREATE SCIM "+String(input.id);
+  if(name==="nathan_scim_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE ":"DISABLE ")+String(input.id);
   if(name==="nathan_app_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE ":"DISABLE ")+String(input.id);
   if(name==="nathan_client_set_disabled")return "CONFIRM "+(input.disabled?"DISABLE ":"ENABLE ")+String(input.clientId);
   if(name==="nathan_client_register")return "CONFIRM REGISTER "+(input.purpose==="admin-mcp"?"ADMIN MCP ":"")+String(input.app)+"/"+String(input.stage);
