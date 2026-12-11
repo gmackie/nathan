@@ -100,7 +100,7 @@ For a Worker serving a single-page app with Workers Static Assets, set `assets.r
 
 ## HTTP routes and service-binding RPC
 
-Nathan handles `/api/auth`, `/sign-in` (including hosted email sign-in when enabled), `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/mcp`, `/mcp-oauth`, `/connections`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
+Nathan handles `/api/auth`, `/sign-in` (including hosted email sign-in when enabled), `/consent`, `/security`, `/studio`, `/saml/idp`, `/scim/v2`, `/directory`, `/apps/v1/entitlements`, `/apps/v1/tenants`, `/mcp`, `/mcp-oauth`, `/connections`, its OAuth metadata, and `/__nathan/ui` assets. The app owns its home page, `/healthz`, and business routes. A pending MCP or SAML sign-in can resume at `/`. Nathan health is available at `/__nathan/healthz`. OIDC discovery is at `/api/auth/.well-known/openid-configuration`.
 
 To call Nathan from another Worker in the account, bind the named entrypoint on the Worker that owns the identity installation.
 

@@ -42,14 +42,17 @@ export function validProfile(profile: Profile | null): profile is Profile {
 
 export function sessionEvidence(env: AuthEnv, userId: string, sessionId?: string) {
   return env.DB.prepare(
-    'SELECT s."id" AS id,s."userId" AS userId,s."expiresAt" AS expiresAt,a.session_id,a.user_id,a.method,a.verified_at ' +
+    'SELECT s."id" AS id,s."userId" AS userId,s."expiresAt" AS expiresAt,a.session_id,a.user_id,a.method,a.verified_at,' +
+    'EXISTS(SELECT 1 FROM nathan_upstream_users f WHERE f.user_id=s."userId") AS upstreamReachable ' +
     'FROM "session" s LEFT JOIN nathan_admin_assurance a ON a.session_id=s."id" AND a.user_id=s."userId" ' +
     'WHERE s."id"=? AND s."userId"=?'
   ).bind(sessionId ?? "", userId);
 }
 
 export function passkeySession(row: unknown, userId: string, sessionId?: string): boolean {
-  return liveSession(row, { userId, sessionId }) && evidenceClaims(row, { userId, sessionId }).nathan_acr !== undefined;
+  return liveSession(row, { userId, sessionId }) &&
+    (row as { upstreamReachable: number }).upstreamReachable === 0 &&
+    evidenceClaims(row, { userId, sessionId }).nathan_acr !== undefined;
 }
 
 type User = { id: string; email: string; emailVerified: number; banned: number | null };
@@ -76,7 +79,22 @@ export async function appAccess(env: AuthEnv, appId: string, userId: string, ses
   const decision: AccessDecision = rows[6].length || customerDenied
     ? revokedMembership()
     : evaluateAccess({ ...input, tenantGrants });
-  return { decision, user, related, tenantGrants, observedAt, sessionLive: liveSession(rows[8][0], { userId, sessionId }), hasPasskey: passkeySession(rows[8][0], userId, sessionId) };
+  const session = rows[8][0] as { upstreamReachable: number } | undefined;
+  return { decision, user, related, tenantGrants, observedAt,
+    sessionLive: liveSession(session, { userId, sessionId }),
+    hasPasskey: session?.upstreamReachable === 1 ? undefined : passkeySession(session, userId, sessionId) };
+}
+
+/** Reserve a local app administrator's identity before implicit upstream email linking. */
+export async function allowsUpstreamAppEmail(env: AuthEnv, email: string): Promise<boolean> {
+  const reserved = await env.DB.prepare(`
+    SELECT 1 FROM "user" u JOIN nathan_rbac_grants g ON
+      (g.principal_type='user' AND g.principal_id=u.id) OR
+      (g.principal_type='group' AND g.principal_id IN (SELECT group_id FROM nathan_group_members WHERE user_id=u.id))
+    JOIN nathan_app_claim_profiles p ON p.app_id=g.app_id AND p.admin_role=g.role_key
+    WHERE lower(u.email)=? AND NOT EXISTS (SELECT 1 FROM nathan_upstream_users f WHERE f.user_id=u.id) LIMIT 1
+  `).bind(email).first();
+  return !reserved;
 }
 
 const denied = () => new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: "The account cannot use the application" });

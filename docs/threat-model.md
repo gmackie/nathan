@@ -20,6 +20,8 @@ A confidential app machine client can request entitlements only for its bound ap
 
 Passkey-backed instance administration additionally requires a signed ID token for the same Nathan subject and a client bound to the same app. Nathan checks the exact current passkey session. Account admission is separately opt-in because it can let new verified identities create Nathan accounts. Direct tenant grants cannot create app-wide administrators. Workspace keys and subject mappings must be immutable in the app.
 
+With external Nathan sign-in, the upstream can assert verified email for federated workspace users. App-owned Nathan reserves local app administrator accounts against upstream linking and records prior upstream reach even after unlinking. Use fresh local identities for app administrators on installations with incomplete historical linking records.
+
 Staging must exercise the 60-second fail-closed boundary on browser and machine requests, trust in the Access email issuer, cross-app isolation, last-owner races, admission invitation expiry and revocation, and back-channel logout. A local runtime suite is one part of verification.
 
 ## Threat register

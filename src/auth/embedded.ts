@@ -8,7 +8,7 @@ export type { AppPrincipal } from "./worker";
 export type { AuthEnv } from "./env";
 
 const namespaces = [
-  "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/mcp-oauth", "/__nathan/ui"
+  "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/apps/v1/entitlements", "/apps/v1/tenants", "/mcp-oauth", "/__nathan/ui"
 ];
 const exactPaths = new Set([
   "/consent", "/mcp", "/mcp/handoff", "/oauth/agent-callback", "/__nathan/healthz", "/.well-known/oauth-authorization-server/api/auth",

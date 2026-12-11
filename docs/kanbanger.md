@@ -1,6 +1,6 @@
 # Register a Kanbanger installation
 
-Use a Nathan build that includes migration 0056. The [v1 contract](contracts/kanbanger-v1.md) specifies OIDC, entitlements, tenant provisioning, and the three deployment modes.
+Use a Nathan build that includes migrations through 0057. The [v1 contract](contracts/kanbanger-v1.md) specifies OIDC, entitlements, tenant provisioning, and the four deployment modes.
 
 1. Register Kanbanger's exact hostname as a disabled application in Identity Studio. Follow [the RBAC quickstart](quickstart-rbac.md). Use approved app access.
 2. In **Roles and access**, load the registered app and open **Tenants**. Select **Enable Kanbanger profile**, choose who may create workspaces, and set the account-invitation policy. To configure using a manifest, copy the [Kanbanger template](../templates/apps/kanbanger.json) into `applications`, set the exact hostname, then run `nathan rbac plan kanbanger` and `nathan rbac sync kanbanger --apply`. To configure using the Studio API, from a verified, stepped-up Nathan admin session on the management origin, POST JSON to `/studio/api/v1/app-tenants`. Use the same-origin CSRF enforcement described in [the Studio API](studio-api.md). Configure the profile with `{"op":"kanbanger.configure","app":"kanbanger","tenantCreation":"any_user","accountInvitations":false,"confirm":"CONFIRM KANBANGER kanbanger"}`. The profile creates app roles `user` and `instance_admin` and the four workspace roles. Use `tenantCreation:"admins"` to require a passkey-backed instance administrator for workspace creation. Turn on `accountInvitations` only if Kanbanger workspace managers may admit new accounts to this Nathan installation.
@@ -11,6 +11,18 @@ Use a Nathan build that includes migration 0056. The [v1 contract](contracts/kan
 7. Run `nathan app verify kanbanger` with the installation configuration, then verify discovery, a passkey sign-in, a regular sign-in, a workspace invitation, and a role removal using the machine API. In modes 1 and 2 verify the admin origin refuses a request without the Access application JWT.
 
 Nathan is experimental. Before production enablement, verify the staging OIDC, logout and role revocation flows, gateway bypass behavior, a separate-account self-hosted install, and an independent security review. For an existing installation, compare mapped workspace and role data before switching authorization to Nathan.
+
+## Mode 4 · External Nathan sign-in with app-owned IAM
+
+Use a separate Nathan installation for Kanbanger and perform the registration steps above on that installation. It can run on its own hostname or use the [embedded Worker package](embedded-worker.md) on the app origin. A separate identity hostname keeps the Nathan and Kanbanger HTTP route spaces separate.
+
+1. Install and enroll the first local administrator. Then register a confidential upstream client in the external Nathan. Its callback is `https://<app-owned-issuer-host>/api/auth/callback/nathan`.
+2. On the app-owned Nathan, add the external issuer and the new client credentials under **Social login providers → Nathan upstream**. Enable verified-email trust only for an issuer whose operators you trust to verify addresses. Configure admission and test external sign-in. [Nathan upstream setup](nathan-upstream.md)
+3. Configure Kanbanger against the app-owned Nathan. The Kanbanger OIDC callback, for example `https://tracker.example.test/api/auth/oauth2/callback/nathan`, is registered on the app-owned Nathan. The machine client and app registry also live there.
+4. Grant workspace roles to the app-owned subjects. Establish instance admins as separate local accounts that have never linked to the upstream. Enroll and verify a passkey on the app-owned Nathan for each admin.
+5. Verify that an external sign-in returns an app-owned subject and local workspace roles, and that the app-owned issuer's logout and role revocation reach Kanbanger. Revoke access and sessions on the app-owned instance when offboarding a user.
+
+If mounting on the same hostname, route Kanbanger-owned paths before Nathan's handler. Include the exact Kanbanger OIDC callback and its existing MCP routes and discovery. Keep the exact upstream callback on Nathan. Reserve Nathan's `/apps/v1/entitlements` and `/apps/v1/tenants` paths for Nathan and keep its identity D1 and auth secrets separate from app data and credentials.
 
 ## Import an existing workspace roster
 

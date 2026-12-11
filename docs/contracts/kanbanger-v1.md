@@ -1,6 +1,6 @@
 # Nathan integration for Kanbanger v1
 
-Requires a Nathan build with migration 0056. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.
+Requires a Nathan build with migrations through 0057. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.
 
 ## OIDC contract
 
@@ -68,5 +68,11 @@ Error responses use `{error: "<code>"}`. Expect 400 for malformed input, 401 for
 - **Access for Kanbanger and Nathan IAM.** Kanbanger verifies Access's signed application JWT for its exact team issuer and app audience on every Access-authenticated request. Use a login method that proves the email, preferably Nathan. Kanbanger calls Nathan for roles. For instance administration, require Nathan OIDC passkey authentication and match the subject to the existing Access link.
 - **Access for Nathan IAM only.** Configure Nathan's protected management origin and Access team and audience. Nathan verifies Access at the management origin and still enforces a verified, allowlisted local administrator and session assurance. Keep OIDC and the app machine API on the issuer hostname. Kanbanger authenticates through Nathan OIDC.
 - **Nathan without Access.** Nathan protects management with local administrator enrollment and session assurance. Kanbanger uses the same OIDC and machine API configuration as mode 2.
+
+- **External Nathan sign-in with an app-owned Nathan issuer.** Kanbanger connects to its own Nathan issuer using the same OIDC and machine API contract as mode 3. Its Nathan instance uses the external Nathan as a trusted upstream sign-in method. The app-owned issuer owns account admission, subjects, sessions, workspace roles, invitations, token signing and logout. Use its discovery, keys, client IDs, and `<issuer>#<sub>` for every Kanbanger request. The external issuer's client is a separate registration for the app-owned Nathan's upstream callback.
+
+Mode 4 is for Nathan installations whose operators are trusted to assert verified email. A federated account can hold workspace roles. Instance administrators use a separate, app-owned Nathan account that has never been linked to an external Nathan identity. The app-owned Nathan verifies its passkey locally. Nathan refuses upstream sign-in for a reserved local app admin and withholds instance-admin authority for an identity with recorded upstream history, including after unlinking. Use freshly provisioned local admin accounts when upgrading an installation where links may already have been removed.
+
+The 60-second entitlement deadline measures changes in Kanbanger's own Nathan. Signing out or disabling an account at the upstream alone does not automatically end sessions already issued by the app-owned Nathan. Suspend the local account or revoke its grants and sessions there when immediate offboarding is required.
 
 For a self-hosted installation, use [the operator runbook](../kanbanger.md) and its exact registration steps. The integration uses HTTPS and works across Cloudflare accounts.

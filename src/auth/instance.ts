@@ -24,7 +24,7 @@ import { supersedeUnprovenAccount } from "./admission-policy.mjs";
 import { nathanAccessTokenExtension, guardAuthorizationScopes, guardAdminMcpAuthorization, guardRefreshReplay, guardRefreshGrantAge, MAX_ACCESS_TOKEN_SECONDS, API_SCOPE } from "./tokens";
 
 // NATH-15: the provider's scopes, also Better Auth's default for an authorization request without `scope`.
-import { APP_API_SCOPES, appApiResource, appClaimExtension, boundApp } from "./app-claims";
+import { allowsUpstreamAppEmail, APP_API_SCOPES, appApiResource, appClaimExtension, boundApp } from "./app-claims";
 import { APP_CLAIM_NAME } from "../shared/app-claim.mjs";
 
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE, ...APP_API_SCOPES];
@@ -85,6 +85,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
   const upstreamPlugins = upstream?.upstream === true ? [nathanUpstreamPlugin(upstream, {
     onRefused: reason => audit(env, "system:nathan-upstream", "nathan_upstream_signin", "nathan", "refused_" + reason).catch(() => {}),
     // NATH-16: like a verified social address, a verified parent address replaces a squatted provisional account.
+    allowsEmail: address => allowsUpstreamAppEmail(env, address),
     onVerified: async address => { await supersedeUnprovenAccount(env.DB, address, "nathan"); }
   })] : [];
 

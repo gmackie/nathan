@@ -245,7 +245,7 @@ export function idTokenVerifier({ issuer, clientId, algorithms, jwks, onRefused 
  * runs for an accepted, verified address before Better Auth looks it up (invitee supersession).
  * @param {{clientId: string, clientSecret: string, issuer: string, displayName?: string, trustEmailVerified: string,
  *   discovery: {authorizationEndpoint: string, tokenEndpoint: string, jwksUri: string, algorithms: string[]}}} config
- * @param {{onRefused?: (reason: string) => Promise<void>|void, onVerified?: (email: string) => Promise<void>|void, jwks?: any, fetch?: typeof fetch}} [hooks]
+ * @param {{onRefused?: (reason: string) => Promise<void>|void, onVerified?: (email: string) => Promise<void>|void, allowsEmail?: (email: string) => Promise<boolean>, jwks?: any, fetch?: typeof fetch}} [hooks]
  */
 export function nathanUpstreamPlugin(config, hooks = {}) {
   const { clientId, clientSecret, issuer, discovery } = config;
@@ -272,6 +272,10 @@ export function nathanUpstreamPlugin(config, hooks = {}) {
         if (!claims) { await hooks.onRefused?.(userinfo ? "userinfo_subject_mismatch" : "userinfo_unavailable"); return null; }
         const result = upstreamProfile(claims, { issuer, clientId, trusted });
         if (!result.ok) { await hooks.onRefused?.(result.reason); return null; }
+        if (hooks.allowsEmail && !await hooks.allowsEmail(result.profile.email)) {
+          await hooks.onRefused?.("app_admin_local_sign_in");
+          return null;
+        }
         await hooks.onVerified?.(result.profile.email);
         return result.profile;
       }

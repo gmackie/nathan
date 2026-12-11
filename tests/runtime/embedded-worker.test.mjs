@@ -56,7 +56,7 @@ before(async () => {
 after(() => mf?.dispose());
 
 test("the host owns its home and business routes, including names adjacent to Nathan routes", async () => {
-  for (const path of ["/", "/healthz", "/api/books", "/api/authors", "/studio-news", "/.well-known/security.txt"]) {
+  for (const path of ["/", "/healthz", "/api/books", "/api/authors", "/apps/v10/entitlements", "/studio-news", "/.well-known/security.txt"]) {
     assert.equal(await (await app.fetch(origin + path)).text(), "library " + path);
   }
   assert.equal(await (await app.fetch(origin + "/", { method: "POST", body: "hello" })).text(), "hello");
@@ -73,6 +73,14 @@ test("the host owns its home and business routes, including names adjacent to Na
     headers: { Cookie: cookies }
   })).text(), "library /");
   assert.equal((await (await app.fetch(origin + "/__nathan/healthz")).json()).system, "nathan");
+});
+
+test("the embedded issuer owns Kanbanger entitlement and workspace endpoints", async () => {
+  for (const path of ["/apps/v1/entitlements", "/apps/v1/tenants/work/members"]) {
+    const response = await app.fetch(origin + path);
+    assert.equal(response.status, 401, path);
+    assert.deepEqual(await response.json(), { error: "invalid_token" });
+  }
 });
 
 test("shared Access reserves the administrator host and resumes sign-in on the public issuer", async () => {

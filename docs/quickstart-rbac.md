@@ -93,4 +93,4 @@ See [rbac.md](rbac.md) for the model, the legacy migration, the signed principal
 
 ## Kanbanger workspaces
 
-Use the [Kanbanger runbook](kanbanger.md) to register the app profile and bind separate OIDC and machine clients. The [v1 contract](contracts/kanbanger-v1.md) defines workspace membership and role freshness across all three deployment modes.
+Use the [Kanbanger runbook](kanbanger.md) to register the app profile and bind separate OIDC and machine clients. The [v1 contract](contracts/kanbanger-v1.md) defines workspace membership and role freshness across all four deployment modes.
