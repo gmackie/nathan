@@ -245,3 +245,36 @@ Staging is `https://nathan-stg.gmac.io/mcp`, with its own registration (client I
 **What T3 gets.** Access tokens for `/mcp` last 5 minutes with `nathan:admin` (15 with only `nathan:read`). The refresh token rotates on each use and keeps working only while the administrator browser session named by its `sid` is live; when that session ends or loses admin assurance, `/mcp` refuses the tokens and T3 asks you to sign in again. Write tools are listed only when the deployment enables MCP writes and the session is stepped up, and each write still needs its confirm string.
 
 **Note on scopes.** The SDK asks for the scopes in Nathan's `401` challenge (`nathan:read nathan:admin offline_access`) before the ones configured in T3 (see [Protocol](#protocol)), so the `scopes` above are a fallback. To keep T3 read-only, leave MCP writes off on the deployment or do not step up.
+
+### Fleet registration and delivery (NATH-23)
+
+Prepare one JSON manifest per issuer, or derive both from the same reviewed inventory.
+Each row has `app` (the ForgeGraph slug), `stage` (the actual deployment stage),
+`name`, absolute `cwd`, and exact `redirectUris`. Production rows also require
+a `stagingEvidence` reference. Review the reference and the deployed application's
+callback before applying the batch. This runner handles confidential web clients
+using `client_secret_basic`.
+
+```sh
+node scripts/onboard-fleet.mjs staging.json staging
+node scripts/onboard-fleet.mjs staging.json staging --apply --token-file <private-file>
+```
+
+Use an authorized admin MCP session for that issuer and supply its access token through
+a private file. Preview performs no remote writes. Apply checks issuer discovery,
+the ForgeGraph app and stage, and the issuer's client inventory. It refuses an
+untracked callback already present on the issuer and refuses a new registration
+when the destination already has any Nathan client settings. Reconcile those rows
+explicitly before migrating them. A full client inventory requires fewer than 100
+entries because the current listing API returns at most 100.
+
+Apply registers disabled clients and uses the sealed handoff to deliver immediately
+to the selected app and stage. It never enables clients or deploys apps. The private
+journal defaults to `.nathan/fleet-onboarding.jsonl` and holds registration metadata
+and temporary handoff IDs. Keep it and the handoff key directory on the same machine
+until delivery completes. Rerun with the same manifest to resume. If issuance
+succeeded before the handoff was journaled, or an unused handoff expired, reconcile
+the client in Studio and perform an explicit credential recovery or rotation.
+If interrupted, remove the journal lock only after verifying the previous process
+has stopped. Deploy, verify health, enable, and collect browser sign-in evidence
+per app before onboarding its production row.
