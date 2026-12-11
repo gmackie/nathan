@@ -24,6 +24,7 @@
     }
   ],
   "vars": {
+    "NATHAN_DATAFLARE_PROJECT": "nathan",
     "NATHAN_ISSUER": "https://id.gmac.io",
     "NATHAN_SECURITY_PROFILE": "standard",
     "NATHAN_ADMIN_STEPUP_METHOD": "passkey-or-totp",
