@@ -1,10 +1,13 @@
-/** NATH-39 Studio: instance status, bootstrap and enrollment, capabilities, admin policy, plugins, MCP admin endpoint. */
+/**
+ * NATH-39 Studio: instance status, bootstrap and enrollment, capabilities, plugins and the MCP admin
+ * endpoint (Settings › Instance), and the admin security policy (Settings › Security policy).
+ */
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
-import { Code, DataTable, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, useAction, useLoad } from "../kit.tsx";
+import { Code, DataTable, Facts, Loaded, Panel, Prose, RefreshButton, Row, Section, SelectField, useAction, useLoad } from "../kit.tsx";
 
 const yes = (v: unknown) => <Badge variant={v ? "success" : "neutral"}>{v ? "On" : "Off"}</Badge>;
 
@@ -12,7 +15,7 @@ export function Overview({ email, origin }: { email: string; origin: string }) {
   const bootstrap = useLoad(() => apiGet("/bootstrap"));
   const status = useLoad(() => apiGet("/status"));
   return (
-    <Panel title="Overview" description={<Prose>Signed in as <strong>{email}</strong>.</Prose>}>
+    <Panel title="Instance" description={<Prose>Signed in as <strong>{email}</strong>.</Prose>}>
       <Section title="Admin setup">
         <Loaded state={bootstrap}>{(b: any) => (
           <DataTable label="Admin setup" empty="No setup state." rowKey={r => r.k} columns={[{ key: "k", label: "Item" }, { key: "v", label: "State" }]}
@@ -39,14 +42,18 @@ export function Overview({ email, origin }: { email: string; origin: string }) {
           </div>
         )}</Loaded>
       </Section>
-      <SecurityPolicy />
       <Plugins />
       <McpEndpoint origin={origin} />
     </Panel>
   );
 }
 
-function SecurityPolicy() {
+/** Settings › Security policy: the tighten-only admin policy. */
+export function SecurityPolicyPage() {
+  return <Panel title="Security policy"><SecurityPolicy /></Panel>;
+}
+
+export function SecurityPolicy() {
   const policy = useLoad(() => apiGet("/security-policy"));
   const action = useAction();
   const tighten = (setting: "both-authenticators" | "recent-passkey") => action.run(
@@ -57,7 +64,7 @@ function SecurityPolicy() {
       Nathan's effective security posture combines the selected installer profile with any stricter policy configured here. Administrators may
       require a recent passkey. On shared issuers with the authenticator-app alternative, the owner and all enabled delegates must enroll passkeys first. Lowering the baseline requires a separately reviewed Cloudflare operator change. Federated
       NIST AAL claims remain unsupported until validated.</Prose>}>
-      <Loaded state={policy}>{p => <JsonView value={p} label="Effective policy" />}</Loaded>
+      <Loaded state={policy}>{p => <Facts value={p} label="Effective policy" />}</Loaded>
       <Row>
         <Button variant="primary" onClick={() => tighten("both-authenticators")}>Require passkey + verified TOTP enrollment for administrators</Button>
         <Button variant="primary" onClick={() => tighten("recent-passkey")}>Require a recent passkey login for privileged administration</Button>

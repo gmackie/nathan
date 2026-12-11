@@ -5,7 +5,7 @@
  */
 import { isAdminUser } from "./admin-service";
 import { directoryProfile } from "./directory-attributes";
-import { managementEmail, type AuthEnv } from "./env";
+import type { AuthEnv } from "./env";
 import { userBanned } from "../shared/token-claims.mjs";
 import type {
   PeopleGroup, PeopleListResult, PeopleOrgResult, PeoplePerson, PeoplePersonResult, PeopleState
@@ -87,8 +87,8 @@ function person(row: PersonRow, env: AuthEnv, now: number): PeoplePerson {
   const manualAdmin = isAdminUser({ ...row, emailVerified }, env);
   const bootstrapOwner = manualAdmin && (env.NATHAN_BOOTSTRAP_REQUIRED !== "true" ||
     (row.bootstrapState !== null && row.bootstrapState !== "pending"));
+  // The badge describes the listed account. The management Access assertion binds the requester in authorization.
   const administrator = state === "active" && emailVerified && row.role === "admin" &&
-    (!env[managementEmail] || row.email.trim().toLowerCase() === env[managementEmail]) &&
     (bootstrapOwner ? env.NATHAN_BOOTSTRAP_REQUIRED !== "true" || row.bootstrapState === "complete" : row.adminGrant === 1);
   return {
     id: row.id, name: row.name, email: row.email, emailVerified, state, administrator, owner: row.owner === 1,

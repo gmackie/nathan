@@ -1,8 +1,7 @@
 /**
  * NATH-11, ported to the Kumo Studio (NATH-39): every SCIM lifecycle write sends an exact
  * confirmation, after a dialog that states the consequence. The confirmations live in
- * src/ui/pages/studio/confirmations.ts; the SCIM panel (src/ui/pages/studio/panels/Scim.tsx) asks
- * each one before its call.
+ * src/ui/pages/studio/confirmations.ts; the Directory sync record asks each one before its call.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +14,7 @@ await mkdir(".nathan/test-ui", { recursive: true });
 const outfile = ".nathan/test-ui/scim-confirmations.mjs";
 await build({ entryPoints: ["src/ui/pages/studio/confirmations.ts"], outfile, bundle: true, platform: "node", format: "esm", logLevel: "error" });
 const { scim } = await import(pathToFileURL(outfile).href + "?" + Date.now());
-const panel = readFileSync("src/ui/pages/studio/panels/Scim.tsx", "utf8");
+const panel = readFileSync("src/ui/pages/studio/areas/sign-in/DirectorySync.tsx", "utf8");
 
 test("Studio SCIM lifecycle controls exist and every write sends an exact confirmation", () => {
   assert.equal(scim.settings("acme", true, false).phrase, "CONFIRM SCIM SETTINGS acme");
@@ -24,7 +23,9 @@ test("Studio SCIM lifecycle controls exist and every write sends an exact confir
   assert.match(scim.settings("acme", true, false).question, /Set linking ON and just-in-time creation OFF for acme\?/);
   // The panel has the lifecycle controls and sends each write with the confirmation it asked.
   for (const control of ["Save lifecycle settings", "Map group", "Remove mapping and its memberships", "Approve", "Dismiss", "Keep active", "Unlink",
-    "Show outbox head", "Skip the failing head entry", "Show reviews", "Starting at item"]) assert.ok(panel.includes(control), control);
+    "Refresh outbox", "Skip the failing head entry", "Show reviews"]) assert.ok(panel.includes(control), control);
+  assert.match(panel, /<GroupPicker label="Nathan group"/);
+  assert.match(panel, /paging=\{\{ \.\.\.view\.reviewPage, onPage \}\}/);
   for (const [path, conf] of [["/scim/settings", "settings"], ["/scim/mappings", "map"], ["/scim/mappings", "unmap"], ["/scim/users", "approve"],
     ["/scim/users", "dismiss"], ["/scim/users", "keepActive"], ["/scim/users", "unlink"], ["/scim/outbox", "skip"]])
     assert.match(panel, new RegExp("apiPost\\(\"" + path.replaceAll("/", "\\/") + "\"[^]*?confirm: confirmations\\.scim\\." + conf + "\\("), path + " asks " + conf);

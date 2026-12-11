@@ -1,4 +1,4 @@
-/** NATH-39 Studio: the read-only user directory, directory attributes (NATH-61), account admission and invitations (NATH-16), and the audit log. */
+/** NATH-39 Studio: the read-only user directory, directory attributes (NATH-61), and account admission and invitations (NATH-16). */
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
@@ -170,26 +170,6 @@ export function Admission({ onNoticeChange }: { onNoticeChange?: () => void }) {
         </Form>
       </Section>
       {action.view}
-    </Panel>
-  );
-}
-
-const outcomeVariant = (o: string) =>
-  /^(succeeded|applied)$/.test(o) ? "success" : /^(failed|refused|denied|rejected)$/.test(o) ? "error" : "neutral";
-
-export function Audit() {
-  const audit = useLoad(() => apiGet("/audit"));
-  return (
-    <Panel title="Security audit" description={<Prose>The latest 75 privileged operations, newest first. Every Studio write is recorded with its outcome.</Prose>}>
-      <Section title="Recent events">
-        <Loaded state={audit}>{(d: any) => (
-          <DataTable label="Audit events" empty="No audit events." rows={d.events}
-            columns={[{ key: "created_at", label: "When", render: r => when(r.created_at) }, { key: "action", label: "Action" },
-              { key: "outcome", label: "Outcome", render: r => <Badge variant={outcomeVariant(String(r.outcome))}>{String(r.outcome)}</Badge> },
-              { key: "target", label: "Target" }, { key: "actor", label: "Actor" }]} />
-        )}</Loaded>
-        <Row><RefreshButton onClick={() => void audit.reload()} label="Refresh security audit" /></Row>
-      </Section>
     </Panel>
   );
 }

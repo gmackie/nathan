@@ -11,17 +11,22 @@ await build({ entryPoints: ["tests/fixtures/mcp-workspace-ui.tsx"], outfile, bun
 const ui = await import(pathToFileURL(outfile).href + "?" + Date.now());
 
 test("the native workspace has bookmarkable tabs and preserves the remote OAuth registry route", () => {
-  const panels = new Set(["mcp", "mcp-server"]);
   for (const key of Object.keys(ui.MCP_TABS)) {
-    assert.deepEqual(ui.workspaceRoute("#/mcp-server/" + key, panels), { panel: "mcp-server", id: key });
+    // Nathan's own server is a record of MCP › Servers; the old #/mcp-server/<tab> links are aliases of its tabs.
+    const route = { area: "mcp", page: "servers", id: "nathan", tab: key };
+    assert.deepEqual(ui.studioRoute("#/mcp-server/" + key), route);
+    assert.deepEqual(ui.studioRoute("#/mcp/servers/nathan/" + key), route);
+    assert.equal(ui.canonicalHash(route), "#/mcp/servers/nathan/" + key);
     assert.equal(ui.mcpWorkspaceTab(key), key);
     const html = ui.renderWorkspace(key);
     assert.match(html, new RegExp(`href="#/mcp-server/${key}"[^>]*aria-current="page"`));
     assert.match(html, /href="#\/mcp"/);
   }
   assert.equal(ui.mcpWorkspaceTab("unknown"), "tools");
-  assert.equal(ui.workspaceRoute("#/mcp-server/..", panels), null);
-  assert.equal(ui.workspaceRoute("#/mcp/tasks", panels), null);
+  assert.deepEqual(ui.studioRoute("#/mcp-server"), { area: "mcp", page: "servers", id: "nathan", tab: null });
+  assert.deepEqual(ui.studioRoute("#/mcp"), { area: "mcp", page: "servers", id: null, tab: null }, "the remote server list keeps its old link");
+  assert.equal(ui.studioRoute("#/mcp-server/.."), null);
+  assert.equal(ui.studioRoute("#/mcp/tasks"), null);
 });
 test("task views keep task completion, approval, native receipt and observed access independent", () => {
   const task = { taskId: "mcp_task_one", status: "completed", approvalState: "applied", groupId: "team", requestId: "nhc_" + "a".repeat(64), ttlMs: 3600000,

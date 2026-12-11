@@ -29,7 +29,7 @@
   "vars": {
     "PUBLIC_ORIGIN": "https://install.example.com",
     "CF_OAUTH_CLIENT_ID": "REPLACE_WITH_CLOUDFLARE_OAUTH_CLIENT_ID",
-    "CF_OAUTH_SCOPES": "user-details.read account-settings.read zone.read workers-platform.read"
+    "CF_OAUTH_SCOPES": "user-details.read account-settings.read zone.read dns.read workers-scripts.admin workers-routes.write d1.write"
   },
   "routes": [
     {

@@ -1,8 +1,9 @@
 /** Nathan's own MCP runtime inventory. The existing /mcp route manages remote OAuth resources. */
 import { z } from "zod";
 import type { StudioContext, StudioRoute } from "./router";
-import { studioError } from "./http";
-import { mcpServerInventory } from "../mcp";
+import { studioError, rejected } from "./http";
+import { mcpAdminToolInput } from "./schemas-mcp";
+import { mcpServerInventory, applyAdminToolSwitch } from "../mcp";
 import type { McpContext } from "../mcp-context";
 import { listObservedTasksForActor, listObservedEventsForActor, McpWorkError } from "../mcp-work";
 import { WORK_EVENT_TYPES, WORK_LIMITS } from "../../mcp/extensions.mjs";
@@ -32,6 +33,10 @@ async function browserContext({ env, principal }: StudioContext): Promise<McpCon
 export const routes: StudioRoute[] = [
   { method: "GET", path: "/mcp/server", action: "mcp.server.read", input: noInput, refusal,
     run: async context => mcpServerInventory(context.env, await browserContext(context), "browser") },
+  // The per-tool switch (migration 0055). It can only turn a tool off or remove that switch.
+  { method: "POST", path: "/mcp/server/tools", action: "mcp.server.tools.apply", input: mcpAdminToolInput, maxBytes: 4096,
+    refusal: error => rejected(error instanceof Error && /^(Unknown|Explicit)/.test(error.message) ? error.message.slice(0, 200) : "MCP tool change rejected"),
+    run: ({ env, actor }, body) => applyAdminToolSwitch(env, body, actor) },
   { method: "GET", path: "/mcp/server/tasks", action: "mcp.tasks.read", input: tasksQuery, refusal,
     run: async ({ env, actor }, query) => ({ enabled: env.NATHAN_MCP_TASKS_ENABLED === "true", scope: "current-administrator",
       ...await listObservedTasksForActor(env, actor, page(query)), observedAt: new Date().toISOString(),

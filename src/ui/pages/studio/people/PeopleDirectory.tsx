@@ -18,16 +18,26 @@ const STATES = { "": "All account states", active: "Active", blocked: "Blocked",
 type DirectoryQuery = { q: string; department: string; employeeType: string; state: keyof typeof STATES; offset: number };
 const EMPTY_QUERY: DirectoryQuery = { q: "", department: "", employeeType: "", state: "", offset: 0 };
 
-export function PeopleDirectory({ selectedId = null }: { selectedId?: string | null }) {
-  const [query, setQuery] = useState<DirectoryQuery>(EMPTY_QUERY);
-  const [search, setSearch] = useState("");
+export function PeopleDirectory({ selectedId = null, tab = null }: { selectedId?: string | null; tab?: string | null }) {
+  const [query, setQuery] = useState<DirectoryQuery>(() => {
+    const q = typeof location === "undefined" ? "" : new URLSearchParams(location.search).get("q")?.trim().slice(0, 254) ?? "";
+    return { ...EMPTY_QUERY, q };
+  });
+  const [search, setSearch] = useState(query.q);
   const [layout, setLayout] = useState<"grid" | "list">("grid");
   const view = useLoad(() => apiGet<PeopleListResult>("/directory/people", {
     q: query.q || undefined, department: query.department || undefined, employeeType: query.employeeType || undefined,
     state: query.state || undefined, offset: query.offset, limit: PAGE_SIZE
-  }), [query.q, query.department, query.employeeType, query.state, query.offset]);
+  }), [query.q, query.department, query.employeeType, query.state, query.offset], selectedId === null);
+  if (selectedId) return <PersonDetail key={selectedId} id={selectedId} tab={tab} />;
   const filter = <K extends keyof DirectoryQuery>(key: K, value: DirectoryQuery[K]) => setQuery(q => ({ ...q, [key]: value, offset: 0 }));
-  const clear = () => { setSearch(""); setQuery(EMPTY_QUERY); };
+  const clearLegacySearch = () => {
+    const url = new URL(location.href);
+    if (!url.searchParams.has("q")) return;
+    url.searchParams.delete("q");
+    history.replaceState(history.state, "", url);
+  };
+  const clear = () => { setSearch(""); setQuery(EMPTY_QUERY); clearLegacySearch(); };
   const filtered = Boolean(query.q || query.department || query.employeeType || query.state);
   const facets = view.data;
   const departments = Object.fromEntries([["", "All departments"], ...(facets?.departments ?? []).map(d => [d, d])]);
@@ -37,12 +47,12 @@ export function PeopleDirectory({ selectedId = null }: { selectedId?: string | n
 
   return <div className="nathan-people-workspace">
     <Panel title="People" description="Find people, explore reporting relationships, and see the groups that connect your organization.">
-      <div className={"nathan-people-split" + (selectedId ? " nathan-people-split-selected" : "")}>
+      <div className="nathan-people-split">
         <section className="nathan-people-browser" aria-label="People directory">
           <LayerCard className="nathan-people-filter-card">
             <LayerCard.Primary className="nathan-people-workspace-filters">
-              <form className="nathan-people-search" onSubmit={e => { e.preventDefault(); filter("q", search.trim()); }}>
-                <Input label="Search people" type="search" value={search} maxLength={200}
+              <form className="nathan-people-search" onSubmit={e => { e.preventDefault(); filter("q", search.trim()); clearLegacySearch(); }}>
+                <Input label="Search people" type="search" value={search} maxLength={254}
                   placeholder="Name, email, title, or department" onChange={e => setSearch(e.target.value)} />
                 <Button type="submit" variant="primary" icon={<MagnifyingGlass size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />}>Search</Button>
               </form>
@@ -78,16 +88,13 @@ export function PeopleDirectory({ selectedId = null }: { selectedId?: string | n
                 {d.total > 0 ? "The directory has changed. Return to the first page to see the current results."
                   : filtered ? "Try another name or clear your filters to see everyone." : "People appear here when accounts are created or provisioned through a directory connection."}
               </PeopleEmpty> : layout === "grid" ? <div className="nathan-people-workspace-grid">
-                {d.people.map(person => <PersonCard key={person.id} person={person} selected={selectedId === person.id} />)}
-              </div> : <PeopleTable people={d.people} selectedId={selectedId} />}
+                {d.people.map(person => <PersonCard key={person.id} person={person} />)}
+              </div> : <PeopleTable people={d.people} />}
               <DirectoryPagination offset={d.offset} limit={d.limit} total={d.total} hasMore={d.hasMore} busy={view.loading}
                 onPage={offset => setQuery(q => ({ ...q, offset }))} />
             </>}</Loaded>
           </div>
         </section>
-        {selectedId ? <aside className="nathan-people-detail" aria-label="Selected person">
-          <PersonDetail key={selectedId} id={selectedId} />
-        </aside> : null}
       </div>
     </Panel>
   </div>;

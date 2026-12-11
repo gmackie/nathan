@@ -226,12 +226,12 @@ test("the directory rejects missing, user-delegated, wrong-audience and disabled
 });
 
 // NATH-39: Studio is a Kumo SPA; its code is the SRI-pinned island bundle the Worker serves.
-test("Identity Studio renders the Roles and access panel from its SRI-pinned island bundle", async () => {
+test("Identity Studio serves the Applications area's Roles and access page in its SRI-pinned island bundle", async () => {
   const page = await get("/studio");
   assert.equal(page.status, 200, await page.clone().text());
   const { html, code } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN, page);
-  assert.ok(html.includes('href="#/roles"'));
-  assert.match(code, /Roles and access/);
+  assert.ok(html.includes('href="#/applications"'), "the Applications area is in the navigation");
+  assert.match(code, /id:"access",label:"Roles and access"/);
   assert.doesNotMatch(html + code, /app-roles/, "the legacy required-roles field is gone");
   assert.match(code, /"\/rbac"/);
   assert.match(code, /\/studio\/api\/v1/);

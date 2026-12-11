@@ -146,8 +146,9 @@ export async function adminProtection(env: AuthEnv, userId: string): Promise<str
   if (adminEmails(env).includes(String(u.email).toLowerCase())) return "an administrator email in NATHAN_ADMIN_EMAILS";
   return null;
 }
-/** SQL counting administrators other than `userId` who are not banned (bootstrap owner or enabled admin grant). */
-function otherActiveAdminsCount(env: AuthEnv, userId: string): Statement {
+/** SQL counting administrators other than `userId` who are not banned (bootstrap owner or enabled admin grant).
+ * Exported so an administrator's block (src/auth/account-admin.ts) applies the same rule inside its own batch. */
+export function otherActiveAdminsCount(env: AuthEnv, userId: string): Statement {
   const legacy = env.NATHAN_BOOTSTRAP_REQUIRED !== "true";
   return statement(
     'SELECT count(*) FROM "user" u WHERE u."id"<>? AND ifnull(u."banned",0) NOT IN (1,\'1\') AND (' +

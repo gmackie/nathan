@@ -2,7 +2,7 @@
 
 This is a standalone Cloudflare Worker that walks a customer through deploying a Better Auth identity provider into **their own Cloudflare account**. You can host your own installer on a custom domain, or deploy the IdP directly using the Nathan CLI.
 
-> ⚠️ The implementation exists and dry-run bundles in GitHub Actions; it has not yet completed end-to-end testing against real Cloudflare OAuth accounts and custom domains. Use a staging account. It is **not approved for production IdP use**.
+The hosted installer has completed an end-to-end run with Cloudflare OAuth, a new D1 database, an exact Worker custom domain, and verified first-administrator enrollment. Follow the [staging checklist](staging-checklist.md) before rolling out an installation.
 
 ## Launch your own installer
 
@@ -12,7 +12,7 @@ Create a Cloudflare OAuth client in **Manage Account → OAuth clients**:
 
 - Authorization Code + Refresh Token; \`client_secret_basic\`; PKCE S256.
 - Redirect URI: \`https://install.example.com/api/callback\` (replace hostname).
-- Grant scopes: \`user-details.read\`, \`account-settings.read\`, \`zone.read\`, \`workers-scripts.admin\`, \`workers-routes.write\`, \`d1.write\`. Verify scope IDs against \`cf oauth-scopes list\` and your client settings. The installer must obtain every scope it needs.
+- Grant `user-details.read`, `account-settings.read`, `zone.read`, `dns.read`, `workers-scripts.admin`, `workers-routes.write`, and `d1.write`. The Cloudflare dashboard labels `workers-scripts.admin` **Workers Admin**. The installer needs this permission to create the identity Worker. It uses `dns.read` to check existing records before attaching a custom domain.
 
 Then:
 

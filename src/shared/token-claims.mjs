@@ -137,9 +137,9 @@ export function validateAudience(value, issuerOrigin) {
     throw Error("Invalid audience: https only, without credentials, query or fragment");
   if (url.href !== value && url.href !== value + "/")
     throw Error("Invalid audience: use the canonical form " + url.href);
-  // Every resource src/auth/instance.ts configures for Better Auth is Nathan's own: /mcp, /directory and
+  // Every resource src/auth/instance.ts configures for Better Auth is Nathan's own: /mcp, /admin/mcp, /directory and
   // /people (the published People API), plus the /api/auth endpoints.
-  if (url.origin === issuerOrigin && (["/mcp", "/directory", "/people"].includes(url.pathname.replace(/\/$/, "")) || url.pathname.startsWith("/api/auth")))
+  if (url.origin === issuerOrigin && (["/mcp", "/admin/mcp", "/directory", "/people"].includes(url.pathname.replace(/\/$/, "")) || url.pathname.startsWith("/api/auth")))
     throw Error("Invalid audience: reserved by Nathan");
   return value;
 }

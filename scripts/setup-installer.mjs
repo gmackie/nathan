@@ -29,6 +29,7 @@ async function main(){
   const zone=zoneForHostname(zones,hostname);
   if(!zone||!/^[a-z0-9.-]+$/.test(hostname)||hostname.includes(".."))
     throw Error("Invalid hostname or no active managed zone");
+  const config=JSON.parse(stripJsonc(await readFile("wrangler.installer.jsonc","utf8")));
   const workerName=await ask("Installer Worker name","nathan-installer");
   if(!/^[a-z][a-z0-9-]{0,62}$/.test(workerName))throw Error("Invalid Worker name");
   const callback="https://"+hostname+"/api/callback";
@@ -36,7 +37,7 @@ async function main(){
   console.log("1. Open https://dash.cloudflare.com → Account → Manage Account → OAuth clients.");
   console.log("2. Use authorization code + refresh token, client_secret_basic, and PKCE S256.");
   console.log("3. Exact callback URL: "+callback);
-  const scopes="user-details.read account-settings.read zone.read workers-scripts.admin workers-routes.write d1.write";
+  const scopes=config.vars.CF_OAUTH_SCOPES;
   console.log("4. Suggested required scopes: "+scopes);
   console.log("5. Confirm the scope IDs with 'cf oauth-scopes list' in your current Cloudflare CLI.");
   if(!(await yesNo("I have configured the OAuth client and permissions?")))throw Error("Create OAuth client before setup");
@@ -62,7 +63,6 @@ async function main(){
   const database=await cf.createDatabase(dbName);
   const dbId=database.uuid||database.id;
   if(!/^[a-f0-9-]{36}$/.test(dbId))throw Error("Invalid D1 ID");
-  const config=JSON.parse(stripJsonc(await readFile("wrangler.installer.jsonc","utf8")));
   config.name=workerName;
   config.account_id=accountId;
   config.main=resolve(config.main);
