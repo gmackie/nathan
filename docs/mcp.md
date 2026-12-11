@@ -206,3 +206,25 @@ Staging is `https://nathan-stg.gmac.io/mcp`, with its own registration (client I
 **What T3 gets.** Access tokens for `/mcp` last 5 minutes with `nathan:admin` (15 with only `nathan:read`). The refresh token rotates on each use and keeps working only while the administrator browser session named by its `sid` is live; when that session ends or loses admin assurance, `/mcp` refuses the tokens and T3 asks you to sign in again. Write tools are listed only when the deployment enables MCP writes and the session is stepped up, and each write still needs its confirm string.
 
 **Note on scopes.** The SDK asks for the scopes in Nathan's `401` challenge (`nathan:read nathan:admin offline_access`) before the ones configured in T3 (see [Protocol](#protocol)), so the `scopes` above are a fallback. To keep T3 read-only, leave MCP writes off on the deployment or do not step up.
+
+## Provisioning a SCIM connection
+
+With MCP writes enabled and a stepped-up administrator session, run
+`node scripts/nathan.mjs client key`. Pass the returned public `sealTo` JWK to
+`nathan_scim_create` along with `id`, `domain`, and `confirm: "CONFIRM CREATE SCIM <id>"`.
+The connection starts disabled and directory-only. A duplicate ID is rejected
+and leaves the existing credential intact.
+
+Save the tool result object containing `sealed` and `keyThumbprint` as JSON. Decrypt
+it on the same machine to a new private file.
+
+```sh
+node scripts/nathan.mjs client open-scim --origin https://nathan-stg.gmac.io \
+  --connection entra-test --input result.json --output entra-token
+```
+
+The command writes the bearer token with mode 0600 and removes the local
+decryption key. Import the token into the provisioning app and remove the token
+file. Use `nathan_scim_set_enabled` with `enabled: true` and
+`confirm: "CONFIRM ENABLE <id>"` before testing the connector. Studio manages
+linking, just-in-time provisioning, and credential rotation.
