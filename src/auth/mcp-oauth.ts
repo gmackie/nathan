@@ -16,7 +16,7 @@
  * Endpoints (issuer `<origin>/mcp-oauth`):
  *   GET  /.well-known/oauth-authorization-server/mcp-oauth  RFC 8414 metadata
  *   POST /mcp-oauth/register     RFC 7591 public-client registration (rate-limited, expiring)
- *   GET  /mcp-oauth/authorize    validation, sign-in, script-free consent page with a single-use ticket
+ *   GET  /mcp-oauth/authorize    validation, sign-in, consent page with a single-use ticket
  *   POST /mcp-oauth/authorize    consent answer (same-origin, ticket bound to the browser session)
  *   POST /mcp-oauth/token        authorization_code (S256 PKCE) and rotating refresh_token; resource required
  *   POST /mcp-oauth/revoke       RFC 7009; revokes the whole grant
@@ -589,7 +589,7 @@ async function memberSessionForConsent(env: AuthEnv, resource: string, chosen: s
   if (env.NATHAN_MCP_WRITE_ENABLED !== "true")
     throw new ScopeError("Group changes are disabled on this site. Clear the group management permission to connect without it.");
   if (!(await recentPasskeyOnLiveSession(env, userId, sessionId)).verified)
-    throw new ScopeError("Sign in with your passkey, then start the MCP connection again to allow group changes. The verification lasts 15 minutes.");
+    throw new ScopeError("Sign in with your passkey here to allow group changes, or clear that permission.");
   return sessionId;
 }
 
@@ -600,7 +600,7 @@ async function memberSessionForConsent(env: AuthEnv, resource: string, chosen: s
 export function buildConsentView(input: {
   ticket: string; clientName: string; clientId: string; redirectUri: string; resource: { identifier: string; name: string };
   email: string; catalog: Catalog; permissions: Set<string>; admin: boolean; requested: Iterable<string>; checked: Set<string>;
-  error?: string; issuerHost: string;
+  error?: string; issuerHost: string; stepUpScope?: string;
 }) {
   const { catalog } = input;
   const offered = offeredScopes(catalog, input.permissions, { admin: input.admin });
@@ -611,7 +611,7 @@ export function buildConsentView(input: {
       resourceName: input.resource.name, resource: input.resource.identifier, email: input.email, entries: catalog.entries, byScope: catalog.byScope,
       full: catalog.full, offered, checked: new Set([...input.checked].filter(s => offered.has(s) || s === catalog.full)),
       unavailable: [...requested].filter(s => !offered.has(s) && s !== catalog.full), error: input.error,
-      issuer: input.issuerHost
+      issuer: input.issuerHost, stepUpScope: input.stepUpScope && offered.has(input.stepUpScope) ? input.stepUpScope : undefined
     }, catalog, offered
   };
 }
@@ -620,8 +620,11 @@ async function consentView(env: AuthEnv, ticket: string, data: Ticket, email: st
   if (!resource || resource.enabled !== 1) return null;
   const catalog = await loadCatalog(env, resource);
   const { permissions, admin } = await userPermissions(env, catalog, resource.app_id, data.userId);
+  const needsPasskey = isSiteMcpResource(env, data.resource) && env.NATHAN_MCP_WRITE_ENABLED === "true" &&
+    permissions.has(MEMBER_GROUP_WRITE_SCOPE) && !(await recentPasskeyOnLiveSession(env, data.userId, data.sessionId)).verified;
   return buildConsentView({ ticket, clientName: data.clientName, clientId: data.clientId, redirectUri: data.redirectUri, resource, email,
-    catalog, permissions, admin, requested: data.requested, checked, error, issuerHost: new URL(env.NATHAN_ISSUER).host });
+    catalog, permissions, admin, requested: data.requested, checked, error, issuerHost: new URL(env.NATHAN_ISSUER).host,
+    stepUpScope: needsPasskey ? MEMBER_GROUP_WRITE_SCOPE : undefined });
 }
 
 export function defaultConsentSelection(env: AuthEnv, resource: string, requested: ReadonlySet<string>) {
@@ -666,6 +669,36 @@ async function authorizeGet(request: Request, env: AuthEnv, auth: any, url: URL)
   return consentPage(built.view);
 }
 
+// A passkey sign-in rotates the browser session. Only the original ticket holder
+// may start the ceremony. Exchange the ticket in place, retaining its expiry and
+// authorization parameters. Never treat verification as an Allow decision.
+async function verifyConsentPasskey(request: Request, env: AuthEnv, auth: any, ticket: string, data: Ticket, form: URLSearchParams) {
+  const refuse = () => oauthJson({ error: "verification_failed" }, 403);
+  if (!isSiteMcpResource(env, data.resource) || env.NATHAN_MCP_WRITE_ENABLED !== "true") return refuse();
+  let response;
+  try { response = JSON.parse(form.get("assertion") ?? ""); } catch { return refuse(); }
+  if (typeof response?.id !== "string" || !await env.DB.prepare("SELECT 1 FROM passkey WHERE userId=? AND credentialID=?")
+    .bind(data.userId, response.id).first()) return refuse();
+  const headers = new Headers({ "Content-Type": "application/json", Origin: originOf(env), Cookie: request.headers.get("Cookie") ?? "" });
+  const ip = request.headers.get("cf-connecting-ip");
+  if (ip) headers.set("cf-connecting-ip", ip);
+  const verified = await auth.handler(new Request(originOf(env) + "/api/auth/passkey/verify-authentication", {
+    method: "POST", headers, body: JSON.stringify({ response })
+  }));
+  if (!verified.ok) return refuse();
+  const { session } = await verified.json();
+  if (!session?.id || session.userId !== data.userId ||
+      !(await recentPasskeyOnLiveSession(env, data.userId, session.id)).verified) return refuse();
+  const next = "nmcp_ct_" + randomToken();
+  const rotated = await env.DB.prepare("UPDATE nathan_mcp_artifacts SET hash=?,data=json_set(data,'$.sessionId',?) " +
+    "WHERE hash=? AND kind='consent' AND expires_at>unixepoch() AND EXISTS(SELECT 1 FROM session WHERE id=? AND userId=?)")
+    .bind(await sha256(next), session.id, await sha256(ticket), data.sessionId, data.userId).run();
+  if (rotated.meta.changes !== 1) return refuse();
+  const result = oauthJson({ ticket: next });
+  for (const cookie of verified.headers.getSetCookie()) result.headers.append("Set-Cookie", cookie);
+  return result;
+}
+
 async function authorizePost(request: Request, env: AuthEnv, auth: any) {
   if (request.headers.get("Origin") !== originOf(env) || request.headers.get("Sec-Fetch-Site") === "cross-site")
     return mcpErrorPage("Request refused", "Consent must be answered on this sign-in page.", 403);
@@ -680,6 +713,7 @@ async function authorizePost(request: Request, env: AuthEnv, auth: any) {
   if (!data || data.userId !== session.user.id || data.sessionId !== session.session.id)
     return mcpErrorPage("Consent expired", "This consent page expired, was already answered, or belongs to another sign-in session.");
   const decision = form.get("decision");
+  if (decision === "verify") return verifyConsentPasskey(request, env, auth, ticket, data, form);
   if (decision !== "allow" && decision !== "deny") return mcpErrorPage("Invalid request", "Choose Allow or Deny.");
   if (decision === "deny") {
     if (!await takeArtifact(env, ticket, "consent")) return mcpErrorPage("Consent expired", "This consent page was already answered.");

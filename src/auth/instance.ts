@@ -1,3 +1,4 @@
+import { consentCheck, consentScopes } from "./consent-assurance";
 import { betterAuth } from "better-auth";
 import { passkeyRpName, instanceName } from "./passkey-config.mjs";
 import {APIError, createAuthMiddleware, getOAuthState, getSessionFromCtx} from "better-auth/api";
@@ -72,6 +73,8 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     ...(env[managementEmail] && env.NATHAN_ADMIN_ORIGIN ? { origin: env.NATHAN_ADMIN_ORIGIN } : {}) });
   if (managementAllowsTotp(env)) {
     twoFactor.endpoints.verifyTOTP = managementTotpEndpoint(env, twoFactor.endpoints.verifyTOTP);
+  }
+  if (managementAllowsTotp(env) || (env.NATHAN_FLEET_OWNER_SETUP === "true" && !env[managementEmail])) {
     passkeys.endpoints.verifyPasskeyRegistration = managementPasskeyEndpoint(env, passkeys.endpoints.verifyPasskeyRegistration);
   }
   // OAuth provider management also has authenticated plugin entrypoints outside Studio.
@@ -125,6 +128,14 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         await guardAuthorizationScopes(env, ctx, oauthScopes);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
         await guardAdminMcpAuthorization(env, ctx, oauthScopes);
+        // Consent may have sat open past the verification window. Denial needs no step-up.
+        if (ctx.path === "/oauth2/consent" && ctx.body?.accept === true) {
+          const query = typeof ctx.body.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
+          const params = new URLSearchParams(query);
+          const scopes = consentScopes(params.get("scope") ?? "", params.getAll("resource"));
+          if ((scopes.admin || scopes.group) && await consentCheck(env, await getSessionFromCtx(ctx), scopes))
+            throw new APIError("FORBIDDEN", { code: "CONSENT_VERIFICATION_REQUIRED", message: "Verify your account before allowing access." });
+        }
         // NATH-71: a grant ends 90 days after consent, checked before any replay can be answered.
         await guardRefreshGrantAge(env, ctx);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
@@ -181,7 +192,15 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           // the session that redeemed the operator's enrollment code on /security, whatever its origin.
           let gate: FirstFactorGate = "none";
           if (current?.user && FIRST_FACTOR_PATHS.has(ctx.path)) {
+            // Operator-started children cannot adopt a factor prepared before the owner
+            // claim, including an in-flight registration from another parent session.
+            if (env.NATHAN_FLEET_OWNER_SETUP === "true" && await env.DB.prepare(
+              "SELECT 1 FROM nathan_bootstrap_status b JOIN user u ON lower(u.email)=b.admin_email " +
+              "WHERE b.id='primary' AND b.state='pending' AND u.id=?").bind(current.user.id).first()) throw enrollmentCodeRefusal();
             gate = await firstFactorGate(env, current.user.id, current.session.id);
+            if (gate === "granted" && ctx.path.startsWith("/two-factor/") && env.NATHAN_FLEET_OWNER_SETUP === "true" &&
+                await env.DB.prepare("SELECT 1 FROM nathan_enrollment_codes WHERE user_id=? AND issued_by='fleet-owner'")
+                  .bind(current.user.id).first()) throw enrollmentCodeRefusal();
             if (gate === "code_required") throw enrollmentCodeRefusal();
           }
           // NATH-51: an administrator's session from the parent ("Sign in with Nathan") never changes

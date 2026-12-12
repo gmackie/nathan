@@ -189,6 +189,10 @@ test("an opt-in issuer lets a signed-in member consent to member tools on the sa
   const listed = await (await request(memberToken)).json();
   assert.ok(listed.result.tools.some(tool => tool.name === "nathan_my_groups"));
   assert.equal(listed.result.tools.some(tool => tool.name === "nathan_users_list"), false);
+  const groupScope = "openid nathan:member nathan:groups.manage";
+  await assert.rejects(authorize(member.cookie, groupScope), /did not issue an authorization code/);
+  await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'person-1','passkey')").bind(member.id).run();
+  assert.ok(await authorize(member.cookie, groupScope));
   const adminToken = await authorize(admin.cookie, "openid nathan:read nathan:member");
   assert.ok((await (await request(adminToken)).json()).result.tools.some(tool => tool.name === "nathan_users_list"));
   await db.prepare('DELETE FROM "session" WHERE id=?').bind(member.id).run();
@@ -331,4 +335,14 @@ test("the T3 client never skips consent, refuses prompt=none and POST, and keeps
   const token = await (await fetchIt(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "authorization_code", code: plain.searchParams.get("code"), redirect_uri: T3_DESKTOP, client_id: t3ClientId, code_verifier: verifier }).toString() })).json();
   if (token.access_token) assert.equal((await standard({ id: ++rpc, method: "ping" }, { token: token.access_token })).status, 401);
+});
+
+if (process.env.T3_SERVER_DIR) test("T3 Code OAuth and client pool initialize with only nathan:admin on the dedicated resource", async () => {
+  const { t3Grant } = await import("./fixtures/t3.mjs");
+  const route = async (input, init = {}) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin,ORIGIN);
+    return fetchIt(url.href, { ...init, body: init.body === undefined ? undefined : String(init.body) });
+  };
+  await t3Grant({ issuer: ISSUER, clientId: t3ClientId, consent: ownerConsents, route });
 });

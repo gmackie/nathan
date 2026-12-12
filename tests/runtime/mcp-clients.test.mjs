@@ -270,12 +270,14 @@ test("a machine client for a registered audience: secret only in the sealed hand
 });
 
 test("an administrator token whose session has no recent step-up gets no MCP access at all", async () => {
-  // A second session of the same administrator, with no passkey verification recorded for it.
+  // Verification can expire after consent. The MCP still checks on every request.
   const plain = await insertSession(db, SECRET, "admin-1");
   const agentClient = (await db.prepare('SELECT "clientId" FROM "oauthClient" WHERE "name"=?').bind("Agent").first()).clientId;
+  await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'admin-1','passkey')").bind(plain.id).run();
   const unverified = await nathanUserToken(worker, { issuer: ISSUER, cookie: plain.cookie, clientId: agentClient, redirectUri: AGENT_REDIRECT,
     scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
   const { sealTo } = await makeKey({ keyDir });
+  await db.prepare("UPDATE nathan_admin_assurance SET verified_at=unixepoch()-901 WHERE session_id=?").bind(plain.id).run();
   const response = await worker.fetch(ORIGIN + "/mcp", {
     method: "POST",
     headers: { Authorization: "Bearer " + unverified, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION,

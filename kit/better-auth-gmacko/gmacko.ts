@@ -287,6 +287,7 @@ export function gmackoSignIn(options: GmackoOptions, deps: GmackoDeps = {}): Gma
   const resourceParams: Record<string, string> = options.resource ? { resource: options.resource } : {};
   const common = {
     providerId: GMACKO_PROVIDER_ID, clientId: options.clientId, clientSecret: options.clientSecret,
+    authentication: "basic", // Nathan registers confidential app clients for client_secret_basic.
     ...(options.resource ? { tokenUrlParams: resourceParams } : {}),
     // Explicit endpoints: Better Auth never takes them from a discovery document (1.5/1.6 would let
     // discovery override them, so legacy gets no discoveryUrl at all).

@@ -2,6 +2,7 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 import { createHash, createHmac } from "node:crypto";
+import { softwarePasskey } from "./passkey-authenticator.mjs";
 import { hashPassword } from "better-auth/crypto";
 import { COMPAT, bundle, cookiesOf, enrollAdmin, insertSession, migrate, randomKey, start, studioPost, studioShell } from "./helpers.mjs";
 
@@ -362,6 +363,40 @@ test("a mounted site exposes app and member tools through a single scoped MCP ca
   const disabled = await post("/servers/tools", { op: "tool.update", name: "nathan_my_groups", enabled: false });
   assert.equal(disabled.status, 200, await disabled.text());
   assert.deepEqual((await (await call(4, "tools/list", access_token)).json()).result.tools.map(tool => tool.name), ["library_list"]);
+
+  await t.test("inline passkey rotates the consent ticket without granting or changing scopes", async () => {
+    const key = softwarePasskey();
+    await db.prepare("UPDATE passkey SET publicKey=?,credentialID=? WHERE userId='admin-1'").bind(key.publicKey, key.credentialId).run();
+    const stale = await insertSession(db, secret, "admin-1");
+    const original = await openConsent(stale.cookie);
+    assert.match(original.html, /data-step-up-scope="groups:manage"/);
+    assert.doesNotMatch(consent.html, /data-passkey-step-up/);
+    const challenge = await fetcher.fetch(origin + "/api/auth/passkey/generate-authenticate-options", { headers: { Origin: origin, Cookie: stale.cookie } });
+    const options = await challenge.json();
+    const challengeCookies = Object.entries(cookiesOf(challenge)).map(([name, c]) => name + "=" + c.value).join("; ");
+    const assertion = key.assert(options.challenge, origin, options.rpId ?? new URL(origin).hostname, "admin-1");
+    const verify = (cookie, proof = assertion, from = origin) => fetcher.fetch(issuer + "/authorize", { method: "POST",
+      headers: { ...formContent, Cookie: cookie + "; " + challengeCookies, Origin: from },
+      body: new URLSearchParams({ ticket: original.ticket, decision: "verify", assertion: JSON.stringify(proof) }) });
+    assert.equal((await verify(stale.cookie, assertion, "https://other.example.test")).status, 403);
+    assert.equal((await verify(admin.cookie)).status, 400, "wrong session");
+    assert.equal((await verify(stale.cookie, { ...assertion, id: "different" })).status, 403);
+    const verified = await verify(stale.cookie);
+    assert.equal(verified.status, 200, await verified.clone().text());
+    const result = await verified.json();
+    assert.deepEqual(Object.keys(result), ["ticket"]);
+    assert.notEqual(result.ticket, original.ticket);
+    const fresh = Object.entries(cookiesOf(verified)).find(([name]) => name.endsWith("nathan.session_token"));
+    assert.ok(fresh);
+    const cookie = fresh[0] + "=" + fresh[1].value;
+    const resumed = { ...original, ticket: result.ticket };
+    assert.equal((await approve(stale.cookie, original, allScopes)).status, 400, "old ticket consumed");
+    assert.equal((await approve(stale.cookie, resumed, allScopes)).status, 400, "new ticket bound to new session");
+    const granted = await exchange(cookie, resumed, [writeScope]);
+    assert.ok(granted.scope.split(" ").includes(writeScope));
+    assert.ok(!granted.scope.split(" ").includes("library:read"));
+    assert.equal((await approve(cookie, resumed, allScopes)).status, 400, "no replay");
+  });
 
   await t.test("group writes require consent on the session that stays verified", async () => {
     const otherSession = await insertSession(db, secret, "admin-1");

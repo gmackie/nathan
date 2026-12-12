@@ -7,6 +7,7 @@ export type ParentProof = { publicKey: { kty: "EC"; crv: "P-256"; x: string; y: 
 export interface AuthEnv {
   [managementEmail]?: string;
   [ownerInvitation]?: string;
+  NATHAN_FLEET_OWNER_SETUP?: string;
   NATHAN_FLEET_PARENT?: string;
   NATHAN_FLEET_PARENT_ISSUER?: string;
   NATHAN_FLEET_PARENT_SERVICE?: {

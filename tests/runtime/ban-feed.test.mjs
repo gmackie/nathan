@@ -58,6 +58,7 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_enrollment_code_guard_totp ON twoFactor", "nathan_enrollment_code_guard_totp_verify ON twoFactor",
       "nathan_enrollment_code_spent_passkey ON passkey", "nathan_enrollment_code_spent_totp ON twoFactor",
       "nathan_enrollment_code_spent_totp_verify ON twoFactor", "nathan_erase_app_credentials ON user",
+      "nathan_fleet_owner_armed ON nathan_fleet_owner_start",
       "nathan_group_approval_member_delete ON nathan_group_members", "nathan_group_approval_member_insert ON nathan_group_members",
       "nathan_group_approval_member_update ON nathan_group_members", "nathan_group_approval_owner_delete ON nathan_group_owners",
       "nathan_group_approval_owner_insert ON nathan_group_owners", "nathan_group_approval_owner_update ON nathan_group_owners",

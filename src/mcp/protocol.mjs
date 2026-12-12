@@ -87,13 +87,14 @@ export const WRITE_TOOLS = Object.freeze([
       required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
   // NATH-57: client registration with sealed secret delivery (src/auth/mcp-clients.ts, docs/mcp.md).
   { name:"nathan_client_register",title:"Register OIDC client",
-    description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only in Identity Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
+    description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only by a person through hosted passkey approval or Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
     inputSchema:{type:"object",properties:{
       app:{type:"string",description:"Lowercase app label, e.g. levelforge"},
       stage:{type:"string",description:"Lowercase stage label, e.g. staging or production"},
       name:{type:"string",description:"Display name shown on the consent screen"},
       clientType:{type:"string",enum:["confidential","public"],description:"confidential (default, web app with a secret) or public (PKCE, no secret)"},
       tokenEndpointAuthMethod:{type:"string",enum:["client_secret_basic","client_secret_post","none"]},
+      requirePasskeyApproval:{type:"boolean",description:"Require a person to approve initial activation. Cannot weaken an existing restriction."},
       purpose:{type:"string",enum:["sign-in","admin-mcp"],description:"sign-in (default): an app's OIDC sign-in client. admin-mcp: a public MCP client for this admin MCP server"},
       redirectUris:{type:"array",items:{type:"string"},minItems:1,maxItems:5,description:"Exact redirect URIs: https, no wildcard or fragment"},
       sealTo:{type:"object",description:"Public EC P-256 JWK (kty, crv, x, y). Required for confidential clients"},
