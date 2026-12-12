@@ -195,8 +195,11 @@ test("MCP continues checking current client and session state after token issuan
   await run('UPDATE "oauthClient" SET disabled=1 WHERE clientId=?', clientId);
   assert.equal((await rpc("resources/list")).status, 401);
   await run('UPDATE "oauthClient" SET disabled=0 WHERE clientId=?', clientId);
+  // Consent now requires verification. Remove it after issuance to test live enforcement.
+  await run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'admin-1','passkey')", plain.id);
   const unstepped = await nathanUserToken(worker, { issuer: ORIGIN + "/api/auth", cookie: plain.cookie, clientId, redirectUri: REDIRECT,
     scope: "openid nathan:read", resource: ORIGIN + "/mcp" });
+  await run("DELETE FROM nathan_admin_assurance WHERE session_id=?", plain.id);
   assert.equal((await rpc("resources/list", {}, { token: unstepped })).status, 401);
   const crossed = await worker.fetch(ORIGIN + "/mcp", { method: "POST", headers: { Authorization: "Bearer " + token, Origin: "https://other.example.test" }, body: "{}" });
   assert.equal(crossed.status, 403);

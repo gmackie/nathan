@@ -7,6 +7,7 @@ import { handlePublishedPeopleApi } from "./people/published-api";
 import { peoplePage } from "../ui/pages/people/PeoplePage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { consentCheck, consentScopes } from "./consent-assurance";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
 import { beginEmailSignIn as beginSingleAppSignIn, clientIp, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
@@ -208,11 +209,14 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
     const clientId = url.searchParams.get("client_id") ?? "Application";
     const scope = url.searchParams.get("scope") ?? "";
-    const administratorAccess = scope.split(/\s+/).some(value => value === "nathan:read" || value === "nathan:admin");
+    const scopes = consentScopes(scope);
+    const current = verified && (scopes.admin || scopes.group)
+      ? await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers })) : null;
+    const check = verified ? await consentCheck(env, current, scopes) : null;
     return consentPage(Boolean(verified), clientId, scope,
-      { issuer: issuer.host, appearance: await hostedAppearance(env, url.search),
+      { issuer: issuer.host, check, account: current?.user?.email, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.
-        ...(verified && clientId === NATHAN_MCP_CLIENT_ID && administratorAccess
+        ...(verified && clientId === NATHAN_MCP_CLIENT_ID && scopes.admin
           ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
   // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.

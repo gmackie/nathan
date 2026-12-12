@@ -3,7 +3,7 @@
  * consent page, the user's MCP connections page and its error page. Moved here from mcp-ui.ts,
  * which keeps only the Identity Studio section.
  *
- * All three run no script at all (renderPage without islands sends script-src 'none'). Plain
+ * Only a stale, eligible group-management session loads the passkey island. Plain
  * HTML forms post same-origin; native checkboxes keep the true state visible without script
  * (Kumo's Checkbox draws its tick with script). Every value is React-escaped.
  *
@@ -74,7 +74,7 @@ function ScopeBoxes({ entries, offered, checked, full, byScope }:
 export type ConsentView = {
   ticket: string; clientName: string; clientId: string; redirectOrigin: string; resourceName: string; resource: string;
   email: string; entries: Entry[]; byScope: Map<string, Entry>; full: string | null; offered: Set<string>; checked: Set<string>;
-  unavailable: string[]; error?: string;
+  unavailable: string[]; error?: string; stepUpScope?: string;
   /** NATH-38: issuer host for the fixed route line and footer. */
   issuer?: string;
 };
@@ -103,13 +103,18 @@ export function consentPage(v: ConsentView, status = 200, opts: McpPageOptions =
         <ScopeBoxes entries={v.entries} offered={v.offered} checked={v.checked} full={v.full} byScope={v.byScope} />
         {v.unavailable.length ? <p className="nathan-muted">Requested but not available to you: {codeList(v.unavailable)}.</p> : null}
         <p className="nathan-muted">Permissions that need others bring them along when you allow. You can change or disconnect this later under <a href="/connections">MCP connections</a>.</p>
+        {v.stepUpScope && <div data-nathan-client-approval="" data-step-up-scope={v.stepUpScope} hidden>
+          <p className="nathan-text">Group changes require a recent passkey sign-in. Verify here or clear that permission to continue.</p>
+          <div data-step-up-error="" role="alert" hidden><Banner variant="error" description={<span data-text="" />} /></div>
+          <Button type="button" variant="primary" size="lg" data-passkey-step-up="" disabled>Use your passkey</Button>
+        </div>}
         <div className="nathan-actions">
           <Button type="submit" name="decision" value="allow" variant="primary" size="lg">Allow selected access</Button>
           <Button type="submit" name="decision" value="deny" variant="secondary" size="lg">Deny</Button>
         </div>
       </form>
     </AuthLayout>,
-    { title: "Connect an MCP client", status, formAction: ["'self'", v.redirectOrigin], appearance: opts.appearance }
+    { title: "Connect an MCP client", status, islands: v.stepUpScope ? ["client-approval"] : [], formAction: ["'self'", v.redirectOrigin], appearance: opts.appearance }
   );
 }
 

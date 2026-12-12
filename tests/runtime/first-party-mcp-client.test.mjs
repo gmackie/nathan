@@ -186,3 +186,47 @@ test("the consent page warns that this is administrator access and names the des
   assert.match(html, /administrator access/);
   assert.match(html, /oauth\/agent-callback/);
 });
+
+test("a stale administrator can verify on the signed grant and return to the original PKCE callback", async () => {
+  const { passkeySignIn, softwarePasskey } = await import("./passkey-authenticator.mjs");
+  const key = softwarePasskey();
+  await db.prepare("UPDATE passkey SET publicKey=?,credentialID=? WHERE userId='admin-1'").bind(key.publicKey, key.credentialId).run();
+  const stale = await insertSession(db, SECRET, "admin-1");
+  await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method,verified_at) VALUES (?,'admin-1','passkey',unixepoch()-901)").bind(stale.id).run();
+  const redirectUri = "http://127.0.0.1:43218/callback";
+  const flow = authorizeUrl({ redirectUri });
+  const hop = await authorizeHop(flow.url, stale.cookie);
+  const grant = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
+  const page = async cookie => (await fetchIt(grant.href, { headers: { Cookie: cookie } })).text();
+  const submit = (cookie, accept) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+    headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(grant.search) }) });
+  const html = await page(stale.cookie);
+  assert.match(html, /data-passkey-step-up/);
+  assert.match(html, /data-consent="deny"/);
+  assert.doesNotMatch(html, /data-consent="allow"|data-consent-totp/);
+  const refused = await submit(stale.cookie, true);
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).code, "CONSENT_VERIFICATION_REQUIRED");
+  const modified = new URL(grant);
+  modified.searchParams.set("state", "different");
+  const invalid = await fetchIt(modified.href, { headers: { Cookie: stale.cookie } });
+  assert.equal(invalid.status, 400);
+  assert.doesNotMatch(await invalid.text(), /data-passkey-step-up/);
+  const fresh = await passkeySignIn(mf, ORIGIN, key, "admin-1");
+  const resumed = await page(fresh.cookie);
+  assert.doesNotMatch(resumed, /data-passkey-step-up/);
+  assert.match(resumed, /data-consent="allow"/);
+  assert.equal((await submit(stale.cookie, true)).status, 403, "another session cannot borrow the verification");
+  const callback = new URL((await (await submit(fresh.cookie, true)).json()).url);
+  assert.equal(callback.origin + callback.pathname, redirectUri);
+  const access = await redeem(callback, flow, redirectUri);
+  assert.equal(JSON.parse(Buffer.from(access.split(".")[1], "base64url")).sid, fresh.id);
+  assert.equal((await tools(access)).status, 200);
+  await db.prepare("DELETE FROM nathan_admin_assurance WHERE session_id=?").bind(fresh.id).run();
+  assert.equal((await submit(fresh.cookie, true)).status, 403, "recheck on Allow");
+  const denial = new URL((await (await submit(fresh.cookie, false)).json()).url);
+  assert.equal(denial.searchParams.get("error"), "access_denied");
+  assert.equal(denial.searchParams.get("state"), flow.state);
+  assert.equal(denial.searchParams.has("code"), false);
+});

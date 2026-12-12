@@ -1,3 +1,4 @@
+import { consentCheck, consentScopes } from "./consent-assurance";
 import { betterAuth } from "better-auth";
 import { passkeyRpName, instanceName } from "./passkey-config.mjs";
 import {APIError, createAuthMiddleware, getOAuthState, getSessionFromCtx} from "better-auth/api";
@@ -125,6 +126,13 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         await guardAuthorizationScopes(env, ctx, oauthScopes);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
         await guardAdminMcpAuthorization(env, ctx, oauthScopes);
+        // Consent may have sat open past the verification window. Denial needs no step-up.
+        if (ctx.path === "/oauth2/consent" && ctx.body?.accept === true) {
+          const query = typeof ctx.body.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
+          const scopes = consentScopes(new URLSearchParams(query).get("scope") ?? "");
+          if ((scopes.admin || scopes.group) && await consentCheck(env, await getSessionFromCtx(ctx), scopes))
+            throw new APIError("FORBIDDEN", { code: "CONSENT_VERIFICATION_REQUIRED", message: "Verify your account before allowing access." });
+        }
         // NATH-71: a grant ends 90 days after consent, checked before any replay can be answered.
         await guardRefreshGrantAge(env, ctx);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.

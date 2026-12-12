@@ -13,7 +13,11 @@ if (root) {
         method: "POST", headers: { "content-type": "application/json" }, credentials: "same-origin",
         body: JSON.stringify({ accept, oauth_query: new URLSearchParams(location.search).toString() })
       });
-      const d = await r.json() as { url?: string };
+      const d = await r.json() as { url?: string; code?: string };
+      if (r.status === 403 && d.code === "CONSENT_VERIFICATION_REQUIRED") {
+        location.reload();
+        return;
+      }
       if (!r.ok) throw Error("Consent failed");
       location.assign(d.url ? d.url : "/");
     } catch (e) {

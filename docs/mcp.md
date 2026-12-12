@@ -30,7 +30,13 @@ The row is created from `NATHAN_ISSUER` on the first authorization request that 
 
 The client grants nothing by itself. A token is issued only after a signed-in user consents, and `/mcp` still requires everything below: a verified, allowlisted administrator whose token `sid` is a live session passing admin assurance, plus step-up and a confirm string for writes.
 
-**Agent sign-in without a local listener.** The agent creates a PKCE verifier and sends the owner to:
+**Sign in without copying URLs.** Use the registered client callback. For the built-in client, start a loopback listener on an available port and use `http://127.0.0.1:<port>/callback` as the exact redirect URI for both authorization and token exchange. Validate the returned state and issuer and redeem the code with the original S256 verifier. T3 Code uses its own registered callback.
+
+When administrator verification has expired, choose **Use your passkey** on the grant page. An enrolled authenticator app is also offered where policy permits it. Nathan checks the current session again, shows the same request and waits for **Allow**. **Deny** needs no extra verification. A cancelled prompt grants nothing. An expired authorization request still needs to be restarted by the client.
+
+On a mounted MCP site, selecting **groups:manage** may require a passkey. Verification keeps the checkbox choices and replaces the one-time ticket for the new session without extending its lifetime. Choose **Allow selected access** to finish, or clear the group permission to continue with read access.
+
+**Fallback for agents without a local listener.** The agent creates a PKCE verifier and sends the owner to:
 
 ```text
 https://<issuer host>/api/auth/oauth2/authorize?response_type=code&client_id=nathan-mcp

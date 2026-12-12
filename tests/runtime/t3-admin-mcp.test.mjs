@@ -189,6 +189,10 @@ test("an opt-in issuer lets a signed-in member consent to member tools on the sa
   const listed = await (await request(memberToken)).json();
   assert.ok(listed.result.tools.some(tool => tool.name === "nathan_my_groups"));
   assert.equal(listed.result.tools.some(tool => tool.name === "nathan_users_list"), false);
+  const groupScope = "openid nathan:member nathan:groups.manage";
+  await assert.rejects(authorize(member.cookie, groupScope), /did not issue an authorization code/);
+  await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'person-1','passkey')").bind(member.id).run();
+  assert.ok(await authorize(member.cookie, groupScope));
   const adminToken = await authorize(admin.cookie, "openid nathan:read nathan:member");
   assert.ok((await (await request(adminToken)).json()).result.tools.some(tool => tool.name === "nathan_users_list"));
   await db.prepare('DELETE FROM "session" WHERE id=?').bind(member.id).run();

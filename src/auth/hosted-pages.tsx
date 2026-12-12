@@ -17,6 +17,7 @@
  * operator's instance appearance, with the appearance stored on the OIDC client that the signed
  * authorization names layered over it.
  */
+import type { ConsentCheck } from "./consent-assurance";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -230,8 +231,8 @@ const OIDC_SCOPES: Readonly<Record<string, string>> = {
 };
 
 export function consentPage(verified: boolean, clientName: string, scope: string,
-  opts: HostedPageOptions & { adminAgent?: { redirectUri: string } } = {}): Response {
-  const { issuer, appearance, adminAgent } = opts;
+  opts: HostedPageOptions & { check?: ConsentCheck | null; account?: string; adminAgent?: { redirectUri: string } } = {}): Response {
+  const { issuer, appearance, adminAgent, check, account } = opts;
   if (!verified) {
     return renderPage(
       <RefusalPage title="Consent request not valid" message="Invalid or expired consent request. Start again from the application."
@@ -264,13 +265,25 @@ export function consentPage(verified: boolean, clientName: string, scope: string
         <noscript>
           <Banner variant="alert" icon={<NathanIcon name="warning" />} description="Answering needs JavaScript. Turn it on for this site and reload the page." />
         </noscript>
+        {account && <p className="nathan-text">Signed in as <strong>{account}</strong></p>}
+        {check && <div className="nathan-stack" data-nathan-client-approval="" data-consent-account={account}>
+          {check.passkey || check.totp
+            ? <p className="nathan-text">Verify your identity to continue. You’ll review these permissions again before granting access.</p>
+            : <p className="nathan-text">Finish administrator enrollment in Account security before granting access.</p>}
+          {check.passkey && <Button type="button" variant="primary" size="lg" data-passkey-step-up="" disabled>Use your passkey</Button>}
+          {check.totp && <form className="nathan-form" data-consent-totp="" method="post">
+            <Input name="code" label="Authenticator code" inputMode="numeric" autoComplete="one-time-code" required />
+            <Button type="submit" variant="secondary" disabled>Verify code</Button>
+          </form>}
+          <StatusBanner variant="error" attr="data-step-up-error" />
+        </div>}
         <StatusBanner variant="error" attr="data-consent-error" />
         <div className="nathan-actions">
-          <Button type="button" variant="primary" size="lg" data-consent="allow" disabled icon={<NathanIcon name="success" />}>Allow</Button>
+          {!check && <Button type="button" variant="primary" size="lg" data-consent="allow" disabled icon={<NathanIcon name="success" />}>Allow</Button>}
           <Button type="button" variant="secondary" size="lg" data-consent="deny" disabled>Deny</Button>
         </div>
       </div>
     </AuthLayout>,
-    { title: "Authorize application", islands: ["oauth-consent"], appearance }
+    { title: "Authorize application", islands: check?.passkey || check?.totp ? ["oauth-consent", "client-approval"] : ["oauth-consent"], appearance }
   );
 }
