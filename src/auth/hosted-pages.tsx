@@ -206,7 +206,7 @@ export function signInPage(providers: string[], passwordEnabled: boolean, enterp
       <div className="nathan-stack" data-nathan-sign-in="" data-passkey-setup={opts.passkeySetup ? "" : undefined}>
         <p className="nathan-muted">{opts.managementAccount && passwordEnabled
           ? "Sign in with your management password or an enrolled passkey."
-          : "Use your configured identity provider, passkey, or approved enterprise account."}</p>
+          : "Choose a sign-in method for this account."}</p>
         <noscript>
           <Banner variant="alert" icon={<NathanIcon name="warning" />} description="Signing in needs JavaScript. Turn it on for this site and reload the page." />
         </noscript>

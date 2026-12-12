@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { previewWithoutGrant } from "../../../../shared/access-preview.mjs";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import type { accountView } from "../../../../auth/account-admin.ts";
@@ -125,7 +126,7 @@ function AccountDetails({ data, reload, onStateChange }: { data: AccountView; re
       </Subsection>
     </Section>
 
-    <EffectiveAccess applications={data.access.applications} />
+    <EffectiveAccess userId={user.id} applications={data.access.applications} />
   </>;
 }
 
@@ -160,18 +161,43 @@ const ACCESS_REASONS: Readonly<Record<string, string>> = {
   app_disabled: "Application disabled", user_blocked: "Account blocked", app_membership_revoked: "Application membership revoked"
 };
 
-function EffectiveAccess({ applications }: { applications: AppAccess[] }) {
+function GrantSources({ app, userId }: { app: AppAccess; userId: string }) {
+  const [selected, setSelected] = useState<number | null>(null);
+  const result = selected === null ? null : previewWithoutGrant(userId, app, selected);
+  return <ul className="nathan-studio-list">
+    {app.via.map((grant: { type: string; id: string; role: string; name?: string | null }, i: number) => {
+      const group = grant.type === "group";
+      const source = group ? grant.name || grant.id : "direct grant";
+      return <li key={JSON.stringify([grant.type, grant.id, grant.role])}>
+        <Code>{grant.role}</Code>{" via "}{group ? <a className="nathan-studio-link" href={groupHref(grant.id)}>{source}</a> : source}
+        {app.allowed && <Button size="sm" variant="ghost" aria-expanded={selected === i}
+          aria-label={"Preview removing " + grant.role + " via " + source + " for " + app.id}
+          onClick={() => setSelected(selected === i ? null : i)}>
+          {selected === i ? "Close preview" : "Preview removal"}
+        </Button>}
+        {selected === i && !result && <div role="status">Preview unavailable. Refresh the account and try again.</div>}
+        {selected === i && result && <div role="status">
+          <Prose>{result.allowed ? "Access would remain." : "Access would end."} {ACCESS_REASONS[result.reason]}</Prose>
+          <Prose>Permissions lost · {result.lost.join(", ") || "None"}</Prose>
+          <Prose>Roles retained · {result.roles.join(", ") || "None"}</Prose>
+          <Prose>Permissions retained · {result.permissions.join(", ") || "None"}</Prose>
+          {group && <Prose>Only this person’s result is shown. Revoking a group grant affects every member.</Prose>}
+        </div>}
+      </li>;
+    })}
+  </ul>;
+}
+
+function EffectiveAccess({ applications, userId }: { applications: AppAccess[]; userId: string }) {
   return <Section title="Effective access">
+    <Prose>Preview one grant removal using this account snapshot. No changes are saved. Refresh before acting.</Prose>
     <DataTable label="Effective application access" rows={applications} empty="No application access recorded for this account." columns={[
       { key: "id", label: "Application" },
       { key: "allowed", label: "Access", render: (app: AppAccess) => <Badge variant={app.allowed ? "success" : "neutral"}>{app.allowed ? "Allowed" : "Denied"}</Badge> },
       { key: "reason", label: "Reason", render: (app: AppAccess) => ACCESS_REASONS[app.reason] ?? factLabel(app.reason) },
       { key: "roles", label: "Roles" }, { key: "permissions", label: "Permissions" },
-      { key: "via", label: "Grant sources", render: (app: AppAccess) => app.via.length ? <ul className="nathan-studio-list">
-        {app.via.map((grant: { type: string; id: string; role: string; name?: string | null }) => <li key={JSON.stringify([grant.type, grant.id, grant.role])}>
-          <Code>{grant.role}</Code>{" via "}{grant.type === "group" ? <a className="nathan-studio-link" href={groupHref(grant.id)}>{grant.name || grant.id}</a> : "direct grant"}
-        </li>)}
-      </ul> : "—" }
+      { key: "via", label: "Grant sources", render: (app: AppAccess) => app.via.length
+        ? <GrantSources key={JSON.stringify([userId, app])} app={app} userId={userId} /> : "—" }
     ]} />
   </Section>;
 }

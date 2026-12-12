@@ -207,6 +207,7 @@ test("creating a connection through Studio registers it disabled with Nathan's S
     metadataXml: idpMetadata({ entityID: IDP, ssoUrl: "https://idp.acme.example/sso", certB64s: [idp.certB64] })
   }));
   assert.equal(created.enabled, false);
+  assert.doesNotMatch(await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text(), /data-sso=/);
   assert.equal(created.domainVerified, false);
   assert.deepEqual(created.sp, { entityId: SP_ENTITY, acsUrl: ACS, metadataUrl: SP_ENTITY });
   assert.equal(created.verification.txtHost, "_better-auth-token-" + PID + "." + DOMAIN);
@@ -269,6 +270,7 @@ test("Better Auth's DNS TXT check verifies the domain only with the issued token
 test("enabling after domain verification opens SSO for the domain", async () => {
   const enabled = await ok(await studio("/studio/api/saml/status", { providerId: PID, enabled: true, confirm: "CONFIRM ENABLE SAML " + PID }));
   assert.equal(enabled.enabled, true);
+  assert.match(await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text(), /data-sso=/);
   assert.equal(await auditCount("saml_connection_enable", "succeeded"), 1);
 });
 
@@ -596,8 +598,8 @@ test("Studio and sign-in pages carry the SAML UI with valid scripts", async () =
     "CONFIRM ENABLE SAML ", "CONFIRM RETIRE CERTIFICATE "])
     assert.ok(studioCode.includes(control), control);
   const signIn = await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text();
-  assert.ok(signIn.includes("Sign in with SSO"));
-  assert.ok(signIn.includes('<form class="nathan-form" data-sso=""'), "the SSO form");
+  assert.doesNotMatch(signIn, /Sign in with SSO|data-sso=/, "the last connection is disabled");
+  assert.match(signIn, /data-passkey=/);
   // NATH-38: no inline code on the Kumo sign-in page; the SSO start lives in the SRI-pinned sign-in island.
   assert.doesNotMatch(signIn, /<script nonce="[^"]+">/, "no inline script");
   const island = /<script type="module" src="(\/__nathan\/ui\/sign-in-[A-Za-z0-9]+\.js)" integrity="sha384-[^"]+" nonce="[^"]+"><\/script>/.exec(signIn)?.[1];
@@ -605,4 +607,20 @@ test("Studio and sign-in pages carry the SAML UI with valid scripts", async () =
   const code = await (await mf.dispatchFetch(ORIGIN + island)).text();
   assert.ok(code.includes("/sign-in/sso/start"));
   execFileSync(process.execPath, ["--input-type=module", "--check"], { input: code });
+});
+
+test("hosted SSO appears for a verified OIDC connection without exposing its domain", async () => {
+  await db.prepare(`INSERT INTO "ssoProvider"(id,issuer,"userId","providerId",domain,"domainVerified","oidcConfig")
+    SELECT 'pilot','https://work.example.test',"userId",'pilot','work.example.test',0,'{}'
+    FROM "ssoProvider" WHERE "providerId"=?`).bind(PID).run();
+  try {
+    const html = async () => (await mf.dispatchFetch(ORIGIN + "/sign-in")).text();
+    assert.doesNotMatch(await html(), /data-sso=/);
+    await db.prepare('UPDATE "ssoProvider" SET "domainVerified"=1 WHERE id=?').bind("pilot").run();
+    const page = await html();
+    assert.match(page, /data-sso=/);
+    assert.doesNotMatch(page, /work\.example\.test/);
+  } finally {
+    await db.prepare('DELETE FROM "ssoProvider" WHERE id=?').bind("pilot").run();
+  }
 });

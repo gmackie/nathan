@@ -126,6 +126,19 @@ export function certificateSwapStatements(providerId, previousCertificates, cert
   ];
 }
 
+// Keep the hosted choice and email routing on the same eligibility predicates.
+// Anonymous page loads learn only whether there is at least one route.
+const samlRoutes = 'SELECT c.provider_id AS id FROM nathan_saml_connections c JOIN "ssoProvider" p ON p."providerId"=c.provider_id ' +
+  'WHERE c.enabled=1 AND p."domainVerified"=1 AND p."samlConfig" IS NOT NULL';
+const oidcRoutes = 'SELECT "providerId" AS id FROM "ssoProvider" WHERE "domainVerified"=1 AND "oidcConfig" IS NOT NULL AND "samlConfig" IS NULL';
+
+export async function hasSsoConnection(db) {
+  // A failed directory lookup must not prevent sign-in by other methods.
+  try {
+    return Boolean(await db.prepare(samlRoutes + " UNION ALL " + oidcRoutes + " LIMIT 1").first());
+  } catch { return false; }
+}
+
 /**
  * Routes "Sign in with SSO" by email domain to exactly one usable connection:
  * the most specific enabled SAML connection, else a verified OIDC provider.
@@ -138,15 +151,9 @@ export async function resolveSsoConnection(db, email) {
   const labels = host.split(".");
   const candidates = labels.slice(0, -1).map((_, i) => labels.slice(i).join("."));
   for (const domain of candidates) {
-    const saml = await db.prepare(
-      'SELECT c.provider_id AS id FROM nathan_saml_connections c JOIN "ssoProvider" p ON p."providerId"=c.provider_id ' +
-      'WHERE c.domain=? AND c.enabled=1 AND p."domainVerified"=1 AND p."samlConfig" IS NOT NULL ORDER BY c.provider_id LIMIT 1'
-    ).bind(domain).first();
+    const saml = await db.prepare(samlRoutes + " AND c.domain=? ORDER BY c.provider_id LIMIT 1").bind(domain).first();
     if (saml) return { providerId: saml.id, type: "saml" };
-    const oidc = await db.prepare(
-      'SELECT "providerId" AS id FROM "ssoProvider" WHERE "domain"=? AND "domainVerified"=1 AND "oidcConfig" IS NOT NULL ' +
-      'AND "samlConfig" IS NULL ORDER BY "providerId" LIMIT 1'
-    ).bind(domain).first();
+    const oidc = await db.prepare(oidcRoutes + ' AND "domain"=? ORDER BY "providerId" LIMIT 1').bind(domain).first();
     if (oidc) return { providerId: oidc.id, type: "oidc" };
   }
   return null;

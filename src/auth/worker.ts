@@ -34,6 +34,7 @@ import { totpQrResponse } from "./totp-qr";
 import {effectiveAdminPolicy,managementAllowsTotp,tightenAdminPolicy} from "./security-policy";
 import {handleScim} from "./scim/gateway";
 import {listScimConnections,createScimConnection,setScimConnectionEnabled,rotateScimToken} from "./scim/admin";
+import { hasSsoConnection } from "./saml-policy.mjs";
 import {samlProtocolGate,handleSamlRoutes} from "./saml-routes";
 export { NathanAppAuth } from "./app-auth";
 export {NathanScimDirectory} from "./scim/directory";
@@ -196,7 +197,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const providers = enabledProviderIds(socialProviders);
     const query = signedOAuthQuery(url.search);
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
-    return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
+    const showSso = env.ENTERPRISE_SSO === "true" && await hasSsoConnection(env.DB);
+    return signInPage(providers, env.ENABLE_PASSWORD === "true", showSso,
       { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders),
         appearance: await hostedAppearance(env, url.search),
         managementAccount: env[managementEmail],

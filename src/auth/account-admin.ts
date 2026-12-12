@@ -40,7 +40,7 @@ import { issuerOf } from "./rbac";
 import { applyMcpOperation } from "./mcp-oauth";
 import { adminProtection, otherActiveAdmins, otherActiveAdminsCount, scimBanReason } from "./scim/lifecycle";
 import { scimUserOperation } from "./scim/reviews";
-import { directoryQueries, directoryView, auditStatement } from "../shared/rbac-store.mjs";
+import { directoryQueries, directoryView, roleDefinitions, auditStatement } from "../shared/rbac-store.mjs";
 import { timestampMs, userBanned } from "../shared/token-claims.mjs";
 
 type Statement = { sql: string; params: unknown[] };
@@ -240,11 +240,16 @@ export async function accountView(env: AuthEnv, idInput: unknown, viewer: { user
   };
   count(refreshTokens, "refreshTokens"); count(accessTokens, "accessTokens");
 
-  const view = directoryView({ issuer: issuerOf(env), observedAt: new Date(now).toISOString(), results: rows.slice(rows.length - access.length) });
+  const snapshot = rows.slice(rows.length - access.length);
+  const view = directoryView({ issuer: issuerOf(env), observedAt: new Date(now).toISOString(), results: snapshot });
+  // Same D1 batch as the decision. Only expose definitions for the person's
+  // effective roles, and only to this privileged Studio projection.
+  const roleRows = snapshot[4];
   const groupName = new Map<string, string>((view?.groups ?? []).map((g: any) => [g.id, g.name]));
   const applications = Object.entries(view?.applications ?? {}).map(([appId, decision]: [string, any]) => ({
     id: appId, enabled: decision.enabled, accessMode: decision.accessMode, allowed: decision.allowed, reason: decision.reason,
     roles: decision.roles, permissions: decision.permissions,
+    roleDefinitions: roleDefinitions(roleRows.filter(r => r.app === appId && decision.roles.includes(r.key))),
     // Why: every grant that reaches this person for the application, directly or through a group.
     via: (view?.grants ?? []).filter((g: any) => g.app === appId)
       .map((g: any) => ({ role: g.role, type: g.via.type, id: g.via.id, ...(g.via.type === "group" ? { name: groupName.get(g.via.id) ?? null } : {}) }))
