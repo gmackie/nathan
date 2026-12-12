@@ -1,5 +1,5 @@
 /** Better Auth dates may be stored as ISO text or as epoch seconds or milliseconds. */
-export function epochSeconds(column: "s.expiresAt" | "v.expiresAt" | "u.banExpires") {
+export function epochSeconds(column: "s.expiresAt" | "other.expiresAt" | "v.expiresAt" | "u.banExpires") {
   return `CASE WHEN typeof(${column})='text' THEN unixepoch(${column})
     WHEN ${column}<100000000000 THEN ${column} ELSE ${column}/1000 END`;
 }

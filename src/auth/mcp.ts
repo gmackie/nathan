@@ -69,7 +69,7 @@ async function limit(env:AuthEnv,actor:string){
 }
 async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:any,principal:McpContext) {
   if(name==="nathan_status")return {
-    issuer:issuer(env),resource:resource(env),
+    issuer:issuer(env),resource:principal.resource ?? resource(env),
     features:{oidc:true,mcp:MCP_VERSION,mcpStandardVersions:[...STANDARD_MCP_VERSIONS],enterpriseSso:env.ENTERPRISE_SSO==="true"},
     mcpWritesEnabled:env.NATHAN_MCP_WRITE_ENABLED==="true"
   };

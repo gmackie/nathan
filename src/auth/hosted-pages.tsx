@@ -267,7 +267,14 @@ export function consentPage(verified: boolean, clientName: string, scope: string
         </noscript>
         {account && <p className="nathan-text">Signed in as <strong>{account}</strong></p>}
         {check && <div className="nathan-stack" data-nathan-client-approval="" data-consent-account={account}>
-          {check.passkey || check.totp
+          {check.owner === "wrong" ? <p className="nathan-text">This account cannot grant administrator access. Deny and sign in with the administrator account.</p>
+            : check.owner === "restart" ? <p className="nathan-text">Restart owner setup from your local fleet MCP server.</p>
+            : check.owner ? <>
+              <p className="nathan-text">Set up the reserved owner on {issuer}. Only continue if you started this installation. You’ll verify your passkey and review access separately.</p>
+              <Button type="button" variant="primary" size="lg" data-owner-action={check.owner} disabled>
+                {check.owner === "claim" ? "Claim this instance" : check.owner === "register" ? "Create a passkey" : "Finish owner setup"}
+              </Button>
+            </> : check.passkey || check.totp
             ? <p className="nathan-text">Verify your identity to continue. You’ll review these permissions again before granting access.</p>
             : <p className="nathan-text">Finish administrator enrollment in Account security before granting access.</p>}
           {check.passkey && <Button type="button" variant="primary" size="lg" data-passkey-step-up="" disabled>Use your passkey</Button>}

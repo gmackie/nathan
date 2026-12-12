@@ -37,7 +37,7 @@ const STALE_MS = 24 * 3600_000;
  * The key directory must be a real directory owned by this user and closed to everyone else, so
  * nobody can plant a sealed copy or read a key. Creates it if missing; prunes stale files.
  */
-async function secureKeyDir(keyDir) {
+export async function secureKeyDir(keyDir) {
   await mkdir(keyDir, { recursive: true, mode: 0o700 });
   const info = await lstat(keyDir);
   if (!info.isDirectory() || info.isSymbolicLink()) throw Error(keyDir + " must be a directory, not a link");
@@ -80,7 +80,7 @@ function checkIssuer(value) {
  * pickup, and keeps the sealed copy (never the plaintext) until forge has accepted every value, so
  * a failed forge call can be retried without rotating.
  */
-export async function deliver(values, { fetchImpl = fetch, forge = {} } = {}) {
+export async function deliver(values, { fetchImpl = fetch, forge = {}, install } = {}) {
   if (!validHandoffId(values.handoff)) throw Error("--handoff must be the nh_... ID returned by the MCP tool");
   if (!/^[a-z][a-z0-9-]{0,39}$/.test(values.app ?? "")) throw Error("--app must name the app the client was registered for (the deliver command from the tool includes it)");
   const issuerUrl = checkIssuer(values.issuer);
@@ -99,7 +99,7 @@ export async function deliver(values, { fetchImpl = fetch, forge = {} } = {}) {
   const discovery = await fetchImpl(values.issuer + "/.well-known/openid-configuration", { redirect: "manual", signal: AbortSignal.timeout(8000) })
     .then(r => (r.ok ? r.json() : null)).catch(() => null);
   if (discovery?.issuer !== values.issuer) throw Error("The discovery issuer is " + (discovery?.issuer ?? "unreachable") + ", not " + values.issuer);
-  await checkForge({ stage, cwd: values.cwd, ...forge });
+  if (!install) await checkForge({ stage, cwd: values.cwd, ...forge });
 
   await secureKeyDir(keyDir);
   let sealed = await readPrivate(sealedFile).then(text => (text ? JSON.parse(text) : null)).catch(() => null);
@@ -131,7 +131,11 @@ export async function deliver(values, { fetchImpl = fetch, forge = {} } = {}) {
   if (typeof payload.client_id !== "string" || typeof payload.client_secret !== "string") throw Error("The sealed payload is incomplete");
 
   const entries = [[keys.issuer, payload.issuer], [keys.id, payload.client_id], [keys.secret, payload.client_secret]];
-  await setForgeSecrets(values["skip-issuer"] ? entries.slice(1) : entries, { stage, cwd: values.cwd, ...forge });
+  if (install) {
+    if (values.clientId !== payload.client_id || values.keyThumbprint !== sealed.keyThumbprint ||
+        payload.registration !== values.app + "/" + stage) throw Error("Wrong client or recipient");
+    await install(entries);
+  } else await setForgeSecrets(values["skip-issuer"] ? entries.slice(1) : entries, { stage, cwd: values.cwd, ...forge });
   await rm(sealedFile, { force: true });
   await rm(keyFile, { force: true });
   return { delivered: writes, stage, clientId: payload.client_id, registration: payload.registration,

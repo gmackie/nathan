@@ -134,7 +134,8 @@ export async function firstFactorGate(env: AuthEnv, userId: string, sessionId: s
   const state = await env.DB.prepare(
     "SELECT EXISTS(SELECT 1 FROM \"account\" WHERE \"userId\"=? AND \"providerId\"='nathan') AS linked, " +
     "EXISTS(SELECT 1 FROM nathan_enrollment_codes WHERE user_id=?) AS issued, " +
-    "(SELECT session_id FROM nathan_enrollment_codes WHERE user_id=? AND used_at>=unixepoch()-?) AS grantSession"
+    "(SELECT session_id FROM nathan_enrollment_codes WHERE user_id=? AND used_at>=unixepoch()-? " +
+    "AND (issued_by<>'fleet-owner' OR expires_at>unixepoch())) AS grantSession"
   ).bind(userId, userId, userId, ENROLLMENT_GRANT_SECONDS).first<{ linked: number; issued: number; grantSession: string | null }>();
   if (sessionId && state?.grantSession === sessionId) return "granted";
   if (state?.linked || state?.issued || await isUpstreamSession(env.DB, sessionId)) return "code_required";
@@ -162,7 +163,7 @@ export async function redeemEnrollmentCode(env: AuthEnv, userId: string, session
   const digest = await enrollmentCodeDigest(input);
   const redeemed = digest ? await env.DB.prepare(
     "UPDATE nathan_enrollment_codes SET used_at=unixepoch(), session_id=? WHERE user_id=? AND code_digest=? " +
-    "AND used_at IS NULL AND expires_at>unixepoch() AND failed_attempts<? RETURNING user_id"
+    "AND issued_by<>'fleet-owner' AND used_at IS NULL AND expires_at>unixepoch() AND failed_attempts<? RETURNING user_id"
   ).bind(sessionId, userId, digest, ENROLLMENT_CODE_MAX_FAILURES).first() : null;
   if (!redeemed) {
     await env.DB.prepare("UPDATE nathan_enrollment_codes SET failed_attempts=failed_attempts+1 WHERE user_id=? AND used_at IS NULL")

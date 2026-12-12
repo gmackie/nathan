@@ -1,5 +1,7 @@
 # Admin MCP server
 
+For same-owner parent, child and app onboarding, start with [the local fleet MCP server](fleet-mcp.md). The individual CLI and manual steps below remain available for recovery and other configurations.
+
 For the new **Tools, Tasks, Events, Resources, Prompts, and Capabilities** workspace, People/approval read tools, and current extensions, see [MCP workspace](mcp-workspace.md). Open it in Studio at `#/mcp-server`.
 
 This page covers Nathan's own administration endpoint. To protect **your** application's MCP server (`<application root>/mcp`) with per-scope consent and a tool catalog that Nathan's SDK enforces inside the application, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).

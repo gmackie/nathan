@@ -336,3 +336,13 @@ test("the T3 client never skips consent, refuses prompt=none and POST, and keeps
     body: new URLSearchParams({ grant_type: "authorization_code", code: plain.searchParams.get("code"), redirect_uri: T3_DESKTOP, client_id: t3ClientId, code_verifier: verifier }).toString() })).json();
   if (token.access_token) assert.equal((await standard({ id: ++rpc, method: "ping" }, { token: token.access_token })).status, 401);
 });
+
+if (process.env.T3_SERVER_DIR) test("T3 Code OAuth and client pool initialize with only nathan:admin on the dedicated resource", async () => {
+  const { t3Grant } = await import("./fixtures/t3.mjs");
+  const route = async (input, init = {}) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin,ORIGIN);
+    return fetchIt(url.href, { ...init, body: init.body === undefined ? undefined : String(init.body) });
+  };
+  await t3Grant({ issuer: ISSUER, clientId: t3ClientId, consent: ownerConsents, route });
+});

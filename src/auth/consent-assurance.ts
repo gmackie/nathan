@@ -1,16 +1,16 @@
-import { isAdminPrincipal } from "./admin-service";
+import { isAdminPrincipal, isBootstrapOwner } from "./admin-service";
 import { adminAssurance, bootstrapStatus } from "./bootstrap";
 import { allowsAdminTotp, type AuthEnv } from "./env";
-import { GROUP_OWNER_MCP_SCOPE, roleMcpEnabled } from "./mcp-endpoints";
+import { adminOnlyMcpResource, GROUP_OWNER_MCP_SCOPE, MEMBER_MCP_SCOPE, roleMcpEnabled } from "./mcp-endpoints";
 import { recentPasskeyOnLiveSession } from "./member-mcp-tools";
 import { ADMIN_MCP_SCOPES } from "./tokens";
 
-export type ConsentCheck = { passkey: boolean; totp: boolean };
+export type ConsentCheck = { passkey: boolean; totp: boolean; owner?: "claim" | "register" | "complete" | "restart" | "wrong" };
 type Session = { user: { id: string }; session: { id: string } };
 
-export function consentScopes(scope: string) {
+export function consentScopes(scope: string, resources: string[]) {
   const scopes = scope.split(/\s+/);
-  return { admin: scopes.some(s => ADMIN_MCP_SCOPES.includes(s)), group: scopes.includes(GROUP_OWNER_MCP_SCOPE) };
+  return { resources, write: scopes.includes("nathan:admin"), member: scopes.includes(MEMBER_MCP_SCOPE), admin: scopes.some(s => ADMIN_MCP_SCOPES.includes(s)), group: scopes.includes(GROUP_OWNER_MCP_SCOPE) };
 }
 
 // Check the same session that will be bound to the grant. A successful WebAuthn
@@ -24,7 +24,26 @@ export async function consentCheck(env: AuthEnv, context: Session | null, scopes
   const { user, session } = context;
   if (groupWrite && !(await recentPasskeyOnLiveSession(env, user.id, session.id)).verified) return keyOnly;
   // A member token is never elevated by requesting administrator scopes.
-  if (!admin || !await isAdminPrincipal(user, env)) return null;
+  if (!admin) return null;
+  if (!await isAdminPrincipal(user, env)) {
+    // Legacy /mcp read tokens also serve the SDK bearer path for regular users.
+    const dedicated = scopes.resources.includes(adminOnlyMcpResource(env));
+    if (!dedicated && (!scopes.write || (roleMcpEnabled(env) && scopes.member))) return null;
+    const blocked = { passkey: false, totp: false };
+    if (env.NATHAN_FLEET_OWNER_SETUP === "true" && env.NATHAN_FLEET_PARENT_ISSUER) {
+      const status = await bootstrapStatus(env, user.id, session.id);
+      if (!status.requirements.totp && status.state === "pending" && await env.DB.prepare(
+        "SELECT 1 FROM user u JOIN nathan_bootstrap_status b ON b.admin_email=lower(u.email) " +
+        "WHERE u.id=? AND u.emailVerified=1 AND b.id='primary' AND b.state='pending'").bind(user.id).first())
+        return { ...blocked, owner: "claim" };
+      if (status.state === "identity_verified" && await isBootstrapOwner(user, env)) {
+        if (status.ready && status.passkeys) return { ...blocked, owner: "complete" };
+        if (!status.requirements.totp && !status.passkeys && !status.totpVerified)
+          return { ...blocked, owner: status.enrollmentCode === "granted" ? "register" : "claim" };
+      }
+    }
+    return { ...blocked, owner: "wrong" };
+  }
   const check = await adminAssurance(env, user.id, session.id);
   if (check.ok) return null;
   if (check.reason === "session_required") return keyOnly;

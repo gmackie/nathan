@@ -9,6 +9,7 @@ import { reviewSession } from "./review-login";
 import { legacyMcpResource, MEMBER_MCP_SCOPE } from "./mcp-endpoints";
 
 export type McpContext = {
+  resource?: string;
   actor: string;
   clientId: string;
   sessionId: string;
@@ -50,7 +51,7 @@ export async function authenticatedMcpContext(request: Request, env: AuthEnv, au
       .bind(payload.client_id).first<{ clientId: string; disabled: number | null }>()
   ]);
   if (!client || client.disabled === 1 || !account) return null;
-  const principal = { actor: account.id, clientId: payload.client_id, sessionId: payload.sid, expiresAt: payload.exp!, scopes };
+  const principal = { resource: audience, actor: account.id, clientId: payload.client_id, sessionId: payload.sid, expiresAt: payload.exp!, scopes };
   const admin = adminScopes && mayUseAdminSurface(env) && account.banned !== 1 && await isAdminPrincipal({
     id: account.id, email: account.email, emailVerified: account.emailVerified === 1, role: account.role
   }, env) && await mayAdminister(env, account.id, payload.sid);

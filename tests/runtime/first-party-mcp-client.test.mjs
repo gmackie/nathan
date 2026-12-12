@@ -120,7 +120,7 @@ test("other redirects, a missing verifier and a non-admin user get nothing", asy
     body: new URLSearchParams({ grant_type: "authorization_code", code: callback.searchParams.get("code"), redirect_uri: "http://127.0.0.1:41000/callback",
       client_id: "nathan-mcp", code_verifier: randomKey() + randomKey(), resource: ORIGIN + "/mcp" }).toString() });
   assert.notEqual(stolen.status, 200);
-  // A signed-in non-administrator can consent, but /mcp refuses the token.
+  // Stop an ineligible grant at consent before returning an unusable token.
   await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,?,?,\'user\')')
     .bind("u-plain", "Plain", "plain@example.test", new Date().toISOString(), new Date().toISOString()).run();
   const plain = await insertSession(db, SECRET, "u-plain");
@@ -128,9 +128,10 @@ test("other redirects, a missing verifier and a non-admin user get nothing", asy
   const first = await authorizeHop(plainFlow.url, plain.cookie);
   const location = first.headers.get("Location") ?? "";
   if (/\/consent/.test(location)) {
-    const callback2 = await signInAndConsent(plainFlow, plain.cookie);
-    const token = await redeem(callback2, plainFlow, "http://127.0.0.1:41001/callback");
-    assert.equal((await tools(token)).status, 401);
+    const blocked = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+      headers: { Cookie: plain.cookie, Origin: ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(new URL(location,ORIGIN).search) }) });
+    assert.equal(blocked.status,403);
   } else {
     assert.ok(!/[?&]code=/.test(location), "no code for a non-administrator");
   }

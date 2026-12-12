@@ -53,7 +53,7 @@ export async function startIssuer({ clientId = "app-client", clientSecret = "app
         directoryTokens.add(value);
         return json(200, { access_token: value, token_type: "Bearer", expires_in: 300 });
       }
-      if (id !== clientId || secret !== clientSecret) return json(401, { error: "invalid_client" });
+      if (!basic || form.has("client_secret") || id !== clientId || secret !== clientSecret) return json(401, { error: "invalid_client" });
       const pending = codes.get(form.get("code"));
       codes.delete(form.get("code"));
       if (!pending || form.get("grant_type") !== "authorization_code") return json(400, { error: "invalid_grant" });

@@ -2,13 +2,14 @@
 // tests cover real assertions, session rotation and PKCE redemption.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { buildSync } from "esbuild";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { setImmediate } from "node:timers/promises";
 
 const manifest = JSON.parse(readFileSync("src/ui/generated/ui-manifest.json", "utf8"));
 function run(name, root, fetch, location, credentials) {
-  const code = readFileSync(".nathan/ui-assets" + manifest.islands[name].src, "utf8");
+  const code = buildSync({ entryPoints: [".nathan/ui-assets" + manifest.islands[name].src], bundle: true, write: false, format: "iife" }).outputFiles[0].text;
   runInNewContext(code, { document: { querySelector: () => root }, window: { PublicKeyCredential: true },
     navigator: { credentials }, fetch, location, URLSearchParams, atob, btoa });
 }
@@ -70,4 +71,26 @@ test("only selecting the sensitive checkbox prompts, and verification keeps the 
   await setImmediate();
   assert.equal(ticket.value, "after");
   assert.ok(root.hidden && !allow.disabled && choice.checked);
+});
+
+test("claim and passkey enrollment reload the signed request without consenting", async () => {
+  const calls = [];
+  const location = {search:"?state=s&sig=fixture",reloads:0,reload(){this.reloads++;}};
+  const credential = {...assertion,response:{...assertion.response,attestationObject:new ArrayBuffer(1)}};
+  for (const ownerAction of ["claim","register"]) {
+    const button = {...control(),dataset:{ownerAction}};
+    const root = {querySelector:s=>s.startsWith("button")?button:null,querySelectorAll:()=>[]};
+    run("oauth-consent", root, async (path,init)=>{
+      assert.equal(init.credentials,"same-origin");
+      calls.push(path);
+      if (path.endsWith("/claim")) assert.equal(JSON.parse(init.body).query,location.search.slice(1));
+      if (path.endsWith("-options")) return Response.json({challenge:"YQ",user:{id:"YQ"}});
+      return Response.json({});
+    }, location, {create:async()=>credential});
+    assert.equal(button.disabled,false);
+    await button.click();
+  }
+  assert.equal(location.reloads,2);
+  assert.deepEqual(calls,["/security/fleet/claim","/api/auth/passkey/generate-register-options",
+    "/api/auth/passkey/verify-registration","/security/api/bootstrap/complete"]);
 });

@@ -42,6 +42,7 @@ export const FINGERPRINT_EXCLUDED_COLUMNS = Object.freeze(["disabled", "createdA
 
 /** Why a client needs a person to enable it, as recorded (space-separated) on the mark and the approval. */
 export const REASONS = Object.freeze({
+  fleet_setup: "The operator requested passkey approval before this client goes live.",
   admin_mcp: "It can get administrator MCP access: it is Nathan's own MCP client, was registered for admin MCP, or is linked to this server's /mcp.",
   redirects_changed: "Its redirect URIs were changed over MCP after it had been live.",
   secret_rotated: "Its client secret was rotated over MCP after it had been live.",
@@ -184,6 +185,7 @@ export async function clientApprovalStatus(env: AuthEnv, clientId: unknown) {
   const enabled = snapshot.client.disabled !== 1;
   const valid = Boolean(pending && pending.fingerprint === snapshot.fingerprint);
   return {
+    redirectUris: list(snapshot.client.redirectUris), tokenEndpointAuthMethod: snapshot.client.tokenEndpointAuthMethod,
     clientId, enabled, needsPerson: await clientNeedsPerson(env, clientId),
     approval: pending ? { state: valid ? "pending" : "void", requestedBy: pending.requested_by, createdAt: pending.created_at, expiresAt: pending.expires_at } : null,
     lastDecision: last ? { outcome: last.outcome, at: last.created_at } : null,

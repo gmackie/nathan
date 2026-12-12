@@ -99,7 +99,8 @@ test("the opt-in shared MCP surface keeps member calls in the member projection"
 test("OAuth context contains only verified claims and rejects disabled clients, stale sessions and unprivileged people", async testContext => {
   const t = setup(testContext), request = async claims => new Request(ORIGIN + "/mcp", { headers: { Authorization: "Bearer " + await t.token(claims) } });
   const verified = await authenticatedMcpContext(await request(), t.env, t.auth);
-  assert.deepEqual(Object.keys(verified).sort(), ["actor", "clientId", "expiresAt", "scopes", "sessionId"]);
+  assert.deepEqual(Object.keys(verified).sort(), ["actor", "clientId", "expiresAt", "resource", "scopes", "sessionId"]);
+  assert.equal(verified.resource, ORIGIN + "/mcp");
   assert.equal(verified.actor, "admin"); assert.equal(verified.clientId, "client"); assert.equal(verified.sessionId, "session");
   assert.ok(verified.expiresAt > Date.now() / 1000);
   for (const claims of [{ client_id: "unknown" }, { sid: "nostep" }, { sid: "person-session" }, { sub: "person", sid: "person-session" },

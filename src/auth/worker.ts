@@ -21,6 +21,7 @@ import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { managementPassword, managementPasswordPath, passwordTarget } from "./management-password";
 import { parseCookie } from "../shared/security.mjs";
 import { expireFleetInvitations } from "./fleet/invitations";
+import { fleetOwner, fleetOwnerCookie } from "./fleet/owner-start";
 import { showChildConsent } from "./fleet/consent";
 import { proveInvitation } from "./fleet/enrollment-proof";
 import { isFleetOperator } from "./env";
@@ -127,6 +128,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   }
   const socialProviders=await loadSocialCredentials(env);
   const auth = createAuth(env,socialProviders);
+  if (url.pathname === "/security/fleet/start" || url.pathname === "/security/fleet/claim")
+    return fleetOwner(request, env, auth, url.pathname.endsWith("/start"));
   if (url.pathname === managementPasswordPath) return managementPassword(request,env,auth);
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
@@ -209,10 +212,12 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
     const clientId = url.searchParams.get("client_id") ?? "Application";
     const scope = url.searchParams.get("scope") ?? "";
-    const scopes = consentScopes(scope);
+    const scopes = consentScopes(scope, url.searchParams.getAll("resource"));
     const current = verified && (scopes.admin || scopes.group)
       ? await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers })) : null;
     const check = verified ? await consentCheck(env, current, scopes) : null;
+    if (check?.owner === "claim" && (clientId !== NATHAN_MCP_CLIENT_ID ||
+        !parseCookie(request.headers.get("Cookie"), fleetOwnerCookie))) check.owner = "restart";
     return consentPage(Boolean(verified), clientId, scope,
       { issuer: issuer.host, check, account: current?.user?.email, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.

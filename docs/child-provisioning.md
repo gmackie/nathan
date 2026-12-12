@@ -1,5 +1,7 @@
 # Provisioning an owned Nathan child (NATH-23)
 
+For same-owner parent, child and app onboarding, start with [the local fleet MCP server](fleet-mcp.md). The individual CLI and manual steps below remain available for recovery and other configurations.
+
 Every gmacko app gets its own Nathan child linked to the gmacko parent at `https://id.gmac.io/api/auth`. The app keeps its own Better Auth, local sessions and sign-in methods, and adds **Sign in with gmacko** against its child ([app-signin-gmacko.md](app-signin-gmacko.md)).
 
 | | |

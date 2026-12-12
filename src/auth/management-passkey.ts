@@ -46,12 +46,42 @@ export async function storeManagementPasskey(env: AuthEnv, sessionId: string, cr
   return { ...credential, id };
 }
 
+// Same attestation verification, with the operator grant checked at the INSERT.
+// A late response cannot outlive cancellation or enroll a second first factor.
+async function storeFleetPasskey(env: AuthEnv, sessionId: string, credential: VerifiedPasskey, digest: string): Promise<Passkey> {
+  const id = crypto.randomUUID();
+  const [,recorded] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO passkey(id,userId,name,publicKey,credentialID,counter,deviceType,backedUp,transports,createdAt,aaguid)
+      SELECT ?4,u.id,?5,?6,?7,?8,?9,?10,?11,?12,?13 FROM user u JOIN session s ON s.userId=u.id
+        JOIN nathan_bootstrap_status b ON b.admin_user_id=u.id AND b.admin_email=lower(u.email)
+        JOIN nathan_enrollment_codes e ON e.user_id=u.id AND e.session_id=s.id
+        JOIN nathan_upstream_sessions p ON p.session_id=s.id AND p.user_id=u.id
+      WHERE u.id=?1 AND s.id=?2 AND b.id='primary' AND b.state='identity_verified' AND ${activeManagementUser}
+        AND e.issued_by='fleet-owner' AND e.code_digest=?3 AND e.used_at IS NOT NULL AND e.expires_at>unixepoch()
+        AND ${epochSeconds("s.expiresAt")}>unixepoch() AND s.impersonatedBy IS NULL
+        AND NOT EXISTS(SELECT 1 FROM passkey WHERE userId=u.id)
+        AND NOT EXISTS(SELECT 1 FROM twoFactor WHERE userId=u.id)
+    `).bind(credential.userId,sessionId,digest,id,credential.name ?? null,credential.publicKey,credential.credentialID,
+      credential.counter,credential.deviceType,Number(credential.backedUp),credential.transports ?? null,
+      credential.createdAt.toISOString(),credential.aaguid ?? null),
+    env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
+      SELECT ?,?,'fleet_owner_passkey',?,'succeeded' WHERE changes()=1`).bind(crypto.randomUUID(),credential.userId,id)
+  ]);
+  if (recorded.meta.changes !== 1) throw enrollmentChanged();
+  return { ...credential, id };
+}
+
 /** Keep Better Auth's fresh session, challenge and cryptographic verification. Replace only its
  * passkey INSERT on this dedicated endpoint. D1 cannot transact across provider adapter calls. */
 export function managementPasskeyEndpoint(env: AuthEnv, provider: VerifyRegistration): VerifyRegistration {
   return createAuthEndpoint(provider.path, provider.options, async ctx => {
     const current = await getSessionFromCtx(ctx);
     if (!current) throw enrollmentChanged();
+    const fleet = !env[managementEmail] && env.NATHAN_FLEET_OWNER_SETUP === "true";
+    const grant = fleet ? await env.DB.prepare(
+      "SELECT code_digest FROM nathan_enrollment_codes WHERE user_id=? AND issued_by='fleet-owner'")
+      .bind(current.user.id).first<{ code_digest: string }>() : null;
     const guard = <A extends DBTransactionAdapter>(base: A): A => ({
       ...base,
       create: (async input => {
@@ -59,6 +89,10 @@ export function managementPasskeyEndpoint(env: AuthEnv, provider: VerifyRegistra
         // The pinned passkey verifier constructs this record from attestation.
         const credential = input.data as unknown as VerifiedPasskey;
         if (credential.userId !== current.user.id) throw enrollmentChanged();
+        if (fleet) {
+          if (grant) return storeFleetPasskey(env, current.session.id, credential, grant.code_digest);
+          return base.create(input);
+        }
         return storeManagementPasskey(env, current.session.id, credential);
       }) as A["create"]
     });

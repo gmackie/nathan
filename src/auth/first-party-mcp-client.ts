@@ -36,7 +36,7 @@ const NAME = "Nathan MCP (agents)";
 const SCOPES = ["openid", "nathan:read", "nathan:admin", "offline_access"];
 // No refresh_token grant: an administrator token lasts 5 minutes and the agent signs in again.
 const GRANTS = ["authorization_code"];
-const MARKER = JSON.stringify({ nathan_first_party: "mcp" });
+export const FIRST_PARTY_MARKER = JSON.stringify({ nathan_first_party: "mcp" });
 
 /** On unless the deployment sets NATHAN_MCP_FIRST_PARTY_CLIENT=false. Disabling the client in Studio also sticks. */
 export function firstPartyMcpClientEnabled(env: AuthEnv) {
@@ -73,7 +73,7 @@ export async function ensureNathanMcpClient(env: AuthEnv, auth?: any): Promise<"
     'FROM "oauthClient" WHERE "clientId"=? LIMIT 1'
   ).bind(NATHAN_MCP_CLIENT_ID).first<Row>();
   // A client an administrator created under this ID is theirs: never take it over.
-  if (row && row.metadata !== MARKER) return "foreign";
+  if (row && row.metadata !== FIRST_PARTY_MARKER) return "foreign";
   // The link needs the resource row, which Better Auth creates from src/auth/instance.ts.
   const managedResources = siteMcpEnabled(env) ? [adminOnlyMcpResource(env)] : nathanMcpResources(env);
   const missing = (await env.DB.prepare('SELECT "identifier" FROM "oauthResource" r WHERE "identifier" IN (' +
@@ -97,7 +97,7 @@ export async function ensureNathanMcpClient(env: AuthEnv, auth?: any): Promise<"
         '"redirectUris","tokenEndpointAuthMethod","applicationType","grantTypes","responseTypes","requirePKCE","dpopBoundAccessTokens","metadata") ' +
         'VALUES (?,?,NULL,0,0,NULL,?,?,?,?,?,\'none\',\'native\',?,\'["code"]\',1,0,?) ON CONFLICT("clientId") DO NOTHING'
       ).bind(NATHAN_MCP_CLIENT_ID, NATHAN_MCP_CLIENT_ID, want.scopes, now, now, NAME, want.redirectUris, want.grantTypes,
-        MARKER),
+        FIRST_PARTY_MARKER),
       ...links,
       auditRow("created")
     ]);

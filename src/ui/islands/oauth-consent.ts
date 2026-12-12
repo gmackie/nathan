@@ -4,9 +4,36 @@
  * takes JSON with the signed authorization query from this page's URL; it verifies the signature
  * and redirects only to the client's registered redirect URI. Same-origin fetch only.
  */
+import { addPasskey, completeBootstrap } from "../pages/security/security-client";
 const root = document.querySelector<HTMLElement>("[data-nathan-oauth-consent]");
 if (root) {
   const status = root.querySelector<HTMLElement>("[data-consent-error]");
+  const owner = root.querySelector<HTMLButtonElement>("button[data-owner-action]");
+  if (owner?.dataset?.ownerAction) {
+    owner.disabled = false;
+    owner.classList.remove("cursor-not-allowed", "opacity-50");
+    owner.addEventListener("click", async () => {
+      owner.disabled = true;
+      try {
+        if (owner.dataset.ownerAction === "claim") {
+          const claim = await fetch("/security/fleet/claim", { method: "POST", redirect: "error", credentials: "same-origin",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: location.search.slice(1) }) });
+          if (!claim.ok) throw Error();
+        } else if (owner.dataset.ownerAction === "register") {
+          await addPasskey("", "Owner passkey");
+          await completeBootstrap();
+        } else await completeBootstrap();
+        location.reload();
+      } catch {
+        owner.disabled = false;
+        if (status) {
+          (status.querySelector<HTMLElement>("[data-text]") ?? status).textContent =
+            "Owner setup did not finish. Retry or restart from the fleet MCP server. No access was granted.";
+          status.hidden = false;
+        }
+      }
+    });
+  }
   async function consent(accept: boolean) {
     try {
       const r = await fetch("/api/auth/oauth2/consent", {
