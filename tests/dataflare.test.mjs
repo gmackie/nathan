@@ -24,7 +24,7 @@ test("Dataflare receives only coarse request telemetry and cannot change the aut
   assert.deepEqual(options.headers, {
     Authorization: "Bearer collector-key", "Content-Type": "application/json", "X-Dataflare-Project": "nathan"
   });
-  assert.equal(options.redirect, "error");
+  assert.equal(options.redirect, "manual");
   assert.doesNotMatch(options.body, /private-|callback|github/);
   const [span] = JSON.parse(options.body).resourceSpans[0].scopeSpans[0].spans;
   assert.equal(span.name, "auth");

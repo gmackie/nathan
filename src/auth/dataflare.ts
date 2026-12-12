@@ -18,7 +18,7 @@ export async function sendDataflareRequest(
   const id = () => crypto.randomUUID().replaceAll("-", "");
   const nanos = (ms: number) => String(BigInt(ms) * 1_000_000n);
   await fetch(endpoint, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(2500),
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(2500),
     headers: {
       Authorization: "Bearer " + key,
       "Content-Type": "application/json",
