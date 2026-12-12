@@ -22,6 +22,7 @@
 import type { AuthEnv } from "./env";
 import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
+import { createDirectoryClient, DIRECTORY_SCOPE } from "./directory";
 import { applyTokenOperation } from "./tokens";
 import { markStudioEnableReason } from "./client-approval";
 import { adminOnlyMcpResource, ensureMcpClientLink, nathanMcpResources } from "./mcp-endpoints";
@@ -366,6 +367,58 @@ export async function pickupHandoff(request: Request, env: AuthEnv) {
   // audit failure must not lose the (already deleted) handoff.
   await audit(env, "handoff_pickup", "mcp_secret_handoff", row.client_id + " issued_by=" + row.created_by + " ip=" + ip.slice(0, 64), "picked_up").catch(() => {});
   return new Response(JSON.stringify({ sealed: row.sealed, clientId: row.client_id, keyThumbprint: row.key_thumbprint }), { status: 200, headers });
+}
+
+/** Directory credentials have a fixed scope and resource. They are never ordinary API clients. */
+export async function createSealedDirectoryClient(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  const name = typeof args.name === "string" ? args.name.trim() : "";
+  if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name) || args.confirm !== "CONFIRM DIRECTORY CLIENT " + name)
+    throw Error("Invalid directory client name or confirmation");
+  await importSealKey(args.sealTo);
+  return asAdminSession(env, auth, principal, async headers => {
+    // One reservation per name across retries and concurrent administrators. Studio deletion
+    // releases it via removalStatements. Never reissue a secret in response to a replay.
+    const reservation = "directory:" + name;
+    const held = await env.DB.prepare(
+      'INSERT INTO nathan_client_registrations(registration_id, requested_by, redirect_uri) ' +
+      'SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM "oauthClient" WHERE name=?) ' +
+      'ON CONFLICT(registration_id) DO NOTHING RETURNING registration_id'
+    ).bind(reservation, principal.actor, "[]", name).first();
+    if (!held) throw Error("Directory client name already in use or awaiting reconciliation");
+    let clientId: string | undefined;
+    try {
+      const made = await createDirectoryClient(auth, env, headers, { name, confirm: args.confirm }, principal.actor, reservation);
+      if (typeof made.client_id !== "string" || !made.client_id) throw Error();
+      const id: string = made.client_id;
+      clientId = id;
+      if (typeof made.client_secret !== "string" || !made.client_secret) throw Error();
+      const delivery = await prepareHandoff(env, args.sealTo, principal.actor, id, "directory", made.client_secret);
+      await commit(env, [
+        guardedSuccess(env, principal.actor, "directory_client_handoff", id, id,
+          'c."disabled"=1 AND c."userId"=? AND c."name"=? AND json_extract(c.metadata,?)=? ' +
+          'AND c."clientCredentialsScopes"=json_array(?) AND EXISTS (SELECT 1 FROM nathan_client_registrations ' +
+          'WHERE registration_id=? AND requested_by=? AND client_id IS NULL)',
+          [principal.actor, name, "$.nathan_client_registration", reservation, DIRECTORY_SCOPE, reservation, principal.actor]),
+        env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=?").bind(clientId, reservation),
+        ...delivery.statements,
+        env.DB.prepare('UPDATE "oauthClient" SET disabled=0 WHERE "clientId"=?').bind(clientId)
+      ]);
+      return { clientId, name, tokenRequest: made.tokenRequest, handoff: delivery.handoff };
+    } catch {
+      // A disabled client must remain linked so Studio deletion releases its name.
+      // Leave a successful but unacknowledged commit untouched. Never expose provider errors.
+      await env.DB.batch([
+        env.DB.prepare('UPDATE nathan_client_registrations SET client_id=(SELECT "clientId" FROM "oauthClient" ' +
+          'WHERE "userId"=? AND disabled=1 AND name=? AND json_valid(metadata) AND json_extract(metadata,?)=?) ' +
+          'WHERE registration_id=? AND requested_by=? AND client_id IS NULL')
+          .bind(principal.actor, name, "$.nathan_client_registration", reservation, reservation, principal.actor),
+        env.DB.prepare('DELETE FROM nathan_client_registrations WHERE registration_id=? AND requested_by=? AND client_id IS NULL ' +
+          'AND NOT EXISTS (SELECT 1 FROM "oauthClient" WHERE name=?)').bind(reservation, principal.actor, name)
+      ]).catch(() => {});
+      await audit(env, principal.actor, "directory_client_handoff", clientId ?? name, "failed").catch(() => {});
+      throw Error("Directory client delivery was not confirmed. Reconcile the registration before retrying.");
+    }
+  });
 }
 
 /**

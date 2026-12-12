@@ -175,6 +175,11 @@ export const WRITE_TOOLS = Object.freeze([
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},confirm:{type:"string"}},
       required:["identifier","app","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_directory_client_create",title:"Create a directory reader",
+    description:"Create a confidential client with read access to this issuer's entire directory, including membership and roles. Only client_credentials with nathan:directory.read is allowed. The client becomes active when its secret is sealed to sealTo (public EC P-256 JWK) for one pickup at /mcp/handoff. Use a distinct name per consumer. Confirm with CONFIRM DIRECTORY CLIENT <name>.",
+    inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},sealTo:{type:"object"},confirm:{type:"string"}},
+      required:["name","sealTo","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,idempotentHint:false,readOnlyHint:false} },
   { name:"nathan_machine_client_create",title:"Create a machine client",
     description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name> FOR <audience>\".",
     inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},audience:{type:"string",maxLength:512},sealTo:{type:"object"},confirm:{type:"string"}},
@@ -208,6 +213,7 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
   if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
   if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
+  if(name==="nathan_directory_client_create")return "CONFIRM DIRECTORY CLIENT "+String(input.name??"").trim();
   if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
   if(name==="nathan_mcp_resource_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE":"DISABLE")+" MCP "+String(input.identifier);
   return "";
