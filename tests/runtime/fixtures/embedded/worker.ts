@@ -11,4 +11,21 @@ export default withNathan<AuthEnv>({
   async scheduled(_controller, env) {
     await env.DB.prepare("INSERT INTO host_events (name) VALUES ('library cron')").run();
   }
-});
+}, { siteMcp: {
+  applicationId: "library",
+  scopes: ["library:read", "groups:read"],
+  async fetch(request, _env, _ctx, session) {
+    if (request.method !== "POST") return new Response(null, { status: 405 });
+    const message = await request.json<{ id: number; method: string; params?: { name?: string; arguments?: unknown } }>();
+    const result = (value: unknown) => Response.json({ jsonrpc: "2.0", id: message.id, result: value });
+    if (message.method === "tools/list")
+      return result({ tools: [{ name: "library_list", inputSchema: { type: "object" } }, ...session.memberTools] });
+    if (message.method === "tools/call") {
+      const name = message.params?.name;
+      if (name === "library_list") return result({ content: [{ type: "text", text: "Library tools" }] });
+      if (name && session.memberTools.some(tool => tool.name === name))
+        return result(await session.callMemberTool(name, message.params?.arguments));
+    }
+    return Response.json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method or tool unavailable" } });
+  }
+} });

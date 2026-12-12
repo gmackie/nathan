@@ -46,8 +46,8 @@ function setup(t) {
   };
   const auth = { api: { getJwks: async () => jwks, getSession: async ({ headers }) => sessions[headers.get("Cookie")] ?? null } };
   const context = { actor: "admin", clientId: "client", sessionId: "session", expiresAt: Math.floor(Date.now() / 1000) + 300, scopes: ["nathan:read"] };
-  const token = (claims = {}) => new SignJWT({ sub: "admin", client_id: "client", sid: "session", scope: "nathan:read", ...claims })
-    .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + "/mcp")
+  const token = (claims = {}, path = "/mcp") => new SignJWT({ sub: "admin", client_id: "client", sid: "session", scope: "nathan:read", ...claims })
+    .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + path)
     .setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
   return { db, run, user, env, auth, sessions, context, token };
 }
@@ -55,13 +55,46 @@ const nameHeader = (method, params) => method === "tools/call" || method === "pr
   : method === "resources/read" ? params.uri : method.startsWith("tasks/") ? params.taskId : undefined;
 async function rpc(t, method, params = {}, options = {}) {
   const name = nameHeader(method, params);
-  const headers = { "Content-Type": "application/json", Authorization: "Bearer " + await t.token(options.claims),
+  const headers = { "Content-Type": "application/json", Authorization: "Bearer " + await t.token(options.claims, options.audience),
     "MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": method, ...(name ? { "Mcp-Name": name } : {}), ...options.headers };
   const body = { jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: {
     "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": options.capabilities ?? {} } } };
-  const response = await handleMcp(new Request(ORIGIN + "/mcp", { method: "POST", headers, body: JSON.stringify(body) }), t.env, t.auth);
+  const response = await handleMcp(new Request(ORIGIN + (options.path ?? "/mcp"), { method: "POST", headers, body: JSON.stringify(body) }), t.env, t.auth);
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
+
+test("the administrator endpoint requires its own audience and retains the administrator checks", async t => {
+  const fixture = setup(t);
+  const path = "/admin/mcp";
+  const allowed = await rpc(fixture, "tools/list", {}, { path, audience: path });
+  assert.equal(allowed.status, 200);
+  assert.ok(allowed.body.result.tools.some(tool => tool.name === "nathan_users_list"));
+  assert.equal((await rpc(fixture, "tools/list", {}, { path })).status, 401);
+  assert.match((await rpc(fixture, "tools/list", {}, { path })).headers.get("WWW-Authenticate"), /oauth-protected-resource\/admin\/mcp/);
+  const member = { sub: "person", sid: "person-session" };
+  assert.equal((await rpc(fixture, "tools/list", {}, { path, audience: path, claims: member })).status, 401);
+  assert.equal((await rpc(fixture, "tools/list", {}, { audience: path })).status, 401);
+});
+
+test("the opt-in shared MCP surface keeps member calls in the member projection", async t => {
+  const fixture = setup(t);
+  fixture.run('INSERT INTO "oauthResource"(id,identifier,name) VALUES (?,?,?)', "mcp", ORIGIN + "/mcp", "Nathan");
+  fixture.run('INSERT INTO "oauthClientResource"(id,clientId,resourceId) VALUES (?,?,?)', "link", "client", ORIGIN + "/mcp");
+  const claims = { sub: "person", sid: "person-session", scope: "nathan:member" };
+  assert.equal((await rpc(fixture, "tools/list", {}, { claims })).status, 401);
+  fixture.env.NATHAN_MCP_BY_ROLE_ENABLED = "true";
+  const member = await rpc(fixture, "tools/list", {}, { claims });
+  assert.equal(member.status, 200);
+  assert.ok(member.body.result.tools.some(tool => tool.name === "nathan_my_groups"));
+  assert.equal(member.body.result.tools.some(tool => tool.name === "nathan_users_list"), false);
+  const ownGroups = await rpc(fixture, "tools/call", { name: "nathan_my_groups", arguments: {} }, { claims });
+  assert.equal(ownGroups.body.result.isError, undefined);
+  const admin = await rpc(fixture, "tools/list", {}, { claims: { scope: "nathan:read nathan:member" } });
+  assert.ok(admin.body.result.tools.some(tool => tool.name === "nathan_my_groups"));
+  assert.ok(admin.body.result.tools.some(tool => tool.name === "nathan_users_list"));
+  fixture.run('DELETE FROM "session" WHERE id=?', "person-session");
+  assert.equal((await rpc(fixture, "tools/list", {}, { claims })).status, 401);
+});
 
 test("OAuth context contains only verified claims and rejects disabled clients, stale sessions and unprivileged people", async testContext => {
   const t = setup(testContext), request = async claims => new Request(ORIGIN + "/mcp", { headers: { Authorization: "Bearer " + await t.token(claims) } });

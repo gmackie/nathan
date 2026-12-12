@@ -19,10 +19,14 @@ export async function listScimConnections(env:AuthEnv){
     lifecycle:r.linking===1?"linked":"directory-only",baseUrl:new URL(
     "/scim/v2/"+r.id,env.NATHAN_ISSUER).href}));
 }
-export async function createScimConnection(env:AuthEnv,input:any,actor:string) {
+export async function createScimConnection(
+  env: AuthEnv, input: unknown, actor: string,
+  deliver: (token: string, id: string) => Promise<Record<string, string>> = async bearerToken => ({ bearerToken })
+) {
   if(!env.SCIM_DIRECTORY)throw Error("Transaction-backed SCIM directory binding is missing");
   const v=validateScimConnection(input);
   const token=randomToken(),hash=await sha256(token);
+  const credential = await deliver(token, v.id);
   const credentialId=crypto.randomUUID();
   const statements=[
     env.DB.prepare(
@@ -40,7 +44,7 @@ export async function createScimConnection(env:AuthEnv,input:any,actor:string) {
       id:v.id,domain:v.domain,enabled:false,
       mode:"directory-only",
       baseUrl:new URL("/scim/v2/"+v.id,env.NATHAN_ISSUER).href,
-      bearerToken:token,
+      ...credential,
       warning:"This credential is shown only once. SCIM data is staged transactionally; no user login or application access is granted by these directory records."
     };
   }catch{

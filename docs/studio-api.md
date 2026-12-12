@@ -89,12 +89,26 @@ All paths are below `/studio/api/v1`. Bodies are JSON. Limits are the legacy rou
 | GET | `/admins` | admins.read | — | | `listAdminGrants` |
 | POST | `/admins/grant` | admins.grant | `adminGrantInput` | 4 KB | `grantAdmin` |
 | POST | `/admins/revoke` | admins.revoke | `adminRevokeInput` | 4 KB | `revokeAdminGrant` |
-| GET | `/clients` | clients.read | — | | `listClients` |
-| POST | `/clients` | clients.create | `clientCreateInput` | 8 KB | `createOAuthClient` |
+| GET | `/clients` | clients.read | `clientListQuery` (optional `q`, `link`, `app`, `offset`, `limit`) | | `listClients`, or `searchClients` when a list parameter is given |
+| POST | `/clients` | clients.create | `clientCreateInputV2` | 16 KB | `createOAuthClient` |
 | POST | `/clients/status` | clients.status | `clientStatusInput` | 4 KB | `setOAuthClientStatus` |
+| GET | `/clients/detail?id=` | clients.detail.read | `clientQuery` | | `clientDetail` |
+| GET | `/clients/impact?id=` | clients.impact.read | `clientQuery` | | `clientImpact` |
+| POST | `/clients/rename` | clients.rename | `clientRenameInput` | 4 KB | `renameClient` |
+| POST | `/clients/redirects` | clients.redirects | `clientRedirectsInput` | 16 KB | `replaceRedirects` |
+| POST | `/clients/logout` | clients.logout | `clientLogoutInput` | 16 KB | `setLogout` |
+| POST | `/clients/rotate` | clients.rotate | `clientRotateInput` | 4 KB | `rotateClientSecret` |
+| POST | `/clients/delete` | clients.delete | `clientDeleteInput` | 4 KB | `removeClient` |
+| POST | `/clients/appearance` | clients.appearance | `clientAppearanceInput` | 8 KB | `setClientAppearance` |
+| GET | `/clients/admin-mcp` | clients.adminMcp.read | — | | `listAdminMcpClients` |
+| POST | `/clients/admin-mcp` | clients.adminMcp.register | `adminMcpClientInput` | 16 KB | `registerAdminMcpClient` |
 | GET | `/apps` | apps.read | — | | `listApplications` |
 | POST | `/apps` | apps.upsert | `applicationUpsertInput` | 16 KB | `upsertApplication` |
 | POST | `/apps/status` | apps.status | `applicationStatusInput` | 16 KB | `setApplicationStatus` |
+| GET | `/applications?q=&offset=&limit=` | applications.read | `applicationListQuery` | | `searchApplications` |
+| GET | `/applications/detail?id=` | applications.detail.read | `applicationQuery` | | `applicationDetail` |
+| POST | `/applications/name` | applications.name | `applicationNameInput` | 4 KB | `setApplicationName` |
+| POST | `/applications/clients` | applications.clients.apply | `clientApplicationInput` (`op`: `link`, `unlink`) | 4 KB | `linkClientApplication`, `unlinkClientApplication` |
 | GET | `/realm` | realm.read | — | | `loadVerifiedRealm` |
 | GET | `/realm/clients` | realm.clients.read | — | | `listRealmClients` |
 | POST | `/realm/clients` | realm.clients.create | `realmClientInput` | 8 KB | `registerRealmClient` |
@@ -193,3 +207,75 @@ The child owner opens **Parent connection**, pastes the one-time JSON from the p
 ### Clients that start disabled
 
 `POST /clients` accepts `startDisabled: true`. Nathan reserves the registration before the Better Auth insert, and a trigger (migration 0037) disables the new client in the same statement. The response returns the one-time secret only after it confirms that the client is disabled and linked to the reservation. Otherwise it disables the client, withholds the secret and returns 409. The audit outcome is `succeeded_disabled`. Studio checks **Start disabled** by default. Enable the client with `POST /clients/status` once the application is configured. Apps that sign in through their own child follow [app-signin-gmacko.md](app-signin-gmacko.md).
+
+The Applications API tab sends `startDisabled: true` for `POST /tokens` with `op: "machine.create"`. The trigger in migration 0056 recognizes the empty redirect list for client credentials. Enable the machine or agent client explicitly after configuring it. Calls that omit the flag keep their previous behavior.
+
+### Client lifecycle
+
+Schemas for this section and the next are in `src/auth/studio-api/schemas-applications.ts`. The service is `src/auth/client-lifecycle.ts`, which the admin MCP client tools use as well ([mcp.md](mcp.md#registering-app-clients-nath-57)). The MCP tools keep their narrower rules: clients registered over MCP only, the live-client lockdown and sealed secret delivery.
+
+Each write is its own route and action. The service audits `attempted`, then `succeeded`, `refused` (a rule or input refusal) or `failed`. The success row is the first statement of the change's batch and is written only if the client is still in the state that was checked, so a concurrent change is refused and nothing is written. Refusals are `409 operation_rejected` with the service's message, and an unknown client is `404 not_found`. No response, error or audit row holds a client secret, except the one-time result of `/clients/rotate`.
+
+| Route | Body | Result |
+| --- | --- | --- |
+| `POST /clients/rename` | `{ clientId, name }` (1 to 100 printable characters, no `<` or `>`) | `{ clientId, name, previous }` |
+| `POST /clients/redirects` | `{ clientId, redirectUris: [1 to 5], confirm: "CONFIRM REDIRECTS <clientId>" }` | `{ clientId, redirectUris, previous, disabled, ended: { consents, refreshTokens, accessTokens, people }, note }` |
+| `POST /clients/logout` | `{ clientId, endSession, postLogoutRedirectUris: [0 to 5] }` | `{ clientId, postLogoutRedirectUris, endSession, previous, note }` |
+| `POST /clients/rotate` | `{ clientId, confirm: "CONFIRM ROTATE <clientId>" }` | `{ client_id, client_secret, client_secret_expires_at: 0, rotated: true, disabled, note }` |
+| `POST /clients/delete` | `{ clientId, confirm: "CONFIRM DELETE <clientId>" }` | `{ clientId, deleted: true, origin, removed: { consents, refreshTokens, accessTokens, people, resources, application, registration, realmHostname }, note }` |
+| `POST /clients/appearance` | `{ clientId, appearance }` (the appearance object, or `null` to clear) | `{ clientId, appearance }` |
+
+**Redirect URIs** are exact and must already be in normal form: no wildcard, fragment, backslash or whitespace. The rules are those of the client's kind, the same ones that applied when it was created. Creation goes through Better Auth, which also refuses an HTTPS redirect on a loopback host and a back-channel logout URI on a private or reserved address. A change writes the client directly, so it applies those refusals itself: it never stores a URI that creating a client of the same kind would refuse.
+
+- Studio web clients: an HTTPS URL. Native clients: an app-claimed HTTPS URL or a reverse-domain private-use scheme. The host of an HTTPS URL is a DNS name of two or more labels: not `localhost`, not an IP address, and without a trailing dot.
+- Gateway clients: exactly one URI, on `/__nathan/callback`. The back-channel logout URI moves with its origin, so the host must also be publicly routable (not under `.localhost`, not a cloud metadata name).
+- Clients registered over MCP: the registration tool's rules (not the issuer's host; `http` only for `127.0.0.1` and `[::1]`, on public clients).
+- Admin MCP clients (linked to `<issuer>/mcp`): those rules, plus an exact callback path and no query.
+- Domain-wide SSO clients: exactly one callback, on the registered hostname, with a literal path. The realm registration is updated with it. Another hostname is another registration.
+- No client may gain a host inside the verified realm that it does not already use. That host registers through domain-wide SSO.
+
+A redirect change deletes the client's consents, its refresh tokens, its stored access tokens and any authorization code not yet redeemed. A JWT access token already issued still verifies at a resource server until it expires, within 15 minutes. The client is not disabled. The audit row holds the old and the new list.
+
+**Sign-out.** `postLogoutRedirectUris` follow the same exact rules, and need `endSession: true`. `endSession: false` with an empty list clears both columns. ID tokens issued afterwards carry the session ID a logout hint needs ([app-oidc.md](app-oidc.md#rp-initiated-logout)).
+
+**Rotation** stores only the hash of the new secret, in the statement that replaces the old one, so the old secret is refused at once. The response shows the new secret once, under the keys the create response uses. Tokens and consents are kept. A sealed copy of the old secret still waiting for an MCP pickup is dropped.
+
+**Delete** removes the client with its tokens, consents, unredeemed codes, resource links, principal kind, application link, logout participation and every registration record (MCP, domain-wide SSO, start-disabled). App Review logins for it are revoked and kept.
+
+**Appearance** is the object `resolveAppearance` validates (`variables`, `layout`, `wordmark`, `logo`), layered over the instance appearance. Any other key is refused, so no CSS and no URL can be stored. The hosted sign-in and consent pages read it for the client named by an authorization query that Better Auth signed. They never read it for a bare `client_id` parameter, a disabled client or an admin MCP client.
+
+**What each client allows.** `GET /clients/detail` returns `capabilities` with an entry per operation, `{ allowed, reason? }`. Enable and disable (`POST /clients/status`) are allowed for every client.
+
+| Client | Rename | Redirects | Sign-out | Rotate | Delete | Appearance | Application link |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Studio web or native client | Yes | Yes | Yes | Confidential only | Yes | Yes | Yes |
+| Registered over MCP (sign-in) | Yes | Yes | Yes | Confidential only | Yes | Yes | Yes |
+| Domain-wide SSO client | Yes | One callback, same hostname | Yes | Confidential only | Yes | Yes | Yes |
+| Gateway client | Yes | One `/__nathan/callback` | No | Yes | Yes | Yes | Yes |
+| Admin MCP client (linked to `/mcp`) | Yes | Admin MCP rules | No | Confidential only | Yes | No | No |
+| Machine or agent client (client credentials) | Yes | No | No | Yes | Yes | No | Yes |
+| Gatekeeper directory client, People API client | Yes | No | No | Yes | Yes | No | No |
+| Built-in `nathan-mcp` | No | No | No | No | No | No | No |
+
+**Reads.** `GET /clients/detail?id=` returns `{ client, capabilities, impact }`. `client` has `id`, `name`, `disabled`, `origin` (`studio`, `mcp-registered`, `realm`, `machine`, `directory`, `people`, `first-party`), `adminMcp`, `gateway`, `native`, `public`, `hasSecret`, `interactive`, `authMethod`, `applicationType`, `grantTypes`, `redirectUris`, `postLogoutRedirectUris`, `endSession`, `backchannelLogoutUri`, `resources`, `principalKind`, `application`, `registration`, `realm`, `appearance`, `createdAt` and `updatedAt`. It never has the secret or its hash. `GET /clients/impact?id=` returns `{ clientId, consents, refreshTokens, accessTokens, people, resources, pendingHandoffs, confirm: { redirects, rotate, delete }, note }`: what a change would end (refresh and access tokens that are live), and the exact confirm strings. A dialog reads it before a destructive change.
+
+`GET /clients` without a list parameter is unchanged: `{ clients }`, the newest 100, each `{ id, name, redirectUris, disabled, authMethod }`. With `q` (name, client ID or redirect URI), `link` (`linked` or `unlinked`), `app`, `offset` or `limit` (1 to 100, default 50) it returns `{ clients, page: { offset, limit, total, nextOffset } }`, and each row adds `origin`, `adminMcp`, `gateway`, `public`, `interactive`, `grantTypes`, `principalKind`, `application`, `linkable` and `createdAt`. In this form `disabled` is a boolean.
+
+**Creation.** `POST /clients` takes `redirectUri` (one URI, as before) or `redirectUris` (1 to 5, each already in normal form), never both. A gateway client has exactly one. `startDisabled` covers several URIs (migration 0056). `application` links the new client to an existing application; the response then has `application`, or `application: null` with `applicationNote` if the client was created and the link could not be made.
+
+**Admin MCP clients.** `POST /clients/admin-mcp` `{ name, redirectUris: [1 to 5] }` registers a public PKCE client of Nathan's own admin MCP server: `http` only on `127.0.0.1` or `[::1]`, each URI with a callback path and no query, linked to the `/mcp` resource only. It is created disabled and has no secret. The response is `{ created, clientId, name, disabled: true, redirectUris, tokenEndpointAuthMethod: "none", resource, scopes, next }`. Enable it with `POST /clients/status`. Every sign-in shows the consent screen. It has no MCP registration record, so the MCP tools cannot change or enable it. On a shared issuer with Cloudflare Access the route refuses. `GET /clients/admin-mcp` returns `{ resource, scopes, clients, builtIn: { clientId, present, deploymentEnabled }, available, note }`, the clients that can get `/mcp` tokens, each with `firstParty`, `registration`, `linkedToResource` and `capabilities`.
+
+### Applications
+
+`GET /applications` returns `{ applications, page, unlinkedClients }`. Each application is `{ id, name, hostname, enabled, accessMode, createdAt, updatedAt, counts: { clients, audiences, mcpServers, samlServiceProviders, roles, grants } }`. `q` matches the id, hostname or display name. `GET /apps` is unchanged.
+
+`GET /applications/detail?id=` returns `{ application, clients, clientsPage, access, audiences, mcpServers, samlServiceProviders, unlinkedClients }`:
+
+- `clients`: the clients linked to this application, as list rows.
+- `access`: `{ mode, permissions, roles, grants: { users, groups }, roleList: [{ key, description, permissions, grants }] }`.
+- `audiences`: the application's token audiences, `{ identifier, accessTokenTtl, disabled, clients: [{ id, name, application }] }`. The clients are those an administrator linked to the audience; `application` says which application each belongs to, if any.
+- `mcpServers`: `{ identifier, name, enabled, connections, clients }`. `samlServiceProviders`: `{ id, name, entityId, enabled, nameIdFormat, requirePasskey, updatedAt }`.
+
+A client is on an application's page only through an explicit link (`nathan_application_clients`, migration 0056). `POST /applications/clients` `{ op: "link" | "unlink", clientId, app }` sets or removes it, audited as `client_app_link` and `client_app_unlink`, and returns `{ clientId, application, linked }`. A client has at most one application: linking a linked client is refused until it is unlinked. Nothing links a client by hostname, suffix or redirect URI, and the link is not read for any access decision. Clients with no link are listed by `GET /clients?link=unlinked`; `linkable: false` marks the ones that belong to Nathan itself.
+
+`POST /applications/name` `{ id, name }` sets the display name (1 to 100 printable characters), and `name: null` clears it. It is audited as `application_rename` and returns `{ id, name }`. The application's id stays its key everywhere.

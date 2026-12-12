@@ -7,6 +7,7 @@
 export function isRawManagementEndpoint(path) {
   if(typeof path!=="string")return false;
   if(path==="/api/auth/admin"||path.startsWith("/api/auth/admin/"))return true;
+  if(path==="/api/auth/organization"||path.startsWith("/api/auth/organization/"))return true;
   const sso=new Set([
     "/api/auth/sso/register",
     "/api/auth/sso/providers",

@@ -42,9 +42,19 @@ test("the owners' /groups page renders under renderPage: one island, CSP-safe, t
   assert.deepEqual(JSON.parse(islands[0].attrs["data-props"]), { email: hostile });
 });
 
-test("Studio has a Groups panel under People", () => {
-  const people = ui.STUDIO_NAV.find(g => g.group === "People");
-  assert.ok(people.panels.some(p => p.id === "groups" && p.label === "Groups"));
+test("Studio has a Groups page under People, and the review links handed out before still open their group", () => {
+  const people = ui.STUDIO_AREAS.find(a => a.id === "people");
+  assert.ok(people.pages.some(p => p.id === "groups" && p.label === "Groups" && p.record), "Groups has a page per group");
+  const group = { area: "people", page: "groups", id: "core-team", tab: null };
+  assert.deepEqual(ui.studioRoute("#/people/groups/core-team"), group);
+  assert.deepEqual(ui.studioRoute("#/groups/core-team"), group, "the old group link is an alias");
+  // approvalRecordLink (src/ui/pages/groups/routes.ts) is what the MCP tools and notifications return.
+  const link = new URL(ui.approvalRecordLink(true, "core-team", "nhc_" + "a".repeat(64)), "https://id.example.com");
+  assert.equal(link.pathname, "/studio");
+  assert.deepEqual(ui.studioRoute(link.hash), group, "a review link opens the same group");
+  assert.equal(link.searchParams.get("approvalGroup"), "core-team", "and still names the approval in the query, which the shell keeps");
+  assert.equal(ui.canonicalHash(group), "#/people/groups/core-team");
+  assert.equal(ui.studioRoute("#/groups/%2e%2e"), null);
 });
 
 test("People group cards bound rendered results and preserve the owner's role", () => {

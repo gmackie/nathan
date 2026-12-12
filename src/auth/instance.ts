@@ -36,6 +36,8 @@ import { admissionBeforeEmailVerification, withInviteeSupersession } from "./adm
 import { hostedEmailOTP, hostedTwoFactor } from "./email-sign-in-plugin";
 import { isEmailSession, type EmailFlow } from "./email-sign-in-policy";
 import { linkedResources, reviewSession } from "./review-login";
+import { adminOnlyMcpResource, GROUP_OWNER_MCP_SCOPE, legacyMcpResource, MEMBER_MCP_SCOPE, roleMcpEnabled,
+  siteMcpEnabled } from "./mcp-endpoints";
 
 // The only Better Auth endpoints a session completed with an App Review code may use: signing in and
 // out, and the OIDC flow of its one native client. Everything else (credentials, accounts, session
@@ -57,6 +59,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     throw new Error("Nathan requires an HTTPS identity hostname");
   if (!env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32)
     throw new Error("BETTER_AUTH_SECRET must have at least 32 characters");
+  const oauthScopes = roleMcpEnabled(env) ? [...OAUTH_SCOPES, MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE] : OAUTH_SCOPES;
 
   // Legacy Worker-secret providers, built through the shared registry so they get the same
   // verified-email mapping as managed providers (NATH-9).
@@ -130,9 +133,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
               typeof input.scope === "string" && !input.scope.split(/\s+/).includes("openid"))
             throw new APIError("BAD_REQUEST", { error: "invalid_scope", error_description: "This application requires the openid scope" });
         }
-        await guardAuthorizationScopes(env, ctx, OAUTH_SCOPES);
+        await guardAuthorizationScopes(env, ctx, oauthScopes);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
-        await guardAdminMcpAuthorization(env, ctx, OAUTH_SCOPES);
+        await guardAdminMcpAuthorization(env, ctx, oauthScopes);
         // NATH-71: a grant ends 90 days after consent, checked before any replay can be answered.
         await guardRefreshGrantAge(env, ctx);
         // NATH-56: a cached refresh-rotation replay skips the claim policy; check it first.
@@ -308,7 +311,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
       oauthProvider({
         loginPage: "/sign-in",
         consentPage: "/consent",
-        scopes: OAUTH_SCOPES,
+        scopes: oauthScopes,
         // NATH-15: hard cap for every access token (Gatekeeper's limit). Better Auth takes the minimum
         // of this, scope expirations and a resource's accessTokenTtl, so no resource can exceed it.
         accessTokenExpiresIn: MAX_ACCESS_TOKEN_SECONDS,
@@ -327,12 +330,16 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           "name", "picture", "given_name", "family_name", "email", "email_verified", APP_CLAIM_NAME
         ] },
         resources: [{
-          identifier: issuer.origin + "/mcp",
-          // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
-          // /mcp keeps it and rotates (migration 0050 updates deployments seeded before this).
+          identifier: adminOnlyMcpResource(env),
           allowedScopes: ["nathan:read", "nathan:admin", "offline_access"],
           accessTokenTtl: 300
-        }, {
+        }, ...(siteMcpEnabled(env) ? [] : [{
+          identifier: legacyMcpResource(env),
+          // NATH-68: offline_access survives the resource's scope intersection, so a refresh token for
+          // /mcp keeps it and rotates (migration 0050 updates deployments seeded before this).
+          allowedScopes: ["nathan:read", "nathan:admin", "offline_access", MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE],
+          accessTokenTtl: 300
+        }]), {
           // NATH-13: Gatekeeper's directory reads (client-credentials machine clients only).
           identifier: issuer.origin + "/directory",
           allowedScopes: ["nathan:directory.read"],

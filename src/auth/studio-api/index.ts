@@ -8,6 +8,7 @@ import { routes as audit } from "./audit";
 import { routes as users } from "./users";
 import { routes as admins } from "./admins";
 import { routes as clients } from "./clients";
+import { routes as applications } from "./applications";
 import { routes as realm } from "./realm";
 import { routes as providers } from "./providers";
 import { routes as sso } from "./sso";
@@ -31,7 +32,7 @@ export { STUDIO_API_V1 } from "./router";
 export { authorizeStudioRequest, type StudioPrincipal } from "./authorize";
 
 export const STUDIO_API_V1_ROUTES: readonly StudioRoute[] = Object.freeze([
-  ...status, ...audit, ...users, ...admins, ...clients, ...realm, ...providers, ...sso,
+  ...status, ...audit, ...users, ...admins, ...clients, ...applications, ...realm, ...providers, ...sso,
   ...scim, ...rbac, ...appTenants, ...directory, ...groups, ...people, ...peoplePublications, ...admission, ...fleet, ...fleetRegistry, ...childConsents, ...tokens, ...mcp, ...mcpServer, ...security
 ]);
 

@@ -23,13 +23,13 @@ test("migration keeps legacy app roles and isolates tenant roles and grant sourc
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const files = readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort();
-  for (const file of files.filter(f => f < "0056")) db.exec(readFileSync("migrations/" + file, "utf8"));
+  for (const file of files.filter(f => f < "0063")) db.exec(readFileSync("migrations/" + file, "utf8"));
   db.exec(`
     INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES ('tracker','tracker.example.test','[]',1);
     INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('tracker','user');
     INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES ('alice','Alice','alice@example.test',1,0,0);
   `);
-  db.exec(readFileSync("migrations/0056_app_tenants.sql", "utf8"));
+  db.exec(readFileSync("migrations/0063_app_tenants.sql", "utf8"));
   assert.equal(db.prepare("SELECT scope FROM nathan_rbac_roles WHERE key='user'").get().scope, "app");
   db.exec(`
     INSERT INTO nathan_app_claim_profiles(app_id,claim_name,tenants_field,admin_role,tenant_role_order) VALUES ('tracker','kanbanger','workspaces','instance_admin','["owner","admin","member","guest"]');

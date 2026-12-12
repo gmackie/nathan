@@ -16,7 +16,9 @@ Configured groups also expose an **Open Approval** tab on both the administrator
 | `/studio#/sources` | Directory source authority and links to connections | Same administrator boundary |
 | `/studio#/directory-settings` | Existing level ladder configuration | Same administrator and write confirmations |
 | `/studio#/people-directory` | Member directory settings: population, field visibility, and celebrations | Same administrator and write confirmations |
-| `/studio/users` | Existing account administration and invitations | Existing server-rendered administration route |
+| `/studio#/people/directory` | People and account administration | A person’s Account tab shows sessions, factors, connected apps and effective access |
+| `/studio#/people/invitations` | Admission and invitations | Create, reissue and revoke invitations |
+| `/studio/users` | Legacy entry point | Redirects to the Studio directory and carries the search query |
 | `/groups` or `/groups#/groups/<encoded-group-id>` | Groups the current account owns | Existing signed-in owner scope and passkey step-up |
 | `/people`, `/people/<id>`, `/people/chart`, `/people/me` | Member directory, profiles, org chart, and personal profile editing | Member population and field-visibility policy; see [people.md](people.md) |
 

@@ -213,6 +213,29 @@ test("an administrator registers the Gatekeeper audience, bound to an app, and t
     assert.ok(audited.includes(action), action + " is audited");
 });
 
+test("Studio machine and agent registrations start disabled and require an explicit enable", async () => {
+  for (const kind of ["machine", "agent"]) {
+    const name = `Studio ${kind} client`;
+    const result = await post("/studio/api/v1/tokens", { op: "machine.create", name, audience: AUDIENCE, kind,
+      startDisabled: true, confirm: `CONFIRM MACHINE CLIENT ${name}` }, admin.cookie);
+    const data = await result.json();
+    assert.equal(result.status, 200, JSON.stringify(data));
+    const client = data.data;
+    assert.equal(client.disabled, true);
+    assert.ok(client.client_secret);
+    const row = await db.prepare('SELECT c."redirectUris", c."disabled", n.redirect_uri FROM "oauthClient" c ' +
+      'JOIN nathan_client_registrations n ON n.client_id=c."clientId" WHERE c."clientId"=?').bind(client.client_id).first();
+    assert.deepEqual(row, { redirectUris: "[]", disabled: 1, redirect_uri: "[]" });
+    assert.equal((await clientCredentials(client)).body.error, "invalid_client");
+    const enabled = await post("/studio/api/v1/clients/status", { clientId: client.client_id, disabled: false }, admin.cookie);
+    assert.equal(enabled.status, 200, await enabled.text());
+    const token = await clientCredentials(client);
+    assert.equal(token.status, 200, JSON.stringify(token.body));
+    assert.equal(decode(token.body.access_token)[1].principal_kind, kind);
+  }
+  assert.equal((await clientCredentials(machine)).status, 200, "the legacy API still creates enabled clients by default");
+});
+
 test("(a) a user token from authorization code + PKCE carries the Gatekeeper profile and verifies with the documented entry", async () => {
   const body = await authorizationCode(alice);
   tokens.user = body.access_token;
@@ -555,11 +578,11 @@ test("every access token Nathan issues is capped at 900 seconds", async () => {
 });
 
 // NATH-39: Studio is a Kumo SPA; its code is the SRI-pinned island bundle the Worker serves.
-test("Identity Studio renders the Access tokens panel from its SRI-pinned island bundle", async () => {
+test("Identity Studio serves the Applications area's Access tokens page in its SRI-pinned island bundle", async () => {
   const studio = await mf.dispatchFetch(ORIGIN + "/studio", { headers: { Cookie: admin.cookie } });
   const { html, code } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN, studio);
-  assert.ok(html.includes('href="#/tokens"'), "the Access tokens panel is in the navigation");
-  assert.match(code, /Access tokens/);
+  assert.ok(html.includes('href="#/applications"'), "the Applications area is in the navigation");
+  assert.match(code, /id:"tokens",label:"Access tokens"/);
   assert.match(code, /Machine and agent clients/);
   assert.match(code, /\/studio\/api\/v1/);
   assert.match(code, /"\/tokens"/);

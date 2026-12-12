@@ -10,7 +10,7 @@ import "../fixtures/ts-modules.mjs";
 const { storeManagementPasskey } = await import("../../src/auth/management-passkey.ts");
 const { managementEmail } = await import("../../src/auth/env.ts");
 
-test("the directory recognizes a legacy allowlisted administrator without a grant row", async () => {
+test("legacy account links open the Studio directory, which recognizes allowlisted administrators", async () => {
   const secret = randomKey(), origin = "https://id.legacy.test";
   const mf = await authWorker("id.legacy.test", { BETTER_AUTH_SECRET: secret, NATHAN_BOOTSTRAP_REQUIRED: "false",
     NATHAN_ADMIN_EMAILS: "operator@example.test,peer@example.test" });
@@ -19,11 +19,13 @@ test("the directory recognizes a legacy allowlisted administrator without a gran
     for (const id of ["operator", "peer"])
       await db.prepare("INSERT INTO user(id,name,email,emailVerified,role,createdAt,updatedAt) VALUES (?1,?1,?1||'@example.test',1,'admin',0,0)").bind(id).run();
     const { cookie } = await insertSession(db, secret, "operator");
-    const response = await mf.dispatchFetch(origin + "/studio/users?q=peer", { headers: { Cookie: cookie } });
-    assert.equal(response.status, 200);
-    const html = await response.text();
-    assert.ok(html.includes(">Administrator</td>"));
-    assert.ok(!html.includes('data-operation="grant"'));
+    const options = { redirect: "manual", headers: { Cookie: cookie } };
+    const response = await mf.dispatchFetch(origin + "/studio/users?q=peer", options);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), origin + "/studio?q=peer#/people/directory");
+    const directory = await mf.dispatchFetch(origin + "/studio/api/v1/directory/people?q=peer", options);
+    assert.equal(directory.status, 200);
+    assert.deepEqual((await directory.json()).data.people.map(p => [p.id, p.administrator]), [["peer", true]]);
   } finally { await mf.dispose(); }
 });
 
@@ -156,20 +158,29 @@ test("an invited owner completes setup and manages people using only an authenti
     assert.equal((await (await visit("/api/auth/sign-in/email", { email, password })).json()).twoFactorRedirect, true);
     assert.equal((await verify(loginCode)).status, 200, "a fresh password challenge can still use the code");
     const directory = await visit("/studio/users?q=owner");
-    assert.equal(directory.status, 200);
-    assert.match(await directory.text(), /Create invitation/);
+    assert.equal(directory.status, 302);
+    assert.equal(directory.headers.get("Location"), origin + "/studio?q=owner#/people/directory");
+    assert.match(await (await visit(directory.headers.get("Location"))).text(), /data-nathan-island="studio"/);
     const now = new Date().toISOString();
     await db.prepare('INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES (?,?,?,1,?,?)')
       .bind("staff", "Design Staff", "staff@example.test", now, now).run();
     const users = await visit("/studio/api/users?q=design");
     assert.deepEqual((await users.json()).users.map(u => u.email), ["staff@example.test"]);
     const selected = { id: "staff", email: "staff@example.test", confirm: "CONFIRM GRANT ADMIN staff@example.test" };
-    const row = await (await visit("/studio/users?q=design")).text();
-    assert.match(row, /data-operation="grant"/);
+    const directoryPerson = async (q) => {
+      const response = await visit("/studio/api/v1/directory/people?" + new URLSearchParams({ q }));
+      assert.equal(response.status, 200);
+      const { data } = await response.json();
+      assert.equal(data.people.length, 1);
+      return data.people[0];
+    };
+    const staff = await directoryPerson("design");
+    assert.equal(staff.emailVerified, true);
+    assert.equal(staff.administrator, false);
     assert.equal((await visit("/studio/api/admins/grant", { ...selected, id: "previous-account" })).status, 409);
     const grant = await visit("/studio/api/admins/grant", selected);
     assert.equal(grant.status, 200);
-    assert.match(await (await visit("/studio/users?q=design")).text(), /data-operation="revoke-admin"/);
+    assert.equal((await directoryPerson("design")).administrator, true);
     const staffAccess = await accessFor(selected.email), staffJar = new Map();
     const asStaff = (path, body) => visit(path, body, staffAccess, staffJar);
     assert.equal((await asStaff("/studio/users")).headers.get("Location"), origin + "/sign-in");
@@ -182,7 +193,7 @@ test("an invited owner completes setup and manages people using only an authenti
     const otherEmail = "second-admin@example.test";
     await db.prepare("INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt,role) VALUES (?,?,?,1,?,?,'admin')")
       .bind("second-admin", "Second administrator", otherEmail, now, now).run();
-    assert.match(await (await visit("/studio/users?q=second-admin")).text(), /data-operation="grant"/);
+    assert.equal((await directoryPerson("second-admin")).administrator, false, "role alone does not grant administration");
     assert.equal((await visit("/studio/api/admins/grant", {
       id: "second-admin", email: otherEmail, confirm: "CONFIRM GRANT ADMIN " + otherEmail
     })).status, 200);
@@ -233,7 +244,7 @@ test("an invited owner completes setup and manages people using only an authenti
       { userId: "staff", publicKey: "fixture", credentialID: "fixture", deviceType: "singleDevice", backedUp: false,
         counter: 0, createdAt: new Date() }), /Verify an enrolled sign-in method/);
     assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM passkey WHERE userId='staff'").first("n"), 0);
-    assert.equal((await asStaff("/studio/users")).status, 200);
+    assert.equal((await asStaff("/studio/users")).headers.get("Location"), origin + "/studio#/people/directory");
     // Model a later visit. With the enrollment step outside the window, the
     // two challenges can use next then current, both valid across a tick.
     await db.prepare("UPDATE nathan_management_totp_steps SET step=step-30 WHERE factor_id IN (SELECT id FROM twoFactor WHERE userId='staff')").run();
@@ -248,7 +259,7 @@ test("an invited owner completes setup and manages people using only an authenti
     for (const [i, jar] of jars.entries()) {
       const response = await visit("/api/auth/two-factor/verify-totp", {code: await createOTP(staffKey).hotp(available[i])}, staffAccess, jar);
       assert.equal(response.status, 200, "each challenge records its own code");
-      assert.equal((await visit("/studio/users", undefined, staffAccess, jar)).status, 200);
+      assert.equal((await visit("/studio", undefined, staffAccess, jar)).status, 200);
     }
     assert.equal((await asStaff(setupPassword, new URLSearchParams({action: "request"}))).status, 200);
     const beforeRevocation = new URLSearchParams({action: "save", proof: new URL(verification).hash.slice(1), password});
@@ -258,7 +269,9 @@ test("an invited owner completes setup and manages people using only an authenti
     assert.equal((await asStaff(setupPassword, beforeRevocation)).status, 400);
     assert.equal((await visit("/studio/api/admission", { op: "invite", email: "invitee@example.test" })).status, 200);
     const inviteId = await db.prepare("SELECT id FROM nathan_invitations WHERE email='invitee@example.test'").first("id");
-    assert.match(await (await visit("/studio/users?q=invitee")).text(), /data-operation="revoke-invite"/);
+    const admission = await visit("/studio/api/v1/admission");
+    assert.equal(admission.status, 200);
+    assert.ok((await admission.json()).data.invitations.some(invitation => invitation.id === inviteId && invitation.state === "pending"));
     assert.equal((await visit("/studio/api/admission", { op: "revoke", id: inviteId, confirm: "CONFIRM REVOKE INVITATION " + inviteId })).status, 200);
     await db.prepare("INSERT INTO nathan_security_overrides(id,require_recent_admin_passkey,modified_by) VALUES ('primary',1,'owner')").run();
     assert.equal((await visit("/studio/api/users")).status, 403);

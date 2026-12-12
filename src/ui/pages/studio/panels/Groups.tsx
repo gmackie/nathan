@@ -7,8 +7,10 @@ import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { apiGet, apiPost } from "../api.ts";
+import { RecordActivity } from "../areas/activity/RecordActivity.tsx";
 import * as confirmations from "../confirmations.ts";
 import { CheckField, Code, DataTable, Form, Loaded, Panel, Prose, Row, Section, SelectField, Subsection, TextField, useAction, useFields, useLoad, when } from "../kit.tsx";
+import { routeHref } from "../routing.ts";
 import { CreateGroup, GroupWorkspace, RuleEditor, draftFrom, draftRule, type GroupClient, type RuleDraft } from "../../groups/GroupWorkspace.tsx";
 
 export const studioGroupClient: GroupClient = {
@@ -24,14 +26,19 @@ export const studioGroupClient: GroupClient = {
   }
 };
 
-export function Groups({ selectedId = null }: { selectedId?: string | null }) {
+export function Groups({ selectedId = null, tab = null }: { selectedId?: string | null; tab?: string | null }) {
   const [version, setVersion] = useState(0);
   const navigate = (id: string | null) => { window.location.hash = id ? "#/groups/" + encodeURIComponent(id) : "#/groups"; };
   return (
     <Panel title="Groups" description={<Prose>
       Find a team, understand its membership, and review the changes that need an owner. Rule groups follow directory attributes;
       static groups use explicit membership. Owners manage their groups at <Code>/groups</Code>. Access comes from separate role grants.</Prose>}>
-      <GroupWorkspace key={version} client={studioGroupClient} initialSelected={selectedId} onSelect={navigate} below={() => (
+      <GroupWorkspace key={version} client={studioGroupClient} initialSelected={selectedId} onSelect={navigate}
+        activity={selectedId ? {
+          selected: tab === "activity",
+          select: selected => { location.hash = routeHref({ area: "people", page: "groups", id: selectedId, tab: selected ? "activity" : null }); },
+          render: id => <RecordActivity id={id} />
+        } : undefined} below={() => (
         <>
           <CreateGroup client={studioGroupClient} onCreated={id => { navigate(id); setVersion(v => v + 1); }} />
           <Generators onChange={() => { navigate(null); setVersion(v => v + 1); }} />

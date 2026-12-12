@@ -27,7 +27,37 @@ function queryString(query?: Query): string {
   return s ? "?" + s : "";
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
+/**
+ * In-place step-up. When Nathan answers `step_up_required` (the administrator's verification is
+ * older than 15 minutes), the handler asks them to verify again without leaving the page, and the
+ * call is repeated once. A refused call changed nothing, so repeating it is safe. Without a
+ * handler, or when the administrator declines, the original error is thrown and the caller shows
+ * it with the link to /security.
+ *
+ * `write` is true for a POST. A handler may decline reads it was not asked about, but should
+ * always ask for a write: the administrator just pressed a button.
+ */
+export type StepUpHandler = (request: { write: boolean }) => Promise<boolean>;
+let stepUpHandler: StepUpHandler | null = null;
+
+/** Installs the handler (Studio's shell does, see kit/step-up.tsx); returns a function that removes it. */
+export function setStepUpHandler(handler: StepUpHandler): () => void {
+  stepUpHandler = handler;
+  return () => { if (stepUpHandler === handler) stepUpHandler = null; };
+}
+
+const steppedUp = new Set<() => void>();
+/** Runs `listener` after each successful in-place verification; returns a function that stops it. */
+export function onSteppedUp(listener: () => void): () => void {
+  steppedUp.add(listener);
+  return () => { steppedUp.delete(listener); };
+}
+/** Called by the step-up dialog once the administrator has verified. */
+export function notifySteppedUp(): void {
+  for (const listener of Array.from(steppedUp)) listener();
+}
+
+async function call<T>(path: string, init?: RequestInit, repeated = false): Promise<T> {
   let response: Response;
   try {
     response = await fetch(STUDIO_API + path, { credentials: "same-origin", cache: "no-store", redirect: "error", ...init });
@@ -37,8 +67,11 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => null) as any;
   if (body && body.ok === true && response.ok) return body.data as T;
   const error = body?.error;
+  const code = typeof error?.code === "string" ? error.code : "unexpected";
+  if (code === "step_up_required" && !repeated && stepUpHandler && await stepUpHandler({ write: init?.method === "POST" }))
+    return call<T>(path, init, true);
   throw new ApiError(
-    typeof error?.code === "string" ? error.code : "unexpected",
+    code,
     typeof error?.message === "string" ? error.message : "Request failed (" + response.status + ")",
     response.status,
     Array.isArray(error?.issues) ? error.issues : undefined

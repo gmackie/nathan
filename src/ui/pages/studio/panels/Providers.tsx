@@ -5,53 +5,26 @@
  * the secret inputs are cleared after a save.
  */
 import { useState } from "react";
-import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
 import { Input, InputArea } from "@cloudflare/kumo/components/input";
-import { apiGet, apiPost } from "../api.ts";
+import { apiPost } from "../api.ts";
 import * as confirmations from "../confirmations.ts";
-import { Code, Loaded, Panel, Prose, RefreshButton, Row, Section, useAction, useConfirm, useLoad, when, ErrorBanner, Notice } from "../kit.tsx";
+import { CopyField, Prose, Row, Section, useAction, useConfirm, when, ErrorBanner, Notice } from "../kit.tsx";
 
 const SOURCES: Record<string, string> = {
   "worker-secret": "Worker secret (CLI)", "encrypted-d1": "encrypted in D1 (Studio)", "legacy-worker-secret": "legacy Worker secrets"
 };
 
 function summary(p: any): string {
-  if (!p.configured) return "Not configured";
-  return (p.enabled ? "Enabled" : "Disabled") + " · " + (SOURCES[p.source] || p.source) + (p.secretName ? " " + p.secretName : "") +
+  return (SOURCES[p.source] || p.source) + (p.secretName ? " " + p.secretName : "") +
     " · last successful test: " + (p.testedAt ? when(p.testedAt) : "never") + (p.testedAt ? (p.testedByAdmin ? " (administrator)" : " (not an administrator)") : "");
 }
 
 const normalize = (field: any, value: string) => field.multiline ? value.replace(/\r\n?/g, "\n").trim() : value.trim();
 
-export function Providers() {
-  const providers = useLoad(() => apiGet("/providers"));
-  const enabled = providers.data?.providers?.filter((p: any) => p.enabled).length;
-  return (
-    <Panel title="Social login providers" description={<>
-      <Prose>Configure Google, GitHub, Apple, Discord, Twitch and X, or a parent Nathan instance (“Sign in with Nathan”), without redeploying. None of these services lets Nathan create the OAuth app for
-        you, so each card links straight to the right console page, gives the exact callback URL to paste, and checks your credentials before saving.
-        Secrets are encrypted in your own D1 database and are never shown again.</Prose>
-      <Prose>Each provider has one credential source: a <Code>NATHAN_PROVIDER_&lt;ID&gt;</Code> Worker secret set by the CLI wins over credentials saved
-        here, which win over legacy Worker secrets. You can disable a provider only while another enabled login method has a successful test sign-in by
-        a Nathan administrator with its current credentials. Changing credentials, by any path, voids that provider's test.</Prose>
-    </>}>
-      <Row>
-        <RefreshButton onClick={() => void providers.reload()} label="Refresh providers" />
-        {providers.data ? <span className="nathan-text nathan-studio-muted" role="status">{enabled} of {providers.data.providers.length} providers enabled.</span> : null}
-      </Row>
-      <Loaded state={providers}>{(d: any) => (
-        <div className="nathan-stack">
-          {d.providers.map((p: any) => <ProviderCard key={p.id} p={p} reload={() => void providers.reload()} />)}
-        </div>
-      )}</Loaded>
-    </Panel>
-  );
-}
-
-function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
+export function ProviderSettings({ p, reload }: { p: any; reload: () => void }) {
   const action = useAction();
   const ask = useConfirm();
   const initial = Object.fromEntries(p.fields.map((f: any) => [f.name, !f.secret && p.values?.[f.name] ? String(p.values[f.name]) : ""]));
@@ -96,15 +69,12 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
       location.assign(url);
     } catch (e) { setTestError(e instanceof Error ? e : Error("Test sign-in failed")); }
   };
-  const [copied, setCopied] = useState(false);
   const notices = [p.error, ...(p.notices || [])].filter(Boolean);
   const consoleUrl = typeof p.consoleUrl === "string" && /^https:\/\//.test(p.consoleUrl) ? p.consoleUrl : null;
   return (
-    <Section title={p.name}>
-      <Row>
-        <Badge variant={p.enabled ? "success" : "neutral"}>{p.enabled ? "Enabled" : p.configured ? "Disabled" : "Not configured"}</Badge>
-        <span className="nathan-text nathan-studio-muted">{summary(p)}</span>
-      </Row>
+    <Section title="Provider setup">
+      {p.configured ? <Prose>{summary(p)}</Prose> : null}
+      {p.enabled ? <Prose>Before disabling this provider, test another enabled method with a Nathan administrator’s account.</Prose> : null}
       {notices.length ? <Notice title="Attention" tone="alert"><ul className="nathan-studio-list">{notices.map((n: string, i: number) => <li key={i}>{n}</li>)}</ul></Notice> : null}
       <Collapsible.Root defaultOpen={!p.configured}>
         <Collapsible.DefaultTrigger>{"Guided setup for " + p.name}</Collapsible.DefaultTrigger>
@@ -116,10 +86,8 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
                   {p.id === "nathan" ? "Open the parent Identity Studio" : "Open the " + p.name + " developer console"} ↗</a></p>
               : p.consoleHint ? <Prose>{p.consoleHint}</Prose> : null}
             <ol className="nathan-studio-list">{p.steps.map((s: string, i: number) => <li key={i}>{s}</li>)}</ol>
-            <Prose>Callback URL ({p.responseMode === "form_post" ? "Apple posts the response to it" : "paste exactly"}):</Prose>
-            <pre className="nathan-studio-json"><code>{p.callbackUrl}</code></pre>
-            <Row><Button size="sm" variant="secondary" onClick={() => navigator.clipboard.writeText(p.callbackUrl).then(() => setCopied(true))}>
-              {copied ? "Callback URL copied" : "Copy callback URL"}</Button></Row>
+            <CopyField label="Callback URL" value={p.callbackUrl}
+              description={p.responseMode === "form_post" ? "Apple posts the response to this URL." : "Paste this exact URL into the provider settings."} />
             <Prose>Scopes: {p.scopes.join(" ")}</Prose>
             <Prose>Email trust: {p.emailTrust}</Prose>
             {p.gotchas.length ? <ul className="nathan-studio-list">{p.gotchas.map((g: string, i: number) => <li key={i}>{g}</li>)}</ul> : null}
@@ -151,8 +119,9 @@ function ProviderCard({ p, reload }: { p: any; reload: () => void }) {
         })}
         <Row>
           <Button type="submit" variant="primary" disabled={!p.canSaveInStudio}>{p.configured ? "Save / rotate credentials" : "Save credentials"}</Button>
-          <Button type="button" variant="secondary" onClick={() => void setEnabled(true)}>Enable</Button>
-          <Button type="button" variant="secondary-destructive" onClick={() => void setEnabled(false)}>Disable</Button>
+          {p.enabled || p.unavailable
+            ? <Button type="button" variant="secondary-destructive" onClick={() => void setEnabled(false)}>Disable</Button>
+            : <Button type="button" variant="secondary" disabled={!p.configured} onClick={() => void setEnabled(true)}>Enable</Button>}
           <Button type="button" variant="secondary" disabled={!p.enabled} onClick={() => void test()}>Test sign-in</Button>
         </Row>
       </form>

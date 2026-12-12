@@ -2,6 +2,11 @@
  * NATH-24 Studio API v1: OAuth/OIDC clients and protected applications.
  * setOAuthClientStatus and setApplicationStatus were inline in worker.ts; the legacy routes and
  * this API now share them (same validation, same audit rows).
+ *
+ * IAM suite, Phase 3: the client lifecycle (src/auth/client-lifecycle.ts). Each write below is its
+ * own route and action, so a refused attempt is audited under the operation it tried, and each
+ * destructive one takes a confirm string naming the client. The service decides what a client's
+ * origin allows; this module only maps its refusals to the API's error codes.
  */
 import type { AuthEnv } from "../env";
 import { listClients, listApplications, upsertApplication, setApplicationEnabled, createOAuthClient } from "../admin-service";
@@ -9,7 +14,15 @@ import { updateRealmClientStatus } from "../domain-realm";
 import { clearStudioEnableSql } from "../client-approval";
 import type { StudioRoute } from "./router";
 import { studioError } from "./http";
-import { noInput, clientCreateInput, clientStatusInput, applicationUpsertInput, applicationStatusInput } from "./schemas";
+import { noInput, clientStatusInput, applicationUpsertInput, applicationStatusInput } from "./schemas";
+import {
+  clientListQuery, clientQuery, clientCreateInputV2, clientRenameInput, clientRedirectsInput, clientLogoutInput, clientRotateInput,
+  clientDeleteInput, clientAppearanceInput, adminMcpClientInput, CLIENT_LIST_PARAMETERS
+} from "./schemas-applications";
+import {
+  ClientRefusal, UnknownClient, searchClients, clientDetail, clientImpact, listAdminMcpClients, renameClient, replaceRedirects, setLogout,
+  rotateClientSecret, removeClient, setClientAppearance, registerAdminMcpClient
+} from "../client-lifecycle";
 
 /** Input refused before anything was written; the message is safe to show. */
 export class StudioInputError extends Error {}
@@ -59,12 +72,55 @@ export async function setApplicationStatus(env: AuthEnv, body: any, actor: strin
 const inputOr = (fallback: string) => (error: unknown) =>
   error instanceof StudioInputError ? studioError(400, "validation_failed", error.message) : studioError(409, "operation_rejected", fallback);
 
+export const CLIENT_CHANGE_REFUSAL = "Client change rejected";
+/**
+ * A lifecycle refusal keeps its own message (a rule or an input check; it never holds a secret).
+ * Anything else, a storage error included, gets the generic message, so no internal text and no
+ * secret can reach an error body.
+ */
+const lifecycleRefusal = (error: unknown) =>
+  error instanceof UnknownClient ? studioError(404, "not_found", "Unknown client")
+    : error instanceof ClientRefusal ? studioError(409, "operation_rejected", withoutInput(error.message))
+      : studioError(409, "operation_rejected", CLIENT_CHANGE_REFUSAL);
+/**
+ * Two validators shared with the MCP tools end their message with the URI they refused. Studio
+ * messages never echo submitted values (docs/studio-api.md), so that part is dropped here.
+ */
+const withoutInput = (message: string) =>
+  message.replace(/^(Redirect URI must be an absolute URL in normal form|Admin MCP redirect URIs need an exact callback path and no query): [\s\S]*$/, "$1");
+const number = (value: unknown) => typeof value === "string" ? Number(value) : undefined;
+
 export const routes: StudioRoute[] = [
-  { method: "GET", path: "/clients", action: "clients.read", input: noInput, run: async ({ env }) => ({ clients: await listClients(env) }) },
-  { method: "POST", path: "/clients", action: "clients.create", input: clientCreateInput, maxBytes: 8192, fallback: CLIENT_CREATE_REFUSAL,
+  // Without list parameters: the original response. With any: a page of richer rows and `page`.
+  { method: "GET", path: "/clients", action: "clients.read", input: clientListQuery, refusal: lifecycleRefusal,
+    run: async ({ env }, q) => CLIENT_LIST_PARAMETERS.some(name => q[name] !== undefined)
+      ? searchClients(env, { q: q.q, link: q.link, app: q.app, offset: number(q.offset), limit: number(q.limit) })
+      : { clients: await listClients(env) } },
+  { method: "POST", path: "/clients", action: "clients.create", input: clientCreateInputV2, maxBytes: 16384, fallback: CLIENT_CREATE_REFUSAL,
     run: ({ env, auth, request, actor }, body) => createOAuthClient(auth, env, request.headers, body, actor) },
   { method: "POST", path: "/clients/status", action: "clients.status", input: clientStatusInput, maxBytes: 4096,
     refusal: inputOr(CLIENT_STATUS_REFUSAL), run: ({ env, auth, request, actor }, body) => setOAuthClientStatus(auth, env, request.headers, body, actor) },
+  { method: "GET", path: "/clients/detail", action: "clients.detail.read", input: clientQuery, refusal: lifecycleRefusal,
+    run: ({ env }, q) => clientDetail(env, q.id) },
+  { method: "GET", path: "/clients/impact", action: "clients.impact.read", input: clientQuery, refusal: lifecycleRefusal,
+    run: ({ env }, q) => clientImpact(env, q.id) },
+  { method: "POST", path: "/clients/rename", action: "clients.rename", input: clientRenameInput, maxBytes: 4096, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => renameClient(env, body, actor) },
+  { method: "POST", path: "/clients/redirects", action: "clients.redirects", input: clientRedirectsInput, maxBytes: 16384, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => replaceRedirects(env, body, actor) },
+  { method: "POST", path: "/clients/logout", action: "clients.logout", input: clientLogoutInput, maxBytes: 16384, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => setLogout(env, body, actor) },
+  { method: "POST", path: "/clients/rotate", action: "clients.rotate", input: clientRotateInput, maxBytes: 4096, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => rotateClientSecret(env, body, actor) },
+  { method: "POST", path: "/clients/delete", action: "clients.delete", input: clientDeleteInput, maxBytes: 4096, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => removeClient(env, body, actor) },
+  { method: "POST", path: "/clients/appearance", action: "clients.appearance", input: clientAppearanceInput, maxBytes: 8192, refusal: lifecycleRefusal,
+    run: ({ env, actor }, body) => setClientAppearance(env, body, actor) },
+  // Clients of Nathan's own admin MCP server (<issuer>/mcp).
+  { method: "GET", path: "/clients/admin-mcp", action: "clients.adminMcp.read", input: noInput, refusal: lifecycleRefusal,
+    run: ({ env }) => listAdminMcpClients(env) },
+  { method: "POST", path: "/clients/admin-mcp", action: "clients.adminMcp.register", input: adminMcpClientInput, maxBytes: 16384, refusal: lifecycleRefusal,
+    run: ({ env, auth, request, actor }, body) => registerAdminMcpClient(auth, env, request.headers, body, actor) },
   { method: "GET", path: "/apps", action: "apps.read", input: noInput, run: async ({ env }) => ({ applications: await listApplications(env) }) },
   { method: "POST", path: "/apps", action: "apps.upsert", input: applicationUpsertInput, maxBytes: 16384, fallback: APPLICATION_REFUSAL,
     run: ({ env, actor }, body) => upsertApplication(env, body, actor) },

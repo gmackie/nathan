@@ -10,21 +10,29 @@
  *   administrator session, so its validation and clientPrivileges check apply. The client is
  *   disabled before anything is returned.
  * - Better Auth's update, rotate and delete endpoints accept only the admin who created the client,
- *   so those operations write the oauthClient row directly. They apply only to clients registered
- *   here (nathan_mcp_client_registrations); Studio, realm, gateway and MCP-admin clients are refused.
+ *   so those operations write the oauthClient row directly, through the client lifecycle service
+ *   they share with Identity Studio (./client-lifecycle.ts): the same redirect validators, the same
+ *   revocation on a redirect change, the same secret storage and the same delete. The rules that are
+ *   only for MCP stay here: the operations apply only to clients registered here
+ *   (nathan_mcp_client_registrations), so Studio, realm, gateway and MCP-admin clients are refused;
+ *   a change to a live client locks it down; and a secret leaves only sealed.
  * - No result, error or audit row contains a client secret. A new or rotated secret leaves the
  *   Worker only as a JWE sealed to the caller's one-time key, parked for one pickup.
  */
 import type { AuthEnv } from "./env";
 import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
-import { loadVerifiedRealm } from "./domain-realm";
 import { applyTokenOperation } from "./tokens";
 import { markStudioEnableReason } from "./client-approval";
+import { adminOnlyMcpResource, ensureMcpClientLink, nathanMcpResources } from "./mcp-endpoints";
+import {
+  clientFacts, planRedirects, redirectStatements, secretRotation, removalStatements, refuseNewRealmHosts, guardedSuccess, commit,
+  adminMcpClientBody, adminMcpClientScopes, adminMcpResource, type ClientFacts
+} from "./client-lifecycle";
 import {
   registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
-  newClientSecret, newHandoffId, validHandoffId, hashClientSecret, HANDOFF_TTL_SECONDS,
-  registrationPurpose, validateAdminMcpRedirects, applicationTypeFor, ADMIN_MCP_PURPOSE, ADMIN_MCP_CLIENT_SCOPES
+  newHandoffId, validHandoffId, HANDOFF_TTL_SECONDS,
+  registrationPurpose, validateAdminMcpRedirects, applicationTypeFor, ADMIN_MCP_PURPOSE
 } from "../mcp/client-registration.mjs";
 
 export type McpPrincipal = { actor: string; scopes: string[]; sessionId: string | null };
@@ -35,9 +43,6 @@ const STALE_CLAIM_SECONDS = 120;
 
 const origin = (env: AuthEnv) => new URL(env.NATHAN_ISSUER).origin;
 const issuer = (env: AuthEnv) => origin(env) + "/api/auth";
-/** Nathan's own admin MCP resource; NATH-68 admin-mcp clients are linked to it and to nothing else. */
-const adminMcpResource = (env: AuthEnv) => origin(env) + "/mcp";
-
 /** Redirect URIs for a registration of `purpose` (sign-in or admin-mcp). */
 function redirectsFor(env: AuthEnv, purpose: string, value: unknown, confidential: boolean) {
   const uris = validateRedirectUris(value, { issuerOrigin: origin(env), confidential });
@@ -68,30 +73,34 @@ async function asAdminSession<T>(env: AuthEnv, auth: any, principal: McpPrincipa
 }
 
 /** Hosts inside a verified domain-wide realm register through the realm flow, not here. */
-async function refuseRealmHosts(env: AuthEnv, uris: string[]) {
-  const realm = await loadVerifiedRealm(env);
-  if (!realm) return;
-  for (const uri of uris) {
-    const host = new URL(uri).hostname;
-    if (host === realm.apex || host.endsWith("." + realm.apex))
-      throw Error("Hosts in the verified realm " + realm.apex + " register through Identity Studio's domain-wide SSO flow");
-  }
-}
+const refuseRealmHosts = (env: AuthEnv, uris: string[]) => refuseNewRealmHosts(env, uris);
 
 type Managed = { registration_key: string; client_id: string; purpose: string; tokenEndpointAuthMethod: string | null; hasSecret: number; disabled: number | null; redirectUris: string; linked: number };
 const NOT_MANAGED = "Not a client registered through nathan_client_register; manage it in Identity Studio";
+const REGISTERED = "EXISTS(SELECT 1 FROM nathan_mcp_client_registrations r WHERE r.client_id=c.clientId AND r.registration_key=?)";
+const STILL_MANAGED = REGISTERED + ' AND COALESCE(c."disabled",0)=? ' +
+  'AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND NOT (?=\'admin-mcp\' AND x."resourceId" IN (?,?))) ' +
+  'AND NOT EXISTS(SELECT 1 FROM nathan_client_principals p WHERE p.client_id=c."clientId")';
+const managedState = (env: AuthEnv, client: Managed) =>
+  [client.registration_key, client.disabled ?? 0, client.purpose, ...nathanMcpResources(env)];
 async function managedClient(env: AuthEnv, clientId: string): Promise<Managed> {
   // NATH-68: an admin-mcp registration is linked to the /mcp resource by design; any other link is Studio's.
   const row = await env.DB.prepare(
     'SELECT r.registration_key, r.client_id, r.purpose, c."tokenEndpointAuthMethod", c."clientSecret" IS NOT NULL AS hasSecret, c."disabled", c."redirectUris", ' +
-    '(EXISTS (SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND NOT (r.purpose=? AND x."resourceId"=?)) ' +
+    '(EXISTS (SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND NOT (r.purpose=? AND x."resourceId" IN (?,?))) ' +
     'OR EXISTS (SELECT 1 FROM nathan_client_principals p WHERE p.client_id=c."clientId")) AS linked ' +
     'FROM nathan_mcp_client_registrations r JOIN "oauthClient" c ON c."clientId"=r.client_id WHERE r.client_id=? LIMIT 1'
-  ).bind(ADMIN_MCP_PURPOSE, adminMcpResource(env), clientId).first<Managed>();
+  ).bind(ADMIN_MCP_PURPOSE, ...nathanMcpResources(env), clientId).first<Managed>();
   if (!row) throw Error(NOT_MANAGED);
   // Studio linked it to an API resource or set its principal kind: it is no longer a plain app client.
   if (row.linked) throw Error("This client was given API resources or a principal kind in Identity Studio; manage it there");
   return row;
+}
+/** What the shared lifecycle rules know about a managed client. */
+async function managedFacts(env: AuthEnv, clientId: string): Promise<ClientFacts> {
+  const facts = await clientFacts(env, clientId);
+  if (!facts) throw Error(NOT_MANAGED);
+  return facts;
 }
 
 /**
@@ -195,17 +204,12 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
         headers,
         body: {
           client_name: name, redirect_uris: redirectUris, token_endpoint_auth_method: method,
-          application_type: adminMcp ? "native" : applicationTypeFor(redirectUris), grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+          application_type: applicationTypeFor(redirectUris), grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
           require_pkce: true, skip_consent: false,
-          ...(adminMcp ? {
-            // NATH-68: the admin MCP scopes, and the /mcp audience through Better Auth's per-client
-            // resource link (enforced by default). The worker forces consent for every client linked to /mcp.
-            scope: ADMIN_MCP_CLIENT_SCOPES.join(" "), resources: [adminMcpResource(env)],
-            metadata: { nathan_mcp_registration: key, nathan_admin_mcp: true }
-          } : {
-            // A sign-in client: no Nathan API or MCP scopes.
-            scope: "openid profile email offline_access", metadata: { nathan_mcp_registration: key }
-          })
+          // A sign-in client: no Nathan API or MCP scopes.
+          scope: "openid profile email offline_access", metadata: { nathan_mcp_registration: key },
+          // NATH-68: an admin MCP client has the shape Identity Studio registers too (adminMcpClientBody).
+          ...(adminMcp ? adminMcpClientBody(env, name, redirectUris, { nathan_mcp_registration: key }) : {})
         }
       }));
       clientId = typeof created?.client_id === "string" ? validClientId(created.client_id) : undefined;
@@ -226,11 +230,12 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
       // Park the sealed secret and record success together.
       await env.DB.batch([
         ...(handoff?.statements ?? []),
+        ...(adminMcp ? [ensureMcpClientLink(env, clientId, adminOnlyMcpResource(env))] : []),
         auditRow(env, principal.actor, "mcp_client_register", key + (adminMcp ? " purpose=admin-mcp" : "") + " client=" + clientId, "succeeded_disabled")
       ]);
       if (adminMcp) return {
         created: true, registration: key, purpose, clientId, issuer: issuer(env), disabled: true, redirectUris,
-        tokenEndpointAuthMethod: method, resource: adminMcpResource(env), scopes: [...ADMIN_MCP_CLIENT_SCOPES],
+        tokenEndpointAuthMethod: method, resource: adminMcpResource(env), adminEndpoint: adminOnlyMcpResource(env), scopes: adminMcpClientScopes(env),
         next: "An administrator enables this client in Identity Studio (Applications). Then configure the MCP client with " +
           "url " + adminMcpResource(env) + ", OAuth client ID " + clientId + " and scopes nathan:read (add nathan:admin for writes, " +
           "offline_access for refresh tokens). Every sign-in shows the consent screen."
@@ -265,20 +270,19 @@ export async function updateRedirects(env: AuthEnv, principal: McpPrincipal, arg
   const clientId = validClientId(args.clientId);
   return audited(env, principal.actor, "mcp_client_redirects", clientId, async () => {
     const client = await managedClient(env, clientId);
-    const redirectUris = redirectsFor(env, client.purpose, args.redirectUris, client.tokenEndpointAuthMethod !== "none");
-    await refuseRealmHosts(env, redirectUris);
+    // The validators of the client's kind, and no realm host at all (not even one it already has).
+    const plan = await planRedirects(env, await managedFacts(env, clientId), args.redirectUris, false);
+    const redirectUris = plan.uris;
     const lockdown = liveClientLockdown(env, client);
-    // A public client's application type follows its redirects: Better Auth takes http loopback only on native clients.
-    const type = client.tokenEndpointAuthMethod !== "none" ? null : client.purpose === ADMIN_MCP_PURPOSE ? "native" : applicationTypeFor(redirectUris);
-    await env.DB.batch([
-      env.DB.prepare('UPDATE "oauthClient" SET "redirectUris"=?, "applicationType"=COALESCE(?,"applicationType") WHERE "clientId"=?')
-        .bind(JSON.stringify(redirectUris), type, clientId),
-      // Consents were given for the old destinations.
-      env.DB.prepare('DELETE FROM "oauthConsent" WHERE "clientId"=?').bind(clientId),
+    await commit(env, [
+      guardedSuccess(env, principal.actor, "mcp_client_redirects", clientId + " " + redirectUris.join(" ") + " previous=" + client.redirectUris,
+        clientId, STILL_MANAGED + ' AND c."redirectUris"=?', [...managedState(env, client), client.redirectUris],
+        lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded"),
+      // The new list; consents, tokens and unredeemed codes for the old destinations end with it.
+      ...redirectStatements(env, clientId, plan),
       ...lockdown,
       // NATH-68 review S3: a marked client's approval page shows this change and the redirects before it.
-      markStudioEnableReason(env, clientId, "redirects_changed", client.redirectUris),
-      auditRow(env, principal.actor, "mcp_client_redirects", clientId + " " + redirectUris.join(" "), lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
+      markStudioEnableReason(env, clientId, "redirects_changed", client.redirectUris)
     ]);
     return { clientId, redirectUris, previous: JSON.parse(client.redirectUris), disabled: true,
       ...(lockdown.length ? { studioEnableRequired: true, note: "The client was live, so it was disabled and its tokens revoked. Only a person may enable it again: " +
@@ -292,17 +296,17 @@ export async function rotateSecret(env: AuthEnv, principal: McpPrincipal, args: 
   return audited(env, principal.actor, "mcp_client_rotate", clientId, async () => {
     const client = await managedClient(env, clientId);
     if (client.tokenEndpointAuthMethod === "none" || !client.hasSecret) throw Error("Public clients have no secret to rotate");
-    const secret = newClientSecret();
+    const { secret, match, priorHash, statements } = await secretRotation(env, clientId);
     const handoff = await prepareHandoff(env, args.sealTo, principal.actor, clientId, client.registration_key, secret);
-    const stored = await hashClientSecret(secret);
     const lockdown = liveClientLockdown(env, client);
     // The new secret replaces the old one and its handoff is parked in the same transaction.
-    await env.DB.batch([
-      env.DB.prepare('UPDATE "oauthClient" SET "clientSecret"=? WHERE "clientId"=? AND "tokenEndpointAuthMethod"<>\'none\'').bind(stored, clientId),
+    await commit(env, [
+      guardedSuccess(env, principal.actor, "mcp_client_rotate", clientId, clientId, STILL_MANAGED + " AND " + match,
+        [...managedState(env, client), priorHash], lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded"),
+      ...statements,
       ...handoff.statements,
       ...lockdown,
-      markStudioEnableReason(env, clientId, "secret_rotated"),
-      auditRow(env, principal.actor, "mcp_client_rotate", clientId, lockdown.length ? "succeeded_disabled_studio_enable_required" : "succeeded")
+      markStudioEnableReason(env, clientId, "secret_rotated")
     ]);
     return { clientId, rotated: true, registration: client.registration_key, handoff: handoff.handoff,
       deliver: deliverCommand(env, handoff.handoff.id, client.registration_key),
@@ -319,14 +323,11 @@ export async function deleteClient(env: AuthEnv, principal: McpPrincipal, args: 
     const client = await env.DB.prepare("SELECT registration_key FROM nathan_mcp_client_registrations WHERE client_id=? LIMIT 1")
       .bind(clientId).first<{ registration_key: string }>();
     if (!client) throw Error(NOT_MANAGED);
-    // Tokens, consents and resource links cascade from oauthClient; they are listed for clarity.
-    await env.DB.batch([
-      ...["oauthAccessToken", "oauthRefreshToken", "oauthConsent", "oauthClientResource"].map(table =>
-        env.DB.prepare('DELETE FROM "' + table + '" WHERE "clientId"=?').bind(clientId)),
-      env.DB.prepare('DELETE FROM "oauthClient" WHERE "clientId"=?').bind(clientId),
-      env.DB.prepare("DELETE FROM nathan_mcp_secret_handoffs WHERE client_id=?").bind(clientId),
-      env.DB.prepare("DELETE FROM nathan_mcp_client_registrations WHERE client_id=?").bind(clientId),
-      auditRow(env, principal.actor, "mcp_client_delete", client.registration_key + " client=" + clientId, "succeeded")
+    // The client and everything that hangs off it, as Identity Studio's delete removes it.
+    await commit(env, [
+      guardedSuccess(env, principal.actor, "mcp_client_delete", client.registration_key + " client=" + clientId,
+        clientId, REGISTERED, [client.registration_key]),
+      ...removalStatements(env, clientId)
     ]);
     return { clientId, deleted: true, registration: client.registration_key,
       note: "Issued tokens and consents for this client were deleted. Remove the app's NATHAN_CLIENT_* secrets." };

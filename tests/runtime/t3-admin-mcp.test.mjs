@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
-import { authWorker, randomKey, enrollAdmin, studioPost } from "./helpers.mjs";
+import { authWorker, randomKey, enrollAdmin, insertSession, nathanUserToken, studioPost } from "./helpers.mjs";
 import { signedOAuthQuery } from "../../src/auth/oauth-query.mjs";
 import { MCP_VERSION } from "../../src/mcp/protocol.mjs";
 
@@ -52,14 +52,14 @@ async function ownerConsents(authorizationUrl, clientId) {
 }
 
 /** A /mcp token for the owner through the first-party nathan-mcp client (how the owner bootstraps). */
-async function firstPartyToken() {
+async function firstPartyToken(resource = RESOURCE) {
   const verifier = randomKey() + randomKey(), redirectUri = "http://127.0.0.1:41999/callback";
   const query = new URLSearchParams({ response_type: "code", client_id: "nathan-mcp", redirect_uri: redirectUri, scope: "openid nathan:admin",
-    state: randomKey(), code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource: RESOURCE });
+    state: randomKey(), code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource });
   const callback = await ownerConsents(ISSUER + "/oauth2/authorize?" + query, "nathan-mcp");
   const response = await fetchIt(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "authorization_code", code: callback.searchParams.get("code"), redirect_uri: redirectUri,
-      client_id: "nathan-mcp", code_verifier: verifier, resource: RESOURCE }).toString() });
+      client_id: "nathan-mcp", code_verifier: verifier, resource }).toString() });
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));
   return body.access_token;
@@ -153,6 +153,48 @@ test("initialize negotiates the version; notifications get 202; later messages n
   assert.ok((await discover.json()).result.supportedVersions.includes(MCP_VERSION));
 });
 
+test("the dedicated admin MCP uses its own resource metadata, consent and token audience", async () => {
+  const endpoint = ORIGIN + "/admin/mcp";
+  const metadata = await fetchIt(ORIGIN + "/.well-known/oauth-protected-resource/admin/mcp");
+  assert.deepEqual((await metadata.json()).resource, endpoint);
+  const request = token => fetchIt(endpoint, { method: "POST", headers: {
+    "Content-Type": "application/json", Authorization: "Bearer " + token, "MCP-Protocol-Version": "2025-11-25"
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: ++rpc, method: "tools/list" }) });
+  assert.equal((await request(ownerToken)).status, 401);
+  const token = await firstPartyToken(endpoint);
+  const response = await request(token);
+  assert.equal(response.status, 200);
+  assert.ok((await response.json()).result.tools.some(tool => tool.name === "nathan_users_list"));
+  assert.equal((await standard({ id: ++rpc, method: "tools/list" }, { token })).status, 401);
+});
+
+test("an opt-in issuer lets a signed-in member consent to member tools on the same endpoint", async t => {
+  const host = "by-role.example.test", origin = "https://" + host;
+  const role = await authWorker(host, { NATHAN_MCP_BY_ROLE_ENABLED: "true", BETTER_AUTH_SECRET: SECRET });
+  t.after(() => role.dispose());
+  const db = await role.getD1Database("DB");
+  const admin = await enrollAdmin(db, SECRET);
+  await db.prepare('INSERT INTO "user"(id,name,email,emailVerified,createdAt,updatedAt) VALUES (?,?,?,1,0,0)')
+    .bind("person-1", "Member", "person@example.test").run();
+  const member = await insertSession(db, SECRET, "person-1");
+  const resource = origin + "/mcp", iss = origin + "/api/auth";
+  const fetcher = { fetch: (url, init) => role.dispatchFetch(url, init) };
+  const authorize = (cookie, scope) => nathanUserToken(fetcher, {
+    issuer: iss, cookie, clientId: "nathan-mcp", redirectUri: "http://127.0.0.1:41999/callback", scope, resource
+  });
+  const request = (token, method = "tools/list", params = {}) => fetcher.fetch(resource, { method: "POST", headers: {
+    "Content-Type": "application/json", Authorization: "Bearer " + token, "MCP-Protocol-Version": "2025-11-25"
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  const memberToken = await authorize(member.cookie, "openid nathan:member");
+  const listed = await (await request(memberToken)).json();
+  assert.ok(listed.result.tools.some(tool => tool.name === "nathan_my_groups"));
+  assert.equal(listed.result.tools.some(tool => tool.name === "nathan_users_list"), false);
+  const adminToken = await authorize(admin.cookie, "openid nathan:read nathan:member");
+  assert.ok((await (await request(adminToken)).json()).result.tools.some(tool => tool.name === "nathan_users_list"));
+  await db.prepare('DELETE FROM "session" WHERE id=?').bind(member.id).run();
+  assert.equal((await request(memberToken)).status, 401);
+});
+
 test("the owner registers T3 as an admin MCP client; it starts disabled and only a person can enable it", async () => {
   const args = { app: "t3", stage: "desktop", name: "T3 Code", purpose: "admin-mcp", redirectUris: [T3_DESKTOP, T3_RELAY] };
   const wrongConfirm = await standardCall("nathan_client_register", { ...args, confirm: "CONFIRM REGISTER t3/desktop" });
@@ -173,7 +215,7 @@ test("the owner registers T3 as an admin MCP client; it starts disabled and only
   assert.deepEqual({ ...row }, { clientSecret: null, tokenEndpointAuthMethod: "none", requirePKCE: 1, skipConsent: 0, disabled: 1,
     applicationType: "native", redirectUris: JSON.stringify([T3_DESKTOP, T3_RELAY]), grantTypes: JSON.stringify(["authorization_code", "refresh_token"]) });
   const link = await db.prepare('SELECT "resourceId" FROM "oauthClientResource" WHERE "clientId"=?').bind(t3ClientId).all();
-  assert.deepEqual(link.results.map(r => r.resourceId), [RESOURCE]);
+  assert.deepEqual(link.results.map(r => r.resourceId).sort(), [ORIGIN + "/admin/mcp", RESOURCE]);
 
   const viaMcp = await standardCall("nathan_client_set_disabled", { clientId: t3ClientId, disabled: false, confirm: "CONFIRM ENABLE " + t3ClientId });
   // NATH-68 owner decision: MCP only gets a passkey approval link (tests/runtime/client-approval.test.mjs).

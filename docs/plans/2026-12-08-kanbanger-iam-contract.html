@@ -80,7 +80,7 @@
 
 <div class="stats">
   <div class="stat"><b>7</b><span>Phases</span></div>
-  <div class="stat"><b>2</b><span>Migrations (0056–0057)</span></div>
+  <div class="stat"><b>2</b><span>Migrations (0063–0064)</span></div>
   <div class="stat"><b>3</b><span>Claim, entitlements and tenant API</span></div>
   <div class="stat"><b>v1</b><span>Versioned contract</span></div>
   <div class="stat"><b>Local</b><span>Implementation and verification</span></div>
@@ -224,7 +224,7 @@
 </ul></div>
 
 <h2 id="model">Nathan model change: application tenants</h2>
-<p>Migration <code>0056_app_tenants.sql</code>. Only additive: no existing table is rebuilt and no existing grant changes meaning.</p>
+<p>Migration <code>0063_app_tenants.sql</code>. Only additive: no existing table is rebuilt and no existing grant changes meaning.</p>
 <div class="scroll"><table>
 <tr><th>Change</th><th>Holds</th><th>Notes</th></tr>
 <tr><td><code>nathan_rbac_roles.scope</code></td><td><code>'app'</code> (default) or <code>'tenant'</code></td><td>Existing roles stay <code>app</code>. A tenant role can be granted only per tenant, and an app role only app-wide.</td></tr>
@@ -380,7 +380,7 @@
 <h2 id="selfhost">Third parties with their own Nathan</h2>
 <ul>
   <li>Nothing is specific to the hosted Kanbanger installation. The app id, issuer, hostnames and clients are all configuration. The claim name <code>kanbanger</code> and its shape are fixed by the template's profile, so every Nathan that applies the template emits the same contract.</li>
-  <li>Use a Nathan release with migrations through 0057. Kanbanger checks <code>claims_supported</code> at boot and logs a clear "this Nathan does not support the Kanbanger v1 contract" error instead of signing users in with no roles.</li>
+  <li>Use a Nathan release with migrations through 0064. Kanbanger checks <code>claims_supported</code> at boot and logs a clear "this Nathan does not support the Kanbanger v1 contract" error instead of signing users in with no roles.</li>
   <li>The flow is the hosted installer or CLI install of Nathan, then <code>nathan app add kanbanger --template kanbanger</code>, then use the issued credentials in Kanbanger's appflare install form or standalone Worker secrets.</li>
   <li>Cross-account works: the claim travels in OIDC, and the entitlements API is plain HTTPS with client credentials. No service binding is required. (A same-account install may later swap in a pinned <code>NathanVerifier</code> binding. That's not needed in v1.)</li>
   <li>The contract doc and JSON Schema are published in the Nathan repo, versioned (<code>docs/contracts/kanbanger-v1.md</code>, <code>…/kanbanger-v1.schema.json</code>). Breaking changes create <code>v2</code> files, and Nathan emits <code>v: 1</code> until an app's profile opts into v2.</li>
@@ -408,7 +408,7 @@
 
 <h3>Phase 1 · Model and evaluator</h3>
 <div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
-<tr><td>Migration 0056: role scope, tenants, tenant grants, claim profiles, client↔app, user-delete feed triggers</td><td><code>migrations/0056_app_tenants.sql</code></td><td><code>schema.test.mjs</code>, new <code>app-tenants-migration.test.mjs</code> (node:sqlite)</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Migration 0063: role scope, tenants, tenant grants, claim profiles, client↔app, user-delete feed triggers</td><td><code>migrations/0063_app_tenants.sql</code></td><td><code>schema.test.mjs</code>, new <code>app-tenants-migration.test.mjs</code> (node:sqlite)</td><td><span class="badge done">Implemented</span></td></tr>
 <tr><td><code>evaluateAccess</code> tenant input + <code>tenantRoles</code> + <code>appClaim</code> (pure)</td><td><code>src/shared/policy.mjs</code>, new <code>src/shared/app-claim.mjs</code></td><td><code>policy.test.mjs</code>: unchanged legacy fixtures. New <code>app-claim.test.mjs</code>: precedence, groups, disabled tenant, ban, cap</td><td><span class="badge done">Implemented</span></td></tr>
 <tr><td>Store queries for tenant grants and the claim profile, in the same one-batch snapshot</td><td><code>src/shared/rbac-store.mjs</code></td><td>Store tests against SQLite</td><td><span class="badge done">Implemented</span></td></tr>
 </table></div>
@@ -435,12 +435,12 @@
 <h3>Phase 4b · Tenant provisioning</h3>
 <div class="scroll"><table>
 <tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
-<tr><td>Tenant management and pending verified-email invitations. Record changes and audits atomically.</td><td><code>migrations/0056_app_tenants.sql</code>, <code>src/auth/app-entitlements.ts</code></td><td>Runtime tests for cross-app access, actor role, owner preservation, invitation expiry, revocation and verified acceptance.</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Tenant management and pending verified-email invitations. Record changes and audits atomically.</td><td><code>migrations/0063_app_tenants.sql</code>, <code>src/auth/app-entitlements.ts</code></td><td>Runtime tests for cross-app access, actor role, owner preservation, invitation expiry, revocation and verified acceptance.</td><td><span class="badge done">Implemented</span></td></tr>
 </table></div>
 
 <h3>Phase 5 · Contract and docs</h3>
 <div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
-<tr><td>Federate external Nathan into the app-owned issuer, preserve its tenant API routes when mounted, and isolate local app-admin credentials.</td><td><code>migrations/0057_app_admin_upstream_isolation.sql</code>, <code>src/auth/embedded.ts</code>, <code>src/auth/app-claims.ts</code></td><td>Two built Nathan issuers exercise verified parent sign-in and local claims. The embedded fixture checks app routing.</td><td><span class="badge done">Implemented</span></td></tr>
+<tr><td>Federate external Nathan into the app-owned issuer, preserve its tenant API routes when mounted, and isolate local app-admin credentials.</td><td><code>migrations/0064_app_admin_upstream_isolation.sql</code>, <code>src/auth/embedded.ts</code>, <code>src/auth/app-claims.ts</code></td><td>Two built Nathan issuers exercise verified parent sign-in and local claims. The embedded fixture checks app routing.</td><td><span class="badge done">Implemented</span></td></tr>
 </table></div>
 <div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
 <tr><td>Versioned contract and JSON Schema, generic tenants doc, mode runbooks, rbac.md and gatekeeper.md updates, threat-model entry</td><td><code>docs/contracts/kanbanger-v1.{md,schema.json}</code>, <code>docs/kanbanger.md</code></td><td>A test validates the emitted claim from the runtime test against the published schema</td><td><span class="badge done">Implemented</span></td></tr>
@@ -448,7 +448,7 @@
 
 <h3>Phase 6 · Staging drill</h3>
 <div class="scroll"><table><tr><th>Task</th><th>Files</th><th>Verification</th><th>Status</th></tr>
-<tr><td>Apply 0056 to a staging Nathan installation, register app and clients, run all four modes against the staging Kanbanger installation</td><td><code>staging configuration</code></td><td><code>docs/staging-checklist.md</code> plus the revocation table measured end-to-end</td><td><span class="badge blocked">Pending staging</span></td></tr>
+<tr><td>Apply migrations through 0064 to a staging Nathan installation, register app and clients, run all four modes against the staging Kanbanger installation</td><td><code>staging configuration</code></td><td><code>docs/staging-checklist.md</code> plus the revocation table measured end-to-end</td><td><span class="badge blocked">Pending staging</span></td></tr>
 </table></div>
 
 <h2 id="gates">Production gates for the hosted Kanbanger installation</h2>
@@ -483,7 +483,7 @@
 <h2 id="wire-contract">Stable Kanbanger v1 wire contract</h2>
 <p>The source contract and JSON Schema are versioned with Nathan. This copy gives the adapter the exact current contract.</p>
 
-<p>Requires a Nathan build with migrations through 0057. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.</p>
+<p>Requires a Nathan build with migrations through 0064. Nathan owns app access, instance roles, and workspace membership. Kanbanger owns workspace contents and the permissions attached to each workspace role. Each installation uses an explicit Nathan app registration and its own clients.</p>
 <h3>OIDC contract</h3>
 <p>Request <code>openid email profile</code> from the issuer&#x27;s discovery document. Use the authorization-code flow with PKCE S256, state, nonce, and one registered HTTPS callback. Verify the ID token against the issuer&#x27;s JWKS, expected issuer, client audience, nonce, subject, and expiry. A client bound to the Kanbanger profile receives a <code>kanbanger</code> object in its ID token and UserInfo.</p>
 <pre><code>{

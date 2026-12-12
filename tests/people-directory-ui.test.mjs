@@ -58,6 +58,22 @@ test("profiles distinguish ownership from membership and link the bounded relati
   assert.doesNotMatch(html, /<form\b|<input\b|<textarea\b/, "the profile summary is read-only");
 });
 
+test("a person's Account and Activity tabs have their own bookmarkable Studio links", () => {
+  const html = ui.renderPersonDetail("team/member", "account");
+  assert.match(html, /href="#\/people\/directory\/team%2Fmember\/profile"/);
+  assert.match(html, /href="#\/people\/directory\/team%2Fmember\/account"/);
+  assert.match(html, /href="#\/people\/directory\/team%2Fmember\/activity"/);
+  assert.match(html, /role="tabpanel" aria-label="Account"/);
+  assert.doesNotMatch(ui.renderProfile(profile()), /\/studio\/users\?/);
+});
+
+test("the audit log renders filters for actor, action, target, outcome and time, and audited export controls", () => {
+  const html = ui.renderAudit();
+  for (const label of ["Actor", "Action", "Target prefix", "Outcome", "From (UTC)", "To (UTC)", "Export CSV", "Export JSON"])
+    assert.ok(html.includes(label), label);
+  assert.doesNotMatch(html, /\sstyle=/i);
+});
+
 test("organization renders the manager and focused branch without inventing a reporting root", () => {
   const focus = person({ id: "focus", name: "Focus Person", directReports: 1 });
   const manager = person({ id: "manager", name: "Manager Person", directReports: 1 });

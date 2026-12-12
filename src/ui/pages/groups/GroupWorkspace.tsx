@@ -75,17 +75,23 @@ function outcomeText(result: any, fallback: string): string {
 // ---- Workspace ----------------------------------------------------------------------------------
 
 type Filter = "all" | "frozen" | "attestation" | "owner" | "orphaned";
+type GroupActivity = {
+  selected: boolean;
+  select: (selected: boolean) => void;
+  render: (id: string) => ReactNode;
+};
 
 /** The group list with its attention summary, and one group's detail when selected. */
-export function GroupWorkspace({ client, below, initialSelected = null, onSelect }: {
+export function GroupWorkspace({ client, below, initialSelected = null, onSelect, activity }: {
   client: GroupClient; below?: (open: (id: string) => void, reload: () => void) => ReactNode; initialSelected?: string | null;
-  onSelect?: (id: string | null) => void
+  onSelect?: (id: string | null) => void; activity?: GroupActivity;
 }) {
   const [selected, setSelected] = useState<string | null>(initialSelected);
   useEffect(() => { setSelected(initialSelected); }, [initialSelected]);
   const list = useLoad(() => client.list(), []);
   const open = (id: string) => { setSelected(id); onSelect?.(id); window.scrollTo?.(0, 0); };
-  if (selected) return <GroupDetail key={selected} client={client} id={selected} onBack={() => { setSelected(null); onSelect?.(null); void list.reload(); }} />;
+  if (selected) return <GroupDetail key={selected} client={client} id={selected} activity={activity}
+    onBack={() => { setSelected(null); onSelect?.(null); void list.reload(); }} />;
   return (
     <>
       <Loaded state={list}>{(d: any) => <GroupList client={client} data={d} open={open} />}</Loaded>
@@ -177,10 +183,16 @@ export function GroupList({ client, data, open }: { client: GroupClient; data: a
 
 type Tab = "rule" | "members" | "overrides" | "owners" | "approvals" | "attestation" | "settings";
 
-function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; onBack: () => void }) {
+function GroupDetail({ client, id, onBack, activity }: { client: GroupClient; id: string; onBack: () => void; activity?: GroupActivity }) {
   const [page, setPage] = useState({ offset: 0, search: "" });
   const detail = useLoad(() => client.detail(id, page), [id, page.offset, page.search]);
-  const [tab, setTab] = useState<Tab>(() => typeof window !== "undefined" && approvalIdFromSearch(window.location.search, id) ? "approvals" : "rule");
+  const [localTab, setLocalTab] = useState<Tab>(() => typeof window !== "undefined" && approvalIdFromSearch(window.location.search, id) ? "approvals" : "rule");
+  const tab = activity?.selected ? "activity" : localTab;
+  const setTab = (value: Tab | "activity") => {
+    if (value === "activity") { activity?.select(true); return; }
+    setLocalTab(value);
+    if (activity?.selected) activity.select(false);
+  };
   const action = useAction();
   const reload = () => void detail.reload();
   /** Runs one group operation with an optional confirmation, then reloads. */
@@ -197,7 +209,7 @@ function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; 
       <Row><Button variant="secondary" size="sm" onClick={onBack}>All groups</Button></Row>
       <Loaded state={detail}>{(d: any) => {
         const g = d.group;
-        const tabs: { value: Tab; label: string }[] = [
+        const tabs: { value: Tab | "activity"; label: string }[] = [
           { value: "rule", label: g.kind === "static" ? "Membership" : "Rule" },
           { value: "members", label: "Members (" + d.members.total + ")" },
           ...(d.can.overrides ? [{ value: "overrides" as Tab, label: "Overrides (" + d.overrides.length + ")" }] : []),
@@ -206,6 +218,7 @@ function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; 
           { value: "attestation", label: "Attestation" },
           { value: "settings", label: "Settings and access" }
         ];
+        if (activity) tabs.push({ value: "activity", label: "Activity" });
         return (
           <div className="nathan-stack">
             <header className="nathan-groups-header">
@@ -228,7 +241,7 @@ function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; 
               No one has this generator value any more, so the group is empty. It is kept because it may carry grants; an administrator decides whether to delete it.
             </Notice> : null}
             {action.view}
-            <Tabs tabs={tabs} value={tab} onValueChange={v => setTab(v as Tab)} />
+            <Tabs tabs={tabs} value={tab} onValueChange={v => setTab(v as Tab | "activity")} />
             {tab === "rule" ? <RuleTab client={client} d={d} act={act} /> : null}
             {tab === "members" ? <MembersTab d={d} act={act} page={page} setPage={setPage} /> : null}
             {tab === "overrides" ? <OverridesTab d={d} act={act} /> : null}
@@ -238,6 +251,7 @@ function GroupDetail({ client, id, onBack }: { client: GroupClient; id: string; 
               groupName={g.name} fingerprint={d.held?.fingerprint} admin={client.admin} onChanged={reload} /> : null}
             {tab === "attestation" ? <AttestationTab d={d} act={act} /> : null}
             {tab === "settings" ? <SettingsTab client={client} d={d} act={act} onDeleted={onBack} /> : null}
+            {tab === "activity" ? activity?.render(id) : null}
           </div>
         );
       }}</Loaded>

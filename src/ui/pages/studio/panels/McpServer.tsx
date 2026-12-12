@@ -2,10 +2,12 @@
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
-import { apiGet } from "../api.ts";
-import { Code, DataTable, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, TextField, useLoad, when } from "../kit.tsx";
+import { apiGet, apiPost } from "../api.ts";
+import { AdminClients } from "../areas/mcp/AdminClients.tsx";
+import { mcp } from "../confirmations/mcp.ts";
+import { Code, CopyField, DataTable, Facts, JsonView, Loaded, Panel, Prose, RefreshButton, Row, Section, TextField, useAction, useLoad, when } from "../kit.tsx";
 
-export const MCP_TABS = { tools: "Tools", tasks: "Tasks", events: "Events", resources: "Resources", prompts: "Prompts", capabilities: "Capabilities" } as const;
+export const MCP_TABS = { tools: "Tools", clients: "Clients", tasks: "Tasks", events: "Events", resources: "Resources", prompts: "Prompts", capabilities: "Capabilities" } as const;
 type Tab = keyof typeof MCP_TABS;
 export const mcpWorkspaceTab = (value: string | null): Tab => value && Object.hasOwn(MCP_TABS, value) ? value as Tab : "tools";
 export function taskReviewHref(task: { groupId?: unknown; requestId?: unknown }): string | null {
@@ -24,9 +26,10 @@ export function taskFacts(task: any) {
   };
 }
 type Inventory = {
-  serverInfo: { name: string; version: string; title?: string }; endpoint: string; protocolVersions: string[];
+  serverInfo: { name: string; version: string; title?: string }; endpoint: string; adminEndpoint?: string; protocolVersions: string[];
   available: boolean; access: { writesAvailable: boolean; writeEnabled: boolean }; transport: Record<string, unknown>;
   tools: any[]; resources: any[]; resourceTemplates: any[]; prompts: any[]; extensions: any[]; capabilities: Record<string, unknown>;
+  toolSwitches?: { deployment: { writes: boolean; tasks: boolean; events: boolean } };
 };
 
 export function McpServer({ tabId = null }: { tabId?: string | null }) {
@@ -37,8 +40,11 @@ export function McpServer({ tabId = null }: { tabId?: string | null }) {
       <LinkButton key={key} href={"#/mcp-server/" + key} variant={tab === key ? "primary" : "secondary"} size="sm" aria-current={tab === key ? "page" : undefined}>{label}</LinkButton>)}</Row>
     <Loaded state={server}>{data => <>
       <Row><Badge variant={data.available ? "success" : "neutral"}>{data.available ? "Server available" : "Server unavailable"}</Badge>
-        <Code>{data.endpoint}</Code><RefreshButton onClick={() => void server.reload()} label="Refresh server inventory" /></Row>
-      {tab === "tools" ? <Tools tools={data.tools} /> : null}
+        <RefreshButton onClick={() => void server.reload()} label="Refresh server inventory" /></Row>
+      <CopyField label="Admin MCP endpoint" value={data.adminEndpoint ?? data.endpoint} />
+      {data.adminEndpoint && data.endpoint !== data.adminEndpoint ? <CopyField label="Existing MCP endpoint" value={data.endpoint} /> : null}
+      {tab === "tools" ? <Tools tools={data.tools} deployment={data.toolSwitches?.deployment} onRefresh={() => void server.reload()} /> : null}
+      {tab === "clients" ? <AdminClients /> : null}
       {tab === "tasks" ? <Tasks /> : null}
       {tab === "events" ? <Events /> : null}
       {tab === "resources" ? <Resources resources={data.resources} templates={data.resourceTemplates} /> : null}
@@ -48,21 +54,34 @@ export function McpServer({ tabId = null }: { tabId?: string | null }) {
     <Prose><a href="#/mcp">Remote MCP authorization</a> manages the other servers that use Nathan for sign-in and consent.</Prose>
   </Panel>;
 }
-function Tools({ tools }: { tools: any[] }) {
+function Tools({ tools, deployment, onRefresh }: { tools: any[]; deployment?: NonNullable<Inventory["toolSwitches"]>["deployment"]; onRefresh: () => void }) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const action = useAction();
   const rows = tools.filter(t => [t.name, t.title, t.description].join(" ").toLowerCase().includes(query.toLowerCase()));
   const detail = tools.find(t => t.name === selected);
+  const updateSwitch = (tool: { name: string; switchedOff?: boolean }) => {
+    const off = !tool.switchedOff;
+    return action.run(confirm => apiPost<{ deploymentAllows: boolean }>("/mcp/server/tools", { op: off ? "tool.off" : "tool.restore", name: tool.name, confirm }),
+      { confirm: mcp.adminToolSwitch(tool.name, off), message: result => off ? "Tool switched off" : result.deploymentAllows ? "Deployment setting restored" : "Tool remains disabled by the deployment", after: onRefresh });
+  };
   return <>
     <Section title="Tool catalog" description="Availability reflects the current server configuration and administrator. Each MCP client is also checked against its OAuth scopes and live session.">
+      {deployment ? <><Facts label="Deployment settings" value={deployment} />
+        <Prose>Use deployment settings to change writes, tasks and events. Studio can switch a tool off or return it to those settings.</Prose></> : null}
       <TextField label="Search tools" value={query} onChange={setQuery} placeholder="People, groups, approval, client…" />
       <p className="nathan-studio-muted">{rows.length} of {tools.length} tools</p>
       <DataTable label="Nathan MCP tools" rows={rows} rowKey={r => r.name} empty="No tools match your search." columns={[
         { key: "name", label: "Tool", render: r => <><strong>{r.title || r.name}</strong><br /><Code>{r.name}</Code></> },
         { key: "effect", label: "Effect", render: r => <Badge variant={r.annotations?.readOnlyHint ? "neutral" : "warning"}>{r.name === "nathan_approval_watch" ? "Observation task" : r.annotations?.readOnlyHint ? "Read" : "Changes state"}</Badge> },
-        { key: "available", label: "Availability", render: r => r.available ? "Available" : r.unavailableReason || "Unavailable" },
-        { key: "details", label: "", render: r => <Button variant="secondary" size="sm" onClick={() => setSelected(r.name)} aria-label={"Inspect " + r.name}>Inspect</Button> }
+        { key: "available", label: "Availability", render: r => r.switchedOff ? "Switched off in Studio" : r.available ? "Available" : r.unavailableReason || "Unavailable" },
+        { key: "details", label: "", render: r => <Row>
+          <Button variant="secondary" size="sm" onClick={() => setSelected(r.name)} aria-label={"Inspect " + r.name}>Inspect</Button>
+          {deployment ? <Button variant="ghost" size="sm" disabled={action.outcome.kind === "busy"} onClick={() => void updateSwitch(r)} aria-label={(r.switchedOff ? "Restore " : "Switch off ") + r.name}>
+            {r.switchedOff ? "Restore" : "Switch off"}</Button> : null}
+        </Row> }
       ]} />
+      {action.view}
     </Section>
     {detail ? <Section title={detail.title || detail.name} description={detail.description}>
       <Prose>{detail.name === "nathan_approval_watch" ? "This tool creates monitoring work. It cannot decide or apply the underlying approval." : detail.annotations?.readOnlyHint ? "This tool reads authorized data." : "This tool changes native state and requires its advertised authorization and exact confirmation."}</Prose>
@@ -107,7 +126,7 @@ export function TaskDetail({ task }: { task: any }) {
     ]} columns={[{ key: "fact", label: "Fact" }, { key: "state", label: "Observed state" }]} />
     <p>{task.statusMessage}</p><p className="nathan-studio-muted">Retention: {Math.round(Number(task.ttlMs || 0) / 60000)} minutes from creation. Expired handles are unavailable.</p>
     {href ? <Row><LinkButton href={href} variant="secondary">Open human review</LinkButton></Row> : null}
-    <details><summary>Saved task result</summary><JsonView value={task} /></details>
+    <details><summary>Saved task result</summary><Facts value={task} label="Saved task result" /></details>
   </div>;
 }
 function Events() {
@@ -133,7 +152,7 @@ function Events() {
         { key: "timestamp", label: "Time", render: r => when(r.timestamp) },
         { key: "name", label: "Type", render: r => <Code>{r.name}</Code> }, { key: "clientId", label: "Client" },
         { key: "state", label: "Task / approval", render: r => `${r.data?.status ?? "—"} / ${r.data?.approvalState ?? "Not observed"}` },
-        { key: "payload", label: "Payload", render: r => <details><summary>Inspect occurrence</summary><JsonView value={r} /></details> }
+        { key: "payload", label: "Payload", render: r => <details><summary>Inspect occurrence</summary><Facts value={r} label="Event occurrence" /></details> }
       ]} />
       <Row><Button variant="secondary" size="sm" disabled={events.loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - 24))}>Previous</Button>
         <Button variant="secondary" size="sm" disabled={events.loading || !data.hasMore} onClick={() => setOffset(offset + 24)}>Next</Button></Row>
@@ -156,7 +175,7 @@ function Prompts({ prompts }: { prompts: any[] }) {
   return <Section title="Guided workflows" description="Prompts help a client explain current governance or prepare a browser review. Loading a prompt grants no authority.">
     <DataTable label="MCP prompts" rows={prompts} rowKey={r => r.name} empty="No prompts available." columns={[
       { key: "name", label: "Prompt", render: r => <><strong>{r.title}</strong><br /><Code>{r.name}</Code></> },
-      { key: "description", label: "Purpose" }, { key: "arguments", label: "Arguments", render: r => <JsonView value={r.arguments} /> }
+      { key: "description", label: "Purpose" }, { key: "arguments", label: "Arguments", render: r => <Facts value={r.arguments} label="Prompt arguments" empty="None" /> }
     ]} />
   </Section>;
 }
@@ -173,7 +192,7 @@ function Capabilities({ data }: { data: Inventory }) {
         { key: "id", label: "Extension", render: r => <><strong>{EXTENSION_LABELS[r.id] || r.id}</strong><br /><Code>{r.id}</Code></> },
         { key: "enabled", label: "Instance state", render: r => <Badge variant={r.enabled ? "success" : "neutral"}>{r.enabled ? "Enabled" : "Disabled"}</Badge> },
         { key: "client", label: "Client requirement", render: r => r.requiresClientCapability ? "Client support and negotiation" : "Discover server support" },
-        { key: "settings", label: "Settings", render: r => <details><summary>Inspect</summary><JsonView value={r} /></details> }
+        { key: "settings", label: "Settings", render: r => <details><summary>Inspect</summary><Facts value={r} label="Extension settings" /></details> }
       ]} />
       <Prose>Current clients use per-request discovery and metadata. Legacy 2025 clients retain tools, resources, prompts and structured/text results. Durable Tasks, typed Events, and Skills methods use the current protocol.</Prose>
       {data.available ? <p><a href="/mcp/server-card" target="_blank" rel="noreferrer">Server Card</a> supplies public connection metadata. The authenticated runtime catalog determines available operations.</p>

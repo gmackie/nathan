@@ -83,6 +83,12 @@ test("the embedded issuer owns Kanbanger entitlement and workspace endpoints", a
   }
 });
 
+test("the mounted Worker serves OAuth client passkey approvals at their issued links", async () => {
+  const response = await app.fetch(origin + "/approve/oauth-client/" + randomKey());
+  assert.equal(response.status, 401);
+  assert.match(await response.text(), /data-passkey-step-up/);
+});
+
 test("shared Access reserves the administrator host and resumes sign-in on the public issuer", async () => {
   const shared = await mf.getWorker("shared");
   for (const path of ["/", "/healthz", "/api/books", "/studio"]) {
@@ -272,4 +278,127 @@ test("mounted sign-in and logout control access to a host application route", as
   assert.equal(signOut.status, 200);
   await signOut.text();
   assert.equal(await me(), null);
+});
+
+test("a mounted site exposes app and member tools through a single scoped MCP catalog", async t => {
+  const site = await start({ workers: [identity("site", bundle("embedded"), {
+    NATHAN_MCP_SITE_ENABLED: "true", NATHAN_MCP_WRITE_ENABLED: "true"
+  })] });
+  t.after(() => site.dispose());
+  const db = await site.getD1Database("DB", "site");
+  const root = ".nathan/build-embedded/migrations";
+  for (const file of readdirSync(root).filter(f => f.endsWith(".sql")).sort()) await migrate(db, root + "/" + file);
+  const admin = await enrollAdmin(db, secret);
+  const fetcher = { fetch: (url, init) => site.dispatchFetch(url, { redirect: "manual", ...init }) };
+  const resource = origin + "/mcp", issuer = origin + "/mcp-oauth";
+  const call = (id, method, token, params = {}) => fetcher.fetch(resource, {
+    method: "POST", headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params })
+  });
+  assert.equal((await call(1, "tools/list")).status, 401);
+  const metadata = await fetcher.fetch(origin + "/.well-known/oauth-protected-resource/mcp");
+  assert.deepEqual((await metadata.json()).authorization_servers, [issuer]);
+  await db.prepare("INSERT INTO nathan_applications(id,hostname,enabled) VALUES ('library','library.example.test',1)").run();
+  await db.prepare("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('library','reader')").run();
+  await db.prepare("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('grant','library','reader','user','admin-1','test')").run();
+  const readScopes = ["library:read", "groups:read"], writeScope = "groups:manage";
+  const writeTool = "nathan_my_group_add_member";
+  for (const scope of [...readScopes, writeScope]) {
+    await db.prepare("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('library',?)").bind(scope).run();
+    await db.prepare("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('library','reader',?)").bind(scope).run();
+  }
+  const registry = "/studio/api/v1/mcp";
+  const post = (path, body) => studioPost(fetcher, origin, registry + path, { identifier: resource, ...body }, admin.cookie);
+  const setup = await post("", { op: "resource.register", app: "library", name: "Library" });
+  assert.equal(setup.status, 200, await setup.text());
+  for (const [name, scope, provider] of [["library_list", "library:read", "app"], ["nathan_my_groups", "groups:read", "nathan"], [writeTool, writeScope, "nathan"]]) {
+    const wrote = await post("/servers/tools", { op: "tool.create", name, provider, title: name, scopes: [scope] });
+    assert.equal(wrote.status, 200, await wrote.text());
+  }
+  const enforcement = await post("/servers/tools", { op: "enforcement.set", enabled: true, confirm: "CONFIRM ENFORCE MCP TOOLS " + resource });
+  assert.equal(enforcement.status, 200, await enforcement.text());
+
+  const redirect_uri = "http://127.0.0.1:41771/callback";
+  const registered = await fetcher.fetch(issuer + "/register", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_name: "Library agent", redirect_uris: [redirect_uri], token_endpoint_auth_method: "none" }) });
+  assert.equal(registered.status, 201, await registered.clone().text());
+  const { client_id } = await registered.json();
+  const formContent = { "Content-Type": "application/x-www-form-urlencoded" };
+  const allScopes = [...readScopes, writeScope];
+  async function openConsent(cookie) {
+    const code_verifier = randomKey() + randomKey();
+    const params = new URLSearchParams({ response_type: "code", client_id, redirect_uri, resource, scope: allScopes.join(" "),
+      code_challenge: createHash("sha256").update(code_verifier).digest("base64url"), code_challenge_method: "S256", state: randomKey() });
+    const response = await fetcher.fetch(issuer + "/authorize?" + params, { headers: { Cookie: cookie } });
+    const html = await response.text();
+    assert.equal(response.status, 200, response.headers.get("Location") ?? html);
+    const ticket = /name="ticket" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(ticket);
+    return { html, ticket, code_verifier };
+  }
+  function approve(cookie, consent, scopes) {
+    const body = new URLSearchParams({ ticket: consent.ticket, decision: "allow" });
+    for (const scope of scopes) body.append("scope", scope);
+    return fetcher.fetch(issuer + "/authorize", { method: "POST", headers: { ...formContent, Cookie: cookie, Origin: origin }, body });
+  }
+  async function tokens(params) {
+    const response = await fetcher.fetch(issuer + "/token", { method: "POST", headers: formContent,
+      body: new URLSearchParams({ client_id, resource, ...params }) });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  }
+  async function exchange(cookie, consent, scopes) {
+    const accepted = await approve(cookie, consent, scopes);
+    assert.equal(accepted.status, 303, await accepted.clone().text());
+    const code = new URL(accepted.headers.get("Location")).searchParams.get("code");
+    return tokens({ grant_type: "authorization_code", code, redirect_uri, code_verifier: consent.code_verifier });
+  }
+
+  const consent = await openConsent(admin.cookie);
+  const writeCheckbox = /<input\b[^>]*\bvalue="groups:manage"[^>]*>/.exec(consent.html)?.[0];
+  assert.ok(writeCheckbox);
+  assert.doesNotMatch(writeCheckbox, /\bchecked\b/);
+  const { access_token } = await exchange(admin.cookie, consent, readScopes);
+  const listed = await call(2, "tools/list", access_token);
+  assert.deepEqual((await listed.json()).result.tools.map(tool => tool.name), ["library_list", "nathan_my_groups"]);
+  const groups = await call(3, "tools/call", access_token, { name: "nathan_my_groups" });
+  assert.deepEqual((await groups.json()).result.structuredContent.groups, []);
+  const administrator = await fetcher.fetch(origin + "/admin/mcp", {
+    method: "POST", headers: { Authorization: "Bearer " + access_token }, body: "{}"
+  });
+  assert.equal(administrator.status, 401);
+  const disabled = await post("/servers/tools", { op: "tool.update", name: "nathan_my_groups", enabled: false });
+  assert.equal(disabled.status, 200, await disabled.text());
+  assert.deepEqual((await (await call(4, "tools/list", access_token)).json()).result.tools.map(tool => tool.name), ["library_list"]);
+
+  await t.test("group writes require consent on the session that stays verified", async () => {
+    const otherSession = await insertSession(db, secret, "admin-1");
+    const refused = await approve(otherSession.cookie, await openConsent(otherSession.cookie), allScopes);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /Sign in with your passkey/);
+
+    const group = "library-team", email = "reader@example.test", now = new Date().toISOString();
+    const created = await studioPost(fetcher, origin, "/studio/api/v1/groups", {
+      op: "group.create", id: group, name: "Library team", owner: "admin@example.test"
+    }, admin.cookie);
+    assert.equal(created.status, 200, await created.text());
+    await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (?,?,?,1,?,?)')
+      .bind("reader", "Reader", email, now, now).run();
+
+    const writeGrant = await exchange(admin.cookie, await openConsent(admin.cookie), allScopes);
+    assert.ok(writeGrant.scope.split(" ").includes(writeScope));
+    const args = { name: writeTool, arguments: { group, email, confirm: "CONFIRM ADD MEMBER " + group + " " + email } };
+    const result = await call(5, "tools/call", writeGrant.access_token, args);
+    assert.equal(result.status, 200, await result.clone().text());
+    assert.equal((await result.json()).result.structuredContent.changed, true);
+
+    await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'admin-1','passkey')").bind(otherSession.id).run();
+    await db.prepare('DELETE FROM "session" WHERE "id"=?').bind(admin.id).run();
+    const noWrite = await call(6, "tools/call", writeGrant.access_token, args);
+    assert.equal(noWrite.status, 403, await noWrite.clone().text());
+    assert.match(noWrite.headers.get("WWW-Authenticate"), /insufficient_scope/);
+    const refreshed = await tokens({ grant_type: "refresh_token", refresh_token: writeGrant.refresh_token });
+    assert.deepEqual(refreshed.scope.split(" ").sort(), [...readScopes].sort());
+    assert.deepEqual((await (await call(7, "tools/list", refreshed.access_token)).json()).result.tools.map(tool => tool.name), ["library_list"]);
+  });
 });

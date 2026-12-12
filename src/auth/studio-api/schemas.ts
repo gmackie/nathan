@@ -275,7 +275,7 @@ export const tokenInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("audience.unlink"), identifier: resourceIdentifier, clientId: text(200) }),
   z.looseObject({ op: z.literal("client.kind"), clientId: text(200), kind: z.enum(["agent", "auto"]), confirm }),
   z.looseObject({ op: z.literal("machine.create"), name: z.string().min(1).max(100), audience: resourceIdentifier,
-    kind: z.enum(["machine", "agent"]).optional(), confirm })
+    kind: z.enum(["machine", "agent"]).optional(), startDisabled: z.boolean().optional(), confirm })
 ]);
 
 // ---- Remote MCP servers ---------------------------------------------------------------------------

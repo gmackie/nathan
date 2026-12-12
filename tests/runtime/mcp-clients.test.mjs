@@ -8,14 +8,14 @@
  */
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { importJWK } from "jose";
 import { authWorker, randomKey, enrollAdmin, insertSession, studioPost, nathanUserToken } from "./helpers.mjs";
 import { MCP_VERSION } from "../../src/mcp/protocol.mjs";
 import { openSealed, SEAL_ALG } from "../../src/mcp/client-registration.mjs";
-import { makeKey } from "../../scripts/lib/client-command.mjs";
+import { makeKey, openScimCredential } from "../../scripts/lib/client-command.mjs";
 
 const HOST = "id.example.test";
 const ORIGIN = "https://" + HOST;
@@ -86,6 +86,43 @@ test("write tools are listed for a stepped-up administrator token", async () => 
   const names = body.result.tools.map(t => t.name);
   for (const name of ["nathan_client_register", "nathan_client_update_redirects", "nathan_client_rotate_secret", "nathan_client_delete"])
     assert.ok(names.includes(name), name);
+});
+
+test("MCP provisions a disabled SCIM connection and seals its working token to a local key", async () => {
+  const { sealTo } = await makeKey({ keyDir });
+  const id = "entra-fixture";
+  const args = { id, domain: "example.test", sealTo, confirm: "CONFIRM CREATE SCIM " + id };
+  assert.ok((await call("nathan_scim_create", { ...args, confirm: "wrong" })).isError);
+  assert.ok((await call("nathan_scim_create", { ...args, sealTo: {} })).isError);
+  assert.equal(await db.prepare("SELECT id FROM nathan_scim_connections WHERE id=?").bind(id).first(), null);
+
+  const created = await call("nathan_scim_create", args);
+  assert.ok(!created.isError, created.text);
+  assert.equal(created.value.enabled, false);
+  assert.equal(created.value.mode, "directory-only");
+  assert.equal(created.value.bearerToken, undefined);
+
+  const input = join(keyDir, "scim.json");
+  const output = join(keyDir, "scim-token");
+  await writeFile(input, JSON.stringify(created.value));
+  const local = { input, output, origin: ORIGIN, connection: id, "key-dir": keyDir };
+  await assert.rejects(openScimCredential({ ...local, connection: "wrong-id" }), /does not match/);
+  await openScimCredential(local);
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  const credential = await readFile(output, "utf8");
+  assert.ok(!created.raw.includes(credential));
+  assert.ok((await call("nathan_scim_create", args)).isError);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_scim_credentials WHERE connection_id=?").bind(id).first()).n, 1);
+
+  const probe = () => worker.fetch(created.value.baseUrl + "/ServiceProviderConfig",
+    { headers: { Authorization: "Bearer " + credential } });
+  assert.notEqual((await probe()).status, 200);
+  const enabling = { id, enabled: true, confirm: "CONFIRM ENABLE " + id };
+  assert.ok((await call("nathan_scim_set_enabled", { ...enabling, confirm: "wrong" })).isError);
+  assert.ok(!(await call("nathan_scim_set_enabled", enabling)).isError);
+  assert.equal((await probe()).status, 200);
+  assert.ok(!(await call("nathan_scim_set_enabled", { id, enabled: false, confirm: "CONFIRM DISABLE " + id })).isError);
+  assert.notEqual((await probe()).status, 200);
 });
 
 test("register, deliver, enable, rotate and delete through MCP without the secret in any result", async () => {

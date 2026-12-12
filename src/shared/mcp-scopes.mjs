@@ -91,13 +91,15 @@ const unique = values => new Set(values).size === values.length;
 /**
  * Validates the catalog metadata an administrator stores for an MCP resource.
  * @param {any} input @param {string[]} permissionKeys the app's permission keys now
+ * @param {{ sensitiveScopes?: Iterable<string> }} [options]
  * @returns {ResourceConfig}
  */
-export function validateResourceConfig(input, permissionKeys) {
+export function validateResourceConfig(input, permissionKeys, { sensitiveScopes = [] } = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("Invalid MCP resource configuration");
   const name = text(input.name, 100, "name");
   if (!name) throw Error("Invalid name: give the MCP server a name");
   const keys = new Set(permissionKeys.filter(isScopeName));
+  const locked = new Set(sensitiveScopes);
   const rawScopes = input.scopes ?? {};
   if (typeof rawScopes !== "object" || Array.isArray(rawScopes) || Object.keys(rawScopes).length > MAX_ENTRIES) throw Error("Invalid scope metadata");
   /** @type {Map<string, ScopeInfo>} */
@@ -116,19 +118,21 @@ export function validateResourceConfig(input, permissionKeys) {
     const group = raw.group === undefined ? "general" : raw.group;
     if (typeof group !== "string" || !GROUP.test(group)) throw Error("Invalid group for " + scope);
     if (raw.sensitive !== undefined && typeof raw.sensitive !== "boolean") throw Error("Invalid sensitive flag for " + scope);
+    if (locked.has(scope) && raw.sensitive === false) throw Error("Invalid scope " + scope + ": it must remain sensitive");
     if (raw.adminOnly !== undefined && typeof raw.adminOnly !== "boolean") throw Error("Invalid adminOnly flag for " + scope);
     metadata.set(scope, {
       scope, label: text(raw.label, 80, "label for " + scope), description: text(raw.description, 300, "description for " + scope),
-      group, requires: [...requires], sensitive: raw.sensitive === true || adminOnly, adminOnly
+      group, requires: [...requires], sensitive: locked.has(scope) || raw.sensitive === true || adminOnly, adminOnly
     });
   }
-  const sensitive = scope => metadata.get(scope)?.sensitive === true;
+  const sensitive = scope => locked.has(scope) || metadata.get(scope)?.sensitive === true;
   for (const info of metadata.values())
     for (const r of info.requires) if (sensitive(r)) throw Error("Invalid requires for " + info.scope + ": " + r + " is sensitive and never implied");
 
   let full = null;
   if (input.full !== undefined && input.full !== null && input.full !== "") {
-    if (!isScopeName(input.full) || keys.has(input.full)) throw Error("Invalid Full access marker: use a new scope name such as notes:full");
+    if (!isScopeName(input.full) || keys.has(input.full) || locked.has(input.full))
+      throw Error("Invalid Full access marker: use a new scope name such as notes:full");
     full = input.full;
   }
   const rawAliases = input.aliases ?? {};
@@ -136,7 +140,8 @@ export function validateResourceConfig(input, permissionKeys) {
   /** @type {Record<string,string[]>} */
   const aliases = {};
   for (const [alias, members] of Object.entries(rawAliases)) {
-    if (!isScopeName(alias) || keys.has(alias) || alias === full) throw Error("Invalid alias " + alias + ": use a name that is not a permission or the Full access marker");
+    if (!isScopeName(alias) || keys.has(alias) || locked.has(alias) || alias === full)
+      throw Error("Invalid alias " + alias + ": use a name that is not a permission or the Full access marker");
     if (!Array.isArray(members) || !members.length || members.length > MAX_ENTRIES || !unique(members)) throw Error("Invalid alias " + alias);
     for (const m of members) {
       if (!keys.has(m)) throw Error("Unknown scope " + m + " in alias " + alias);
@@ -149,23 +154,24 @@ export function validateResourceConfig(input, permissionKeys) {
 
 /**
  * The live catalog: every current, non-reserved app permission, with stored metadata where present.
- * @param {{ full?: string|null, aliases?: Record<string,string[]>, permissions: {key:string, description?:string}[], metadata?: ScopeInfo[] }} input
+ * @param {{ full?: string|null, aliases?: Record<string,string[]>, permissions: {key:string, description?:string}[], metadata?: ScopeInfo[], sensitiveScopes?: Iterable<string> }} input
  * @returns {Catalog}
  */
-export function buildCatalog({ full = null, aliases = {}, permissions, metadata = [] }) {
+export function buildCatalog({ full = null, aliases = {}, permissions, metadata = [], sensitiveScopes = [] }) {
   const meta = new Map(metadata.map(m => [m.scope, m]));
+  const locked = new Set(sensitiveScopes);
   const entries = permissions.filter(p => isScopeName(p.key)).map(p => {
     const m = meta.get(p.key);
     return {
       scope: p.key, label: m?.label || p.key, description: m?.description || p.description || "",
       group: m?.group || "general", requires: Array.isArray(m?.requires) ? m.requires : [],
-      sensitive: m?.sensitive === true || m?.adminOnly === true, adminOnly: m?.adminOnly === true
+      sensitive: locked.has(p.key) || m?.sensitive === true || m?.adminOnly === true, adminOnly: m?.adminOnly === true
     };
   }).sort((a, b) => a.scope < b.scope ? -1 : 1);
   const byScope = new Map(entries.map(e => [e.scope, e]));
   const safe = scope => byScope.has(scope) && !byScope.get(scope)?.sensitive;
-  const aliasMap = new Map(Object.entries(aliases ?? {}).map(([a, members]) => [a, (members ?? []).filter(safe)]));
-  return { full: typeof full === "string" && full ? full : null, aliases: aliasMap, entries, byScope };
+  const aliasMap = new Map(Object.entries(aliases ?? {}).filter(([a]) => !locked.has(a)).map(([a, members]) => [a, (members ?? []).filter(safe)]));
+  return { full: typeof full === "string" && full && !locked.has(full) ? full : null, aliases: aliasMap, entries, byScope };
 }
 
 /** Adds implied scopes transitively; sensitive scopes are never implied. @param {Catalog} catalog @param {Iterable<string>} scopes */
@@ -335,4 +341,33 @@ export function parseRegistration(body, knownScopes) {
     if (parts.length) out.scope = parts.join(" ");
   }
   return out;
+}
+
+/**
+ * Where an MCP server lives and what it must serve, for Identity Studio. An application's MCP
+ * server is at `<application root>/mcp`; Nathan is its authorization server and is not in the
+ * request path. The protected-resource metadata URL is the one the SDK serves (src/sdk/mcp.mjs).
+ * @param {string} identifier the exact endpoint URL (the MCP resource) @param {string} issuerOrigin Nathan's origin
+ */
+export function mcpServerAddress(identifier, issuerOrigin) {
+  const url = new URL(identifier);
+  const path = url.pathname.replace(/\/$/, "");
+  const conventional = path === "/mcp" || path.endsWith("/mcp");
+  const wellKnown = url.origin + "/.well-known/oauth-protected-resource";
+  return {
+    endpoint: identifier,
+    origin: url.origin,
+    /** The endpoint without its trailing `/mcp`; the origin when the endpoint is somewhere else. */
+    applicationRoot: conventional ? url.origin + path.slice(0, -"/mcp".length) : url.origin,
+    /** Whether the endpoint is `<application root>/mcp`. */
+    conventional,
+    protectedResourceMetadataUrl: wellKnown + path,
+    /** Every URL the application answers the metadata on (RFC 9728: the path-specific one and the root one). */
+    protectedResourceMetadataUrls: path ? [wellKnown + path, wellKnown] : [wellKnown],
+    protectedResourceMetadata: { resource: identifier, authorization_servers: [issuerOrigin + "/mcp-oauth"] },
+    authorizationServer: issuerOrigin + "/mcp-oauth",
+    authorizationServerMetadataUrl: issuerOrigin + "/.well-known/oauth-authorization-server/mcp-oauth",
+    tokenIssuer: issuerOrigin + "/api/auth",
+    jwksUri: issuerOrigin + "/api/auth/jwks"
+  };
 }

@@ -1,22 +1,28 @@
 import type { AuthEnv } from "./env";
+import { APPROVAL_PATH } from "./client-approval";
 import { hasManagementIngress } from "./management-ingress";
 import { isMcpOAuthPath } from "./mcp-oauth";
+import { ADMIN_MCP_PATH, MCP_METADATA_PATH, MCP_PATH, siteMcpEnabled } from "./mcp-endpoints";
+import { handleSiteMcp, type SiteMcpSession } from "./site-mcp";
 import { handleNathanRequest, resumeNathanSignIn, runNathanMaintenance, NathanService as StandaloneService } from "./worker";
 
 export { getAppPrincipal, NathanVerifier, NathanScimDirectory, NathanFleetEnrollment } from "./worker";
 export type { AppPrincipal } from "./worker";
 export type { AuthEnv } from "./env";
+export type { SiteMcpSession } from "./site-mcp";
 
 const namespaces = [
   "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/apps/v1/entitlements", "/apps/v1/tenants", "/mcp-oauth", "/__nathan/ui"
 ];
 const exactPaths = new Set([
-  "/consent", "/mcp", "/mcp/handoff", "/oauth/agent-callback", "/__nathan/healthz", "/.well-known/oauth-authorization-server/api/auth",
-  "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"
+  "/consent", MCP_PATH, ADMIN_MCP_PATH, MCP_PATH + "/server-card", ADMIN_MCP_PATH + "/server-card",
+  "/mcp/handoff", "/oauth/agent-callback", "/__nathan/healthz", "/.well-known/oauth-authorization-server/api/auth",
+  MCP_METADATA_PATH, MCP_METADATA_PATH + MCP_PATH, MCP_METADATA_PATH + ADMIN_MCP_PATH
 ]);
 
 function ownsPath(path: string): boolean {
-  return exactPaths.has(path) || isMcpOAuthPath(path) || namespaces.some(prefix => path === prefix || path.startsWith(prefix + "/"));
+  return exactPaths.has(path) || isMcpOAuthPath(path) || path.startsWith(APPROVAL_PATH) ||
+    namespaces.some(prefix => path === prefix || path.startsWith(prefix + "/"));
 }
 
 // Older standalone installations can omit these flags for legacy bootstrap. A new
@@ -41,10 +47,18 @@ export default {
 };
 
 type AppWorker<E, Q, Cf, Props> = ExportedHandler<E, Q, Cf, Props> & Required<Pick<ExportedHandler<E, Q, Cf, Props>, "fetch">>;
+type MountOptions<E, Q, Cf, Props> = {
+  siteMcp?: {
+    applicationId: string;
+    scopes?: readonly string[];
+    fetch(request: Parameters<AppWorker<E, Q, Cf, Props>["fetch"]>[0], env: E, ctx: ExecutionContext<Props>,
+      session: SiteMcpSession): Response | Promise<Response>;
+  };
+};
 
 /** Mount Nathan on its protocol and UI routes. The host owns other routes and its Worker events. */
 export function withNathan<E extends AuthEnv, Q = unknown, Cf = unknown, Props = unknown>(
-  app: AppWorker<E, Q, Cf, Props>
+  app: AppWorker<E, Q, Cf, Props>, options: MountOptions<E, Q, Cf, Props> = {}
 ): AppWorker<E, Q, Cf, Props> {
   return {
     ...app,
@@ -54,6 +68,12 @@ export function withNathan<E extends AuthEnv, Q = unknown, Cf = unknown, Props =
       // Only the public issuer can dispatch to the embedded app in shared Access mode.
       const sharedPublic = shared && origin === env.NATHAN_ISSUER &&
         env.NATHAN_APP_ID === undefined && env.NATHAN_APP_ORIGIN === undefined;
+      if (options.siteMcp && siteMcpEnabled(env) && (sharedPublic || !hasManagementIngress(env)) &&
+          [MCP_PATH, MCP_METADATA_PATH, MCP_METADATA_PATH + MCP_PATH].includes(pathname)) {
+        const site = options.siteMcp;
+        return handleSiteMcp(request, mountedEnv(env), site.applicationId, site.scopes,
+          session => site.fetch(request, env, ctx, session));
+      }
       if (ownsPath(pathname) || (shared && !sharedPublic)) {
         return handleNathanRequest(request, mountedEnv(env), ctx);
       }
