@@ -1,3 +1,4 @@
+import { observeNathanRequest } from "./dataflare";
 import { serveUiAsset } from "../ui/assets.ts";
 import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
@@ -772,7 +773,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
 }
 
 export default {
-  fetch: handleNathanRequest,
+  fetch: (request: Request, env: AuthEnv, ctx: ExecutionContext) => observeNathanRequest(request, env, ctx, handleNathanRequest),
   scheduled: runNathanMaintenance
 };
 

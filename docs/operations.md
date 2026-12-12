@@ -56,3 +56,23 @@ Use version-pinned Better Auth packages, plugin versions and lockfile. Before up
 - Third-party email delivery and outage behavior.
 - Periodic drift detection of DNS, Workers routes, client redirects and MFA policies.
 - Security update policy and signing-key rollovers supported by Better Auth.
+
+## Dataflare issuer telemetry
+
+The managed gmacko issuers can export request counts, HTTP 5xx outcomes and latency
+to Observe. The production project is `nathan`, and the staging project is
+`nathan-staging`. Create or verify those projects at `https://observe.gmac.io`.
+Set `NATHAN_DATAFLARE_SERVER_KEY` as a Worker secret through the stage's deployment
+secret store. Use the Observe server ingest key. Requests are sent only when both
+the project and key are present.
+
+The exporter sends a fixed route group, HTTP status, timestamps and random span
+identifiers. It omits request URLs, headers, bodies, response contents, account
+identifiers and exceptions. The credential pages require no client script.
+Delivery runs in the background and has a short timeout.
+
+Verify on staging before enabling the production secret. Request `/healthz` and
+OIDC discovery, then check the project's OTLP endpoint metrics in Dataflare.
+Confirm the `health` and `auth` groups receive traffic and inspect a stored span
+for the expected attributes. Remove the stage's export secret and redeploy to
+pause export.
