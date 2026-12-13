@@ -22,6 +22,7 @@
 import type { AuthEnv } from "./env";
 import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
+import { adminAssurance } from "./bootstrap";
 import { createDirectoryClient, DIRECTORY_SCOPE } from "./directory";
 import { applyTokenOperation } from "./tokens";
 import { markStudioEnableReason } from "./client-approval";
@@ -379,6 +380,9 @@ export async function pickupHandoff(request: Request, env: AuthEnv) {
 
 /** Directory credentials have a fixed scope and resource. They are never ordinary API clients. */
 export async function createSealedDirectoryClient(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  // Directory readers cover the entire issuer, even when ordinary admin step-up is optional.
+  if (!principal.sessionId || !(await adminAssurance(env, principal.actor, principal.sessionId, true)).ok)
+    throw Error("Recent administrator verification required");
   const name = typeof args.name === "string" ? args.name.trim() : "";
   if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name) || args.confirm !== "CONFIRM DIRECTORY CLIENT " + name)
     throw Error("Invalid directory client name or confirmation");
