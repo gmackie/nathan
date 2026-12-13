@@ -44,8 +44,8 @@ before(async () => {
 });
 
 let rpcId = 0;
-async function mcp(method, params = {}, bearer = token) {
-  const response = await worker.fetch(ORIGIN + "/mcp", {
+async function mcp(method, params = {}, bearer = token, target = worker) {
+  const response = await target.fetch(ORIGIN + "/mcp", {
     method: "POST",
     headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION,
       "Mcp-Method": method, ...(method === "tools/call" ? { "Mcp-Name": params.name } : {}) },
@@ -288,6 +288,40 @@ test("an administrator token whose session has no recent step-up gets no MCP acc
   assert.equal(response.status, 401);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_mcp_client_registrations WHERE registration_key='other/staging'").first()).n, 0);
 });
+
+for (const bootstrap of ["true", "false"]) {
+  test("directory provisioning needs recent verification even when optional, bootstrap=" + bootstrap, async t => {
+    const local = await authWorker(HOST, {
+      NATHAN_MCP_WRITE_ENABLED: "true", BETTER_AUTH_SECRET: SECRET,
+      NATHAN_ADMIN_STEPUP_REQUIRED: "false", NATHAN_BOOTSTRAP_REQUIRED: bootstrap
+    });
+    t.after(() => local.dispose());
+    const store = await local.getD1Database("DB");
+    const target = { fetch: (url, init) => local.dispatchFetch(url, init) };
+    const session = await enrollAdmin(store, SECRET);
+    const created = await studioPost(target, ORIGIN, "/studio/api/clients",
+      { name: "Agent", kind: "mcp", publicClient: true, redirectUri: AGENT_REDIRECT }, session.cookie);
+    assert.equal(created.status, 200);
+    const clientId = (await created.json()).client_id;
+    await store.prepare('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?').bind(clientId).run();
+    const bearer = await nathanUserToken(target, { issuer: ISSUER, cookie: session.cookie, clientId,
+      redirectUri: AGENT_REDIRECT, scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
+    await store.prepare("DELETE FROM nathan_admin_assurance WHERE session_id=?").bind(session.id).run();
+    const { sealTo } = await makeKey({ keyDir });
+    const name = "Atlas directory fixture";
+    const invoke = () => mcp("tools/call", { name: "nathan_directory_client_create",
+      arguments: { name, sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name } }, bearer, target);
+    const refused = await invoke();
+    assert.equal(refused.body.result.isError, true);
+    for (const query of [
+      "SELECT COUNT(*) AS n FROM nathan_client_registrations WHERE registration_id='directory:Atlas directory fixture'",
+      "SELECT COUNT(*) AS n FROM oauthClient WHERE name='Atlas directory fixture'",
+      "SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs"
+    ]) assert.equal((await store.prepare(query).first()).n, 0);
+    await store.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'admin-1','passkey')").bind(session.id).run();
+    assert.ok(!(await invoke()).body.result.isError);
+  });
+}
 
 test("admin MCP delivers one issuer-bound directory reader and refuses replay or broader scopes", async () => {
   const tool = "nathan_directory_client_create";
