@@ -46,7 +46,7 @@ test("tool catalog: reads are read-only, writes need an exact confirmation and v
     assert.equal(isWriteTool(name), false);
   }
   for (const name of ["nathan_app_register", "nathan_app_rbac_sync", "nathan_role_grant", "nathan_role_revoke",
-    "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled", "nathan_token_audience_register", "nathan_machine_client_create"]) {
+    "nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled", "nathan_token_audience_register", "nathan_machine_client_create", "nathan_directory_client_create"]) {
     const tool = WRITE_TOOLS.find(t => t.name === name);
     assert.ok(tool && isWriteTool(name), name);
     assert.ok(tool.inputSchema.required.includes("confirm"), name);
@@ -60,6 +60,7 @@ test("tool catalog: reads are read-only, writes need an exact confirmation and v
     "CONFIRM GRANT mailroom/owner ops");
   assert.equal(requiredConfirm("nathan_role_revoke", { grantId: "g1" }), "CONFIRM REVOKE GRANT g1");
   assert.equal(requiredConfirm("nathan_token_audience_register", { identifier: RESOURCE, app: "mailroom" }), "CONFIRM REGISTER AUDIENCE " + RESOURCE + " FOR mailroom");
+  assert.equal(requiredConfirm("nathan_directory_client_create", { name: " Atlas staging " }), "CONFIRM DIRECTORY CLIENT Atlas staging");
   assert.equal(requiredConfirm("nathan_machine_client_create", { name: " Codes reader ", audience: RESOURCE }), "CONFIRM MACHINE CLIENT Codes reader FOR " + RESOURCE);
   assert.equal(WRITE_TOOLS.find(t => t.name === "nathan_app_rbac_sync").inputSchema.properties.confirmAnySignedIn, undefined);
   assert.equal(requiredConfirm("nathan_mcp_resource_register", { identifier: RESOURCE }), "CONFIRM REGISTER MCP " + RESOURCE);
