@@ -35,6 +35,7 @@ async function nathan(vars) {
   const next = new URL(hop.headers.get("Location") ?? "", ORIGIN);
   if (hop.status === 302 && next.pathname === "/api/auth/oauth2/authorize") hop = await fetchIt(next.href, { headers: { Cookie: admin.cookie } });
   const consent = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
+  await (await fetchIt(consent.href, { headers: { Cookie: admin.cookie } })).text();
   const accepted = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: admin.cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(consent.search) }) });

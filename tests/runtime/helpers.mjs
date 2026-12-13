@@ -196,6 +196,7 @@ export async function nathanUserToken(fetcher, { issuer, cookie, clientId, redir
   }
   if (location && new URL(location, origin).pathname === "/consent") {
     const { signedOAuthQuery } = await import("../../src/auth/oauth-query.mjs");
+    await (await fetcher.fetch(new URL(location, origin).href, { headers: { Cookie: cookie } })).text();
     const accepted = await fetcher.fetch(issuer + "/oauth2/consent", { method: "POST", redirect: "manual",
       headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(new URL(location, origin).search) }) });

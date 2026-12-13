@@ -46,6 +46,7 @@ async function signInAndConsent(flow, cookie = admin.cookie) {
   const location = new URL(first.headers.get("Location") ?? (await first.json()).url, ORIGIN);
   assert.equal(location.origin + location.pathname, ORIGIN + "/consent", "nathan-mcp never skips consent");
   assert.equal(location.searchParams.get("client_id"), "nathan-mcp");
+  await (await fetchIt(location.href, { headers: { Cookie: cookie } })).text();
   const response = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(location.search) }) });
@@ -230,4 +231,40 @@ test("a stale administrator can verify on the signed grant and return to the ori
   assert.equal(denial.searchParams.get("error"), "access_denied");
   assert.equal(denial.searchParams.get("state"), flow.state);
   assert.equal(denial.searchParams.has("code"), false);
+});
+
+test("a second eligible administrator cannot take over another account's signed consent on reload or Allow", async () => {
+  const { passkeySignIn, softwarePasskey } = await import("./passkey-authenticator.mjs");
+  const key = softwarePasskey();
+  const run = (sql, ...params) => db.prepare(sql).bind(...params).run();
+  await run("INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt,role) VALUES ('peer','Peer','peer@example.test',1,datetime('now'),datetime('now'),'admin')");
+  await run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('peer','peer@example.test','admin-1')");
+  await run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk-peer',?,'peer',?,0,'singleDevice',0)", key.publicKey, key.credentialId);
+  await run("INSERT INTO twoFactor(id,secret,backupCodes,userId,verified) VALUES ('tf-peer','x','x','peer',1)");
+  const stale = await insertSession(db, SECRET, "admin-1");
+  const start = async cookie => {
+    const response = await authorizeHop(authorizeUrl({ redirectUri: "http://127.0.0.1:43219/callback" }).url, cookie);
+    const location = new URL(response.headers.get("Location") ?? (await response.json()).url, ORIGIN);
+    assert.equal(location.pathname, "/consent");
+    return {
+      view: session => fetchIt(location.href, { headers: { Cookie: session.cookie } }),
+      submit: (session, accept = true) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+        headers: { Cookie: session.cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(location.search) }) })
+    };
+  };
+  const grant = await start(stale.cookie);
+  assert.match(await (await grant.view(stale)).text(), /data-passkey-step-up/);
+  const peer = await passkeySignIn(mf, ORIGIN, key, "peer");
+  assert.equal((await grant.submit(peer)).status, 403);
+  assert.equal((await grant.view(peer)).status, 403);
+  assert.equal((await grant.submit(peer)).status, 403);
+  assert.match(await (await grant.view(admin)).text(), /data-consent="allow"/);
+  assert.equal((await grant.submit(peer)).status, 403, "stale tab after another account signed in");
+  const denied = await grant.submit(stale, false);
+  assert.equal(new URL((await denied.json()).url).searchParams.get("error"), "access_denied");
+  const own = await start(peer.cookie);
+  assert.equal((await own.submit(peer)).status, 403, "Allow cannot create a first-view binding");
+  assert.match(await (await own.view(peer)).text(), /data-consent="allow"/);
+  assert.equal((await own.submit(peer)).status, 200);
 });

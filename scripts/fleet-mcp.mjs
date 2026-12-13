@@ -14,14 +14,18 @@ let active,
   state = { phase: "idle" };
 const reply = (value, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(value) }], isError });
 const stop = (error) => (error instanceof FleetStop ? error.message : "check_configuration_or_reauthorize");
-const confirmation = (action, { plan }) =>
+const confirmation = (action, { plan, forgeServer, forgeAppId }) =>
   "CONFIRM " +
   (action === "prepare" ? "SAME OWNER AND PREPARE " : "DEPLOYED AND ACTIVATE ") +
   plan.app +
   "/" +
   plan.stage +
   " " +
-  plan.hostname;
+  plan.hostname +
+  " " +
+  forgeServer +
+  " " +
+  forgeAppId;
 
 server.registerTool(
   "fleet_plan",

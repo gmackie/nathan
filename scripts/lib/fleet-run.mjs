@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
-import { isAbsolute } from "node:path";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { parse } from "yaml";
 import { CloudflareClient } from "./cloudflare.mjs";
 import {
   childPlan,
@@ -40,6 +43,13 @@ export function configuration(env) {
     accountId: env.CLOUDFLARE_ACCOUNT_ID
   });
   const cwd = env.NATHAN_FLEET_APP_DIR;
+  const forgeServer = env.NATHAN_FLEET_FORGE_SERVER ?? "https://forgegraf.com";
+  const forgeAppId = env.NATHAN_FLEET_FORGE_APP_ID;
+  check(
+    forgeServer.startsWith("https://") && URL.parse(forgeServer)?.origin === forgeServer &&
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(forgeAppId ?? ""),
+    "forge_destination_required"
+  );
   const ownerEmail = env.NATHAN_FLEET_OWNER_EMAIL?.trim().toLowerCase();
   check(
     plan.accountId &&
@@ -55,6 +65,8 @@ export function configuration(env) {
   return {
     plan,
     cwd,
+    forgeServer,
+    forgeAppId,
     ownerEmail,
     redirectUri,
     provision: env.NATHAN_FLEET_PROVISION === "true",
@@ -63,17 +75,37 @@ export function configuration(env) {
   };
 }
 
-export function applicationDestination({ cwd, plan }, execute = run, signal) {
+export function applicationDestination({ cwd, plan, forgeServer, forgeAppId }, execute = run, signal) {
+  // Never run secret commands in a mutable checkout. Only a minimal, private
+  // project file and the operator's explicit server select the CLI destination.
+  const verified = async (args, options) => {
+    const project = parse(await readFile(join(cwd, ".forgegraph.yaml"), "utf8"), { maxAliasCount: 0 });
+    check(project?.app === plan.app && project.server === forgeServer, "forge_project_mismatch");
+    const dir = await mkdtemp(join(tmpdir(), "nathan-forge-"));
+    try {
+      await writeFile(join(dir, ".forgegraph.yaml"), JSON.stringify({ app: plan.app, server: forgeServer }), {
+        mode: 0o600, flag: "wx"
+      });
+      const command = (args, opts) => execute("forge", [...args, "--server", forgeServer], { ...opts, cwd: dir });
+      const app = JSON.parse(await command(["app", "show", plan.app, "--json"], { capture: true }));
+      check(app.slug === plan.app && app.id === forgeAppId, "forge_project_mismatch");
+      signal?.throwIfAborted();
+      if (args) return await command(args, options);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
   const keys = ["NATHAN_ISSUER", "NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"];
   const inventory = async () => {
     const rows = JSON.parse(
-      await execute("forge", ["secret", "list", "--stage", plan.stage, "--json"], { cwd, capture: true })
+      await verified(["secret", "list", "--stage", plan.stage, "--json"], { capture: true })
     );
     check(Array.isArray(rows) && rows.every((row) => typeof row.key === "string"), "secret_inventory_unavailable");
     return new Set(rows.map((row) => row.key));
   };
   return {
-    id: [cwd, plan.stage],
+    id: [forgeServer, forgeAppId, plan.app, plan.stage, cwd],
+    validate: () => verified(),
     async preflight(data) {
       const names = await inventory();
       check(
@@ -96,7 +128,7 @@ export function applicationDestination({ cwd, plan }, execute = run, signal) {
         if (names.has(key)) continue;
         check(typeof value === "string" && value.length && !/[\r\n]/.test(value), "invalid_credential");
         signal?.throwIfAborted();
-        await execute("forge", ["secret", "set", key, "--stage", plan.stage, "--stdin"], { cwd, input: value });
+        await verified(["secret", "set", key, "--stage", plan.stage, "--stdin"], { input: value });
         data.installed.push(key);
         await save();
       }
@@ -128,6 +160,8 @@ export async function runFleet(
     report(phase);
   };
   step("inventory");
+  const destination = applicationDestination(config, execute, signal);
+  await destination.validate();
   let manifest = await manifestFor(plan);
   const inspect = async () => {
     const snapshot = await readInventory(api, plan, manifest);
@@ -146,11 +180,12 @@ export async function runFleet(
     [ownerEmail]
   );
   check(parentOwner?.id, "parent_owner_mismatch");
-  const destination = applicationDestination(config, execute, signal);
   const appSpec = { issuer, app, stage, name: instanceName, redirectUri };
   if (action === "plan")
     return {
       phase: "planned",
+      forgeServer: config.forgeServer,
+      forgeAppId: config.forgeAppId,
       child: state.attached ? "attached" : "provisioning_required",
       issuer,
       parentIssuer,
@@ -274,11 +309,8 @@ export async function runFleet(
       : async (digest) => {
           await owned();
           signal.throwIfAborted();
-          await db(
-            "INSERT OR REPLACE INTO nathan_fleet_owner_start(id,digest,issuer,parent,parent_subject,owner,seed,expires_at) " +
-              "VALUES('primary',?,?,?,?,?,?,unixepoch()+600)",
-            [digest, issuer, parentIssuer, parentOwner.id, ownerEmail, seed]
-          );
+          await api.batchDatabase(manifest.databaseId,
+            armOwnerStart({ digest, issuer, parentIssuer, subject: parentOwner.id, ownerEmail, seed }));
           armed = digest;
         };
   let admin;
@@ -326,14 +358,44 @@ export async function runFleet(
   } finally {
     await admin?.close().catch(() => {});
     if (armed) {
-      await db("DELETE FROM nathan_fleet_owner_start WHERE digest=?", [armed]);
-      // Expire an uncompleted grant on denial, timeout or cancellation. Never change another run.
-      await db(
-        "UPDATE nathan_enrollment_codes SET used_at=NULL,session_id=NULL WHERE issued_by='fleet-owner' AND code_digest=?",
-        [armed]
-      );
+      await api.batchDatabase(manifest.databaseId, cancelOwnerStart(armed, issuer, seed));
     }
   }
+}
+
+// Each change and its conditional audit run in the same D1 batch. Migration
+// 0063 audits insertion, and 0041 removes the grant when the first factor lands.
+function auditChange(seed, issuer, action, outcome) {
+  return {
+    sql: "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+      "SELECT lower(hex(randomblob(16))),?,?,?,? WHERE changes()=1",
+    params: [seed, action, issuer, outcome]
+  };
+}
+
+export function armOwnerStart({ digest, issuer, parentIssuer, subject, ownerEmail, seed }) {
+  return [
+    { sql: "DELETE FROM nathan_fleet_owner_start WHERE id='primary' AND issuer=? AND seed=?", params: [issuer, seed] },
+    auditChange(seed, issuer, "fleet_owner_start", "superseded"),
+    {
+      sql: "INSERT INTO nathan_fleet_owner_start(id,digest,issuer,parent,parent_subject,owner,seed,expires_at) " +
+        "VALUES('primary',?,?,?,?,?,?,unixepoch()+600)",
+      params: [digest, issuer, parentIssuer, subject, ownerEmail, seed]
+    }
+  ];
+}
+
+export function cancelOwnerStart(digest, issuer, seed) {
+  return [
+    { sql: "DELETE FROM nathan_fleet_owner_start WHERE digest=? AND issuer=? AND seed=?", params: [digest, issuer, seed] },
+    auditChange(seed, issuer, "fleet_owner_start", "disarmed"),
+    {
+      sql: "UPDATE nathan_enrollment_codes SET used_at=NULL,session_id=NULL " +
+        "WHERE issued_by='fleet-owner' AND code_digest=? AND used_at IS NOT NULL",
+      params: [digest]
+    },
+    auditChange(seed, issuer, "fleet_owner_claim", "revoked")
+  ];
 }
 
 // This observes a recent authorization-code exchange by the pinned app and owner.
