@@ -44,6 +44,7 @@ async function ownerConsents(authorizationUrl, clientId) {
   const consent = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
   assert.equal(consent.origin + consent.pathname, ORIGIN + "/consent", "the consent screen is never skipped");
   assert.equal(consent.searchParams.get("client_id"), clientId);
+  await (await fetchIt(consent.href, { headers: { Cookie: admin.cookie } })).text();
   const accepted = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: admin.cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(consent.search) }) });

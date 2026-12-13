@@ -1,3 +1,4 @@
+import { sha256 } from "./client-approval";
 import { isAdminPrincipal, isBootstrapOwner } from "./admin-service";
 import { adminAssurance, bootstrapStatus } from "./bootstrap";
 import { allowsAdminTotp, type AuthEnv } from "./env";
@@ -51,4 +52,21 @@ export async function consentCheck(env: AuthEnv, context: Session | null, scopes
   const status = await bootstrapStatus(env, user.id);
   return { passkey: Boolean(status.passkeys), totp: !groupWrite && allowsAdminTotp(env) &&
     status.requirements.stepUp === "passkey-or-totp" && status.totpVerified === true };
+}
+
+// Only call after Better Auth verifies the signed query, including its expiry.
+// A passkey sign-in rotates the session. Keep the first viewer's immutable user
+// ID across reloads, and never let an Allow POST establish or replace a binding.
+export async function consentSubject(env: AuthEnv, query: URLSearchParams, userId: string, firstView = false) {
+  const id = "nathan-consent:" + await sha256(JSON.stringify([env.NATHAN_ISSUER, query.get("sig")]));
+  const expires = new Date(Number(query.get("exp")) * 1000).toISOString();
+  if (firstView) {
+    await env.DB.prepare(
+      `INSERT INTO verification(id,identifier,value,expiresAt,createdAt,updatedAt)
+       VALUES(?1,?1,?2,?3,datetime('now'),datetime('now')) ON CONFLICT(id) DO NOTHING`
+    ).bind(id, userId, expires).run();
+  }
+  return Boolean(await env.DB.prepare(
+    "SELECT 1 FROM verification WHERE id=?1 AND identifier=?1 AND value=?2 AND expiresAt=?3 AND unixepoch(expiresAt)>unixepoch()"
+  ).bind(id, userId, expires).first());
 }

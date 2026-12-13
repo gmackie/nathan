@@ -1,10 +1,10 @@
-import { consentCheck, consentScopes } from "./consent-assurance";
+import { consentCheck, consentScopes, consentSubject } from "./consent-assurance";
 import { betterAuth } from "better-auth";
 import { passkeyRpName, instanceName } from "./passkey-config.mjs";
 import {APIError, createAuthMiddleware, getOAuthState, getSessionFromCtx} from "better-auth/api";
 import { admin, jwt, organization } from "better-auth/plugins";
 import { passkey } from "@better-auth/passkey";
-import { oauthProvider } from "@better-auth/oauth-provider";
+import { oauthProvider, verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { sso } from "@better-auth/sso";
 import { sendAuthEmail } from "./email";
 import { allowsAdminTotp, browserOrigin, managementEmail, mayUseAdminSurface, ownerInvitation, type AuthEnv } from "./env";
@@ -133,8 +133,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           const query = typeof ctx.body.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
           const params = new URLSearchParams(query);
           const scopes = consentScopes(params.get("scope") ?? "", params.getAll("resource"));
-          if ((scopes.admin || scopes.group) && await consentCheck(env, await getSessionFromCtx(ctx), scopes))
-            throw new APIError("FORBIDDEN", { code: "CONSENT_VERIFICATION_REQUIRED", message: "Verify your account before allowing access." });
+          if (scopes.admin || scopes.group) {
+            const current = await getSessionFromCtx(ctx);
+            if (!current || !query || !await verifyOAuthQueryParams(query, ctx.context.secret) ||
+                !await consentSubject(env, params, current.user.id) || await consentCheck(env, current, scopes))
+              throw new APIError("FORBIDDEN", { code: "CONSENT_VERIFICATION_REQUIRED", message: "Verify your account before allowing access." });
+          }
         }
         // NATH-71: a grant ends 90 days after consent, checked before any replay can be answered.
         await guardRefreshGrantAge(env, ctx);

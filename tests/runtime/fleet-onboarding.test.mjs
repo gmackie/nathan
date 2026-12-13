@@ -2,7 +2,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { recentExchange } from "../../scripts/lib/fleet-run.mjs";
+import { armOwnerStart, cancelOwnerStart, recentExchange } from "../../scripts/lib/fleet-run.mjs";
 import { prepareClient } from "../../scripts/lib/fleet-client.mjs";
 import assert from "node:assert/strict";
 import { betterAuth } from "better-auth";
@@ -66,6 +66,7 @@ async function parentFixture(t, keyDir) {
   const consent = async (url) => {
     const page = await target(await route(url, { headers: { Cookie: cookie } }), base);
     assert.equal(page.pathname, "/consent");
+    await (await route(page, { headers: { Cookie: cookie } })).text();
     const accepted = await studioPost(
       { fetch: route },
       base,
@@ -222,15 +223,24 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
   };
   const post = (path, body, session = cookie) => studioPost({ fetch: route }, origin, path, body, session);
   let armed;
+  const batch = (statements) => db.batch(statements.map(({ sql, params }) => db.prepare(sql).bind(...params)));
   const arm = (digest) => {
     armed = digest;
-    return run(
-      "INSERT INTO nathan_fleet_owner_start(id,digest,issuer,parent,parent_subject,owner,seed,expires_at) VALUES('primary',?,?,?,'parent-sub','admin@example.test','cli:test',unixepoch()+600)",
-      digest,
-      issuer,
-      parent
-    );
+    return batch(armOwnerStart({ digest, issuer, parentIssuer: parent, subject: "parent-sub",
+      ownerEmail: "admin@example.test", seed: "cli:test" }));
   };
+  const cancel = (digest) => batch(cancelOwnerStart(digest, issuer, "cli:test"));
+  const outcomes = async () => (await db.prepare(
+    "SELECT outcome FROM nathan_security_audit WHERE action IN ('fleet_owner_start','fleet_owner_claim') AND actor='cli:test' ORDER BY rowid"
+  ).all()).results.map(row => row.outcome);
+  const old = "a".repeat(64), replacement = "b".repeat(64);
+  await arm(old);
+  await arm(replacement);
+  await cancel(old);
+  assert.deepEqual(await outcomes(), ["armed", "superseded", "armed"]);
+  await cancel(replacement);
+  await cancel(replacement);
+  assert.deepEqual(await outcomes(), ["armed", "superseded", "armed", "disarmed"]);
   const open = async (url) => {
     const hop = await fetch(url, { redirect: "manual" });
     let authorization = hop.headers.get("Location");
@@ -293,7 +303,10 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       assert.equal((await claim()).status, 403);
       assert.ok((await page()).includes('data-owner-action="register"'));
       // A cancelled run leaves no usable grant. Re-arm as the same operator.
-      await run("UPDATE nathan_enrollment_codes SET used_at=NULL,session_id=NULL WHERE code_digest=?", armed);
+      await cancel(old);
+      await cancel(armed);
+      await cancel(armed);
+      assert.deepEqual((await outcomes()).slice(4), ["armed", "revoked"]);
       assert.equal((await passkeyRegister(mf, origin, key, cookie)).options.status, 403);
       await arm(armed);
       assert.equal((await claim()).status, 200);
@@ -304,6 +317,8 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       assert.equal((await passkeyRegister(mf, origin, key, other.cookie)).options.status, 403);
       const registered = await passkeyRegister(mf, origin, key, cookie);
       assert.equal(registered.verify?.status, 200);
+      await cancel(armed);
+      assert.deepEqual((await outcomes()).slice(4), ["armed", "revoked", "armed"], "consumed grants are not revoked");
       assert.equal((await post("/security/api/bootstrap/complete", {})).status, 200);
       assert.equal((await decision()).status, 403);
       assert.ok((await page()).includes("data-passkey-step-up"));
@@ -414,6 +429,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
               }
               assert.equal(page.pathname, "/consent");
               assert.ok(page.searchParams.get("client_id") === publicClient.clientId);
+              await (await route(page, { headers: { Cookie: cookie } })).text();
               const result = await post("/api/auth/oauth2/consent", {
                 accept: true,
                 oauth_query: page.search.slice(1)

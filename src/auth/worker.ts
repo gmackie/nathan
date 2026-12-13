@@ -7,7 +7,7 @@ import { handlePublishedPeopleApi } from "./people/published-api";
 import { peoplePage } from "../ui/pages/people/PeoplePage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { consentCheck, consentScopes } from "./consent-assurance";
+import { consentCheck, consentScopes, consentSubject } from "./consent-assurance";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
 import { beginEmailSignIn as beginSingleAppSignIn, clientIp, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
@@ -215,6 +215,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const scopes = consentScopes(scope, url.searchParams.getAll("resource"));
     const current = verified && (scopes.admin || scopes.group)
       ? await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers })) : null;
+    if (current && !await consentSubject(env, url.searchParams, current.user.id, true))
+      return reject(403, "Account changed. Restart authorization with the original account.");
     const check = verified ? await consentCheck(env, current, scopes) : null;
     if (check?.owner === "claim" && (clientId !== NATHAN_MCP_CLIENT_ID ||
         !parseCookie(request.headers.get("Cookie"), fleetOwnerCookie))) check.owner = "restart";
@@ -766,7 +768,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_flow_requests WHERE expires_at<=unixepoch()"),
-    env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
+    env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*' OR identifier GLOB 'nathan-consent:*') AND unixepoch(expiresAt)<=unixepoch()")
   ]);
   await pruneRbacChanges(env);
   await pruneMcp(env);

@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -13,6 +16,7 @@ const env = {
   NATHAN_FLEET_APP: "app",
   NATHAN_FLEET_STAGE: "beta",
   NATHAN_FLEET_OWNER_EMAIL: "owner@example.test",
+  NATHAN_FLEET_FORGE_APP_ID: "11111111-2222-3333-4444-555555555555",
   NATHAN_FLEET_APP_DIR: "/opt/app",
   NATHAN_FLEET_BETTER_AUTH: "1.7"
 };
@@ -43,13 +47,56 @@ test("stdio discovery works without credentials and a caller cannot opt into wri
   assert.deepEqual(await call("fleet_abort"), { stopping: false });
 });
 
-test("Forge inventory refuses existing keys and resumes only recorded writes over stdin", async () => {
-  const config = configuration(env);
+async function checkout(t, overrides = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), "fleet-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const config = configuration({ ...env, NATHAN_FLEET_APP_DIR: cwd, ...overrides });
+  await writeFile(join(cwd, ".forgegraph.yaml"), "app: app\nserver: " + config.forgeServer + "\n");
+  return config;
+}
+
+test("Forge rechecks the project and immutable app before every write and on resume", async (t) => {
+  assert.throws(() => configuration({ ...env, NATHAN_FLEET_FORGE_APP_ID: "" }), /forge_destination_required/);
+  assert.throws(() => configuration({ ...env, NATHAN_FLEET_FORGE_SERVER: "http://example.test" }), /forge_destination_required/);
+  const config = await checkout(t);
+  const file = join(config.cwd, ".forgegraph.yaml");
+  const original = await readFile(file, "utf8");
+  let id = config.forgeAppId, writes = 0, lists = 0;
+  const execute = async (_, args) => {
+    if (args[0] === "app") return JSON.stringify({ slug: "app", id });
+    if (args[1] === "list") {
+      lists++;
+      await writeFile(file, original.replace("app: app", "app: other"));
+      return "[]";
+    }
+    writes++;
+  };
+  const dest = applicationDestination(config, execute);
+  await dest.validate();
+  await assert.rejects(dest.install([["NATHAN_ISSUER", "fixture"]], {}, async () => {}), /forge_project_mismatch/);
+  assert.equal(writes, 0);
+  await assert.rejects(dest.preflight({ installed: ["NATHAN_ISSUER"] }), /forge_project_mismatch/);
+  await writeFile(file, original.replace("forgegraf.com", "other.example.test"));
+  await assert.rejects(dest.present(), /forge_project_mismatch/);
+  await writeFile(file, original);
+  id = "99999999-2222-3333-4444-555555555555";
+  await assert.rejects(dest.validate(), /forge_project_mismatch/);
+  await assert.rejects(dest.present(), /forge_project_mismatch/);
+  assert.equal(lists, 1);
+  assert.notDeepEqual(dest.id, applicationDestination({ ...config, forgeAppId: id }).id);
+  assert.notDeepEqual(dest.id, applicationDestination({ ...config, forgeServer: "https://other.example.test" }).id);
+});
+
+test("Forge inventory refuses existing keys and resumes only recorded writes over stdin", async (t) => {
+  const config = await checkout(t);
   const names = new Set(["NATHAN_CLIENT_SECRET"]);
   const writes = [];
   const destination = applicationDestination(config, async (cmd, args, { cwd, input }) => {
     assert.equal(cmd, "forge");
-    assert.equal(cwd, config.cwd);
+    assert.notEqual(cwd, config.cwd);
+    assert.deepEqual(JSON.parse(await readFile(join(cwd, ".forgegraph.yaml"), "utf8")), { app: "app", server: config.forgeServer });
+    assert.deepEqual(args.slice(-2), ["--server", config.forgeServer]);
+    if (args[0] === "app") return JSON.stringify({ id: config.forgeAppId, slug: "app" });
     assert.ok(!args.includes("fixture-value") && args.includes("beta"));
     if (args[1] === "list") return JSON.stringify([...names].map((key) => ({ key })));
     assert.equal(input, "fixture-value");
@@ -108,8 +155,8 @@ test("loopback ignores wrong state, rejects a different issuer and aborts withou
   }
 });
 
-test("an attached child resumes without re-provisioning, refuses the wrong owner, and cleans up an interrupted start", async () => {
-  const config = configuration({ ...env, NATHAN_FLEET_WRITE: "true" });
+test("an attached child resumes without re-provisioning, refuses the wrong owner, and cleans up an interrupted start", async (t) => {
+  const config = await checkout(t, { NATHAN_FLEET_WRITE: "true" });
   const { plan } = config;
   const parent = "a".repeat(36),
     child = "b".repeat(36);
@@ -148,8 +195,12 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
       writes.push(sql.split(" ")[0]);
       return [];
     },
-    batchDatabase: async (_, statements) =>
-      statements.length === 1
+    batchDatabase: async (id, statements) => {
+      if (id === child && statements[0].sql.includes("nathan_fleet_owner_start")) {
+        writes.push(...statements.map(({ sql }) => sql.split(" ")[0]));
+        return statements.map(() => []);
+      }
+      return statements.length === 1
         ? [[{}]]
         : [
             [],
@@ -169,14 +220,15 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
                 ].map((key, index) => [key, statements[0].params[index]])
               )
             ]
-          ]
+          ];
+    }
   };
   const deps = {
     api,
     manifestFor: async () => manifest,
     discovery: async () => {},
     verify: async () => {},
-    execute: async () => "[]",
+    execute: async (_, args) => args[0] === "app" ? JSON.stringify({ id: config.forgeAppId, slug: "app" }) : "[]",
     signal: new AbortController().signal,
     report() {},
     login: async (issuer, { arm }) => {
@@ -195,5 +247,5 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
   assert.deepEqual(writes, []);
   complete = false;
   await assert.rejects(runFleet(config, "prepare", deps), /cancelled/);
-  assert.deepEqual(writes, ["INSERT", "DELETE", "UPDATE"]);
+  assert.deepEqual(writes, ["DELETE", "INSERT", "INSERT", "DELETE", "INSERT", "UPDATE", "INSERT"]);
 });
