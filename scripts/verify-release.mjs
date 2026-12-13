@@ -3,10 +3,11 @@ import { readFile } from "node:fs/promises";
 import { join,resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { identityMigrationNames } from "./lib/identity-migrations.mjs";
+import { MAX_RELEASE_FILES } from "../src/installer/release-limits.mjs";
 
 const dir=resolve("installer/public/release");
 const manifest=JSON.parse(await readFile(join(dir,"manifest.json"),"utf8"));
-if(manifest.version!==1||!Array.isArray(manifest.files)||manifest.files.length<5||manifest.files.length>64)
+if(manifest.version!==1||!Array.isArray(manifest.files)||manifest.files.length<5||manifest.files.length>MAX_RELEASE_FILES)
   throw Error("Release manifest missing or invalid");
 if(!manifest.files.some(f=>f.name===manifest.worker.mainModule&&f.type==="module"))
   throw Error("Main Worker module not packaged");
