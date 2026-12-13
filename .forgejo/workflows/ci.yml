@@ -1,5 +1,5 @@
 name: Nathan CI
-# ForgeGraph runners (git.forgegraf.com). Mirrors .github/workflows/ci.yml without artifact uploads,
+# Forgejo runners (git.forgegraf.com). Mirrors .github/workflows/ci.yml without artifact uploads,
 # which Forgejo runners do not support. Keep the two in step.
 on:
   push:
@@ -91,7 +91,7 @@ jobs:
         run: npm run build:installer
 
       - name: Report CI result to ForgeGraph
-        if: always() && steps.superseded.outputs.skip != 'true'
+        if: always() && github.event_name != 'pull_request' && steps.superseded.outputs.skip != 'true'
         env:
           FG_CI_TOKEN: ${{ secrets.FORGEGRAPH_TOKEN }}
           FG_STATUS: ${{ job.status }}
