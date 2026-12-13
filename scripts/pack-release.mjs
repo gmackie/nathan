@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { join,relative,resolve,sep,extname } from "node:path";
 import { stripJsonc } from "./lib/wrangler.mjs";
 import { identityMigrationNames } from "./lib/identity-migrations.mjs";
+import { MAX_RELEASE_FILES } from "../src/installer/release-limits.mjs";
 
 const root=resolve(".");
 const out=join(root,"installer/public/release");
@@ -35,6 +36,8 @@ if(!modules.length)throw Error("Wrangler produced no Worker module");
 if(modules.some(m=>m.name.includes("..")||m.name.startsWith("/")))throw Error("Unsafe module path");
 const main=modules.find(m=>/^(index|worker)\.(js|mjs)$/.test(m.name))||modules.find(m=>m.name.endsWith(".js"));
 if(!main)throw Error("Could not identify Worker entrypoint");
+const migrations=await identityMigrationNames(join(root,"migrations"));
+if(modules.length+migrations.length>MAX_RELEASE_FILES)throw Error("Release exceeds "+MAX_RELEASE_FILES+" files");
 await rm(out,{recursive:true,force:true});
 await mkdir(join(out,"modules"),{recursive:true});
 await mkdir(join(out,"migrations"),{recursive:true});
@@ -49,7 +52,7 @@ for(const mod of modules){
   pieces.push({type:"module",path:"modules/"+mod.name,name:mod.name,sha256:digest(bytes),size:bytes.byteLength,
     contentType:extname(mod.name)===".wasm"?"application/wasm":"application/javascript+module"});
 }
-for(const name of await identityMigrationNames(join(root,"migrations"))){
+for(const name of migrations){
   const bytes=await readFile(join(root,"migrations",name));
   if(bytes.byteLength>1_000_000)throw Error("Migration too large");
   await copyFile(join(root,"migrations",name),join(out,"migrations",name));

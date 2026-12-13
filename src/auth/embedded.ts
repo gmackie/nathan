@@ -12,7 +12,7 @@ export type { AuthEnv } from "./env";
 export type { SiteMcpSession } from "./site-mcp";
 
 const namespaces = [
-  "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/mcp-oauth", "/__nathan/ui"
+  "/api/auth", "/studio", "/security", "/sign-in", "/saml/idp", "/scim/v2", "/directory", "/apps/v1/entitlements", "/apps/v1/tenants", "/mcp-oauth", "/__nathan/ui"
 ];
 const exactPaths = new Set([
   "/consent", MCP_PATH, ADMIN_MCP_PATH, MCP_PATH + "/server-card", ADMIN_MCP_PATH + "/server-card",
