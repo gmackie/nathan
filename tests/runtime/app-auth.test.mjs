@@ -30,9 +30,11 @@ async function requestMail(email, query) {
   let timer;
   try {
     const challenge = await post("/sign-in/email/request", {email, oauth_query:query});
-    assert.equal(challenge.status, 202);
+    if (challenge.status !== 202) assert.fail("Email challenge rejected: " + await challenge.text());
+    const browser = "__Host-nathan-email=" + cookiesOf(challenge)["__Host-nathan-email"].value;
+    const { flowId } = await challenge.json();
     timer = setTimeout(() => delivery.reject(Error("No email arrived after challenge acceptance")), deliveryTimeout);
-    return { challenge, mail: await delivery.promise };
+    return { browser, flowId, mail: await delivery.promise };
   } finally {
     clearTimeout(timer);
     inbox.off(email, delivery.resolve);
@@ -112,10 +114,8 @@ for (const method of ["code","link"]) test("ClassCheck " + method + " through a 
   const query = login.search.slice(1);
   assert.deepEqual(await (await post("/sign-in/context", {oauth_query:query})).json(),
     {clientName:"ClassCheck",scopes,loginHint:email,enterpriseSso:false});
-  const { challenge, mail } = await requestMail(email, query);
+  const { browser, flowId, mail } = await requestMail(email, query);
   await waitForEmailPublication(db, email);
-  const {flowId} = await challenge.json();
-  const browser = "__Host-nathan-email=" + cookiesOf(challenge)["__Host-nathan-email"].value;
   const link = new URL(mail.text.match(/https:\/\/\S+/)[0]);
   assert.equal(link.origin + link.pathname, origin + "/sign-in/email");
   const digits = mail.text.match(/\b[0-9]{6}\b/)[0];

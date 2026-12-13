@@ -201,11 +201,13 @@ test("Better Auth's admin banUser and unbanUser write user.banned and user.unban
 
 test("an expired ban lifted by Better Auth at sign-in writes user.unbanned", async () => {
   const before = (await feed("u-ban")).length;
-  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: 1 }, headers: asAdmin() });
+  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: 3600 }, headers: asAdmin() });
   assert.ok((await banOf("u-ban")).expires, "the ban has an expiry");
   assert.deepEqual((await feed("u-ban")).slice(before).map(r => r.kind), ["user.banned"]);
   assert.equal((await signIn()).status, 403, "still banned before the expiry");
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  // Advance the fixture past its expiry while leaving the ban for Better Auth to lift.
+  await db.prepare('UPDATE "user" SET "banExpires"=? WHERE "id"=?')
+    .bind(new Date(Date.now() - 60_000).toISOString(), "u-ban").run();
   const signedIn = await signIn();
   assert.equal(signedIn.status, 200, await signedIn.clone().text());
   assert.ok(cookiesOf(signedIn)["__Secure-nathan.session_token"], "the lapsed ban no longer blocks sign-in");
