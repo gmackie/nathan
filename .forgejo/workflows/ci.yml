@@ -18,7 +18,7 @@ jobs:
     # /npm-cache and other fleet cache mounts).
     runs-on: apps
     # The shared runner executes the full workerd suite serially.
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       # Push to main: skip the heavy steps (and stay green) when main already
       # has a newer commit, whose own run verifies it. PRs always run.
