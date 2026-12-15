@@ -17,13 +17,16 @@
  * - Changing an existing remote MCP server's catalog needs a second, update-specific confirmation
  *   and returns the previous catalog.
  */
+import { z } from "zod";
 import { validateApplication, audit } from "./admin-service";
 import { applyRbacOperation, rbacOverview } from "./rbac";
 import { applyMcpOperation, mcpOverview } from "./mcp-oauth";
 import { registerTokenAudience } from "./mcp-clients";
 import type { McpPrincipal } from "./mcp-clients";
-import { rbacInput, mcpInput, tokenInput } from "./studio-api/schemas";
+import { appId, rbacInput, mcpInput, tokenInput } from "./studio-api/schemas";
 import { rbacRefusalMessage } from "./studio-api/rbac";
+import { reviewMcpCatalog, type McpRequestContext } from "./mcp-management";
+import { mcpToolManifest } from "./studio-api/schemas-mcp";
 import { mcpRefusalMessage } from "./studio-api/mcp";
 import type { AuthEnv } from "./env";
 
@@ -65,6 +68,22 @@ export async function readAppAccess(env: AuthEnv, args: Record<string, any>) {
 export async function listMcpResources(env: AuthEnv) {
   const overview = await mcpOverview(env);
   return { issuer: overview.issuer, resources: overview.resources, grants: overview.grants };
+}
+
+const catalogReads = z.object({
+  app: appId, identifier: z.string().min(1).max(512), tools: mcpToolManifest, review: z.string().max(64).optional()
+});
+
+export async function syncCatalogReads(env: AuthEnv, principal: McpRequestContext, args: unknown, publish: boolean) {
+  const checked = catalogReads.safeParse(args);
+
+  if (!checked.success || (publish && !checked.data.review) ||
+      Object.values(checked.data.tools).some(tool => tool.effect !== "read" || !tool.scopes?.length ||
+        tool.enabled !== undefined || tool.provider !== undefined)) throw Error("Invalid tool catalog");
+
+  try {
+    return await reviewMcpCatalog(env, principal, checked.data, publish ? checked.data.review : undefined);
+  } catch (error) { throw Error(mcpRefusalMessage(error)); }
 }
 
 export async function registerApp(env: AuthEnv, args: Record<string, any>, actor: string) {

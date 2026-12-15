@@ -116,6 +116,27 @@ Every write checks current admin status, current session status, account role, t
 
 **Scope limitation:** Changing a client's disabled status may not revoke access tokens previously issued to it; token expiry or separate token revocation is necessary.
 
+## Publishing read tools over admin MCP
+
+Use `nathan_mcp_resources_list` to check the application, exact resource identifier and available scopes. The application and server must be enabled, with tool enforcement on. Review each tool against the upstream catalog first. Nathan checks the declared effect and permissions but cannot verify what the upstream implementation does.
+
+For example, send this input to `nathan_mcp_catalog_preview` for an example server that exposes `bob__list` and `cloudflare__get`.
+
+```json
+{
+  "app": "dashboard",
+  "identifier": "https://dashboard.example.test/mcp",
+  "tools": {
+    "bob__list": { "effect": "read", "scopes": ["mcp:call"] },
+    "cloudflare__get": { "effect": "read", "scopes": ["mcp:call"] }
+  }
+}
+```
+
+Check `additions` and `unchanged`. Each tool needs an explicit read effect and at least one current scope. Matching tools stay unchanged. Disabled tools and conflicting permissions block the request. To publish, send the same arguments to `nathan_mcp_catalog_publish` with the returned `review` and exact `confirm`. Use the same administrator session, client and MCP endpoint. The review expires after five minutes or at access token expiry, whichever comes first. Preview again after a catalog edit.
+
+Publication requires admin MCP writes. It only adds entries in Identity Studio. It leaves upstream connections, write controls, grants and existing tools untouched. Preview the same input again to verify that no additions remain.
+
 ## Switching a tool off in Identity Studio
 
 An administrator can switch any tool of this server off in Identity Studio, read or write (migration 0059). A switched-off tool is not listed by `tools/list`, refuses `tools/call` with `Tool switched off in Identity Studio` (JSON-RPC `-32602`) before any argument is read, on both wire versions, and is reported `available: false`, `switchedOff: true` in the inventory (`GET /studio/api/v1/mcp/server` and `nathan://server`). A refused call of a switched-off write tool is audited `mcp_write` with outcome `refused_switched_off`.

@@ -43,8 +43,8 @@ function setup(t, vars = {}) {
   const sessions = { admin: { session: { id: "session" }, user: { id: "admin", email: "admin@example.test", emailVerified: true, role: "admin" } },
     person: { session: { id: "person-session" }, user: { id: "person", email: "person@example.test", emailVerified: true, role: "user" } } };
   const auth = { api: { getJwks: async () => jwks, getSession: async ({ headers }) => sessions[headers.get("Cookie")] ?? null } };
-  const token = (scope = "nathan:read nathan:admin") => new SignJWT({ sub: "admin", client_id: "client", sid: "session", scope })
-    .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + "/mcp").setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
+  const token = (scope = "nathan:read nathan:admin", sid = "session", path = "/mcp") => new SignJWT({ sub: "admin", client_id: "client", sid, scope })
+    .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + path).setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
   /** The 2026-07-28 dialect. */
   const modern = async (method, params = {}) => {
     const headers = { "Content-Type": "application/json", Authorization: "Bearer " + await token(), "MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": method,
@@ -54,9 +54,9 @@ function setup(t, vars = {}) {
     return { status: response.status, body: await response.json() };
   };
   /** Standard Streamable HTTP (2025-11-25), as T3 Code and the MCP SDK speak it. */
-  const standard = async (method, params) => {
-    const response = await handleMcp(new Request(ORIGIN + "/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, ...(params ? { params } : {}) }),
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + await token(), "MCP-Protocol-Version": "2025-11-25" } }), env, auth);
+  const standard = async (method, params, scope, sid, path = "/mcp") => {
+    const response = await handleMcp(new Request(ORIGIN + path, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method, ...(params ? { params } : {}) }),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + await token(scope, sid, path), "MCP-Protocol-Version": "2025-11-25" } }), env, auth);
     return { status: response.status, body: await response.json() };
   };
   const names = async dialect => (await dialect("tools/list")).body.result.tools.map(tool => tool.name);
@@ -202,4 +202,109 @@ test("a switch that cannot be read fails closed", async t => {
     assert.equal(called.body.result, undefined);
     assert.equal(called.body.error.code, -32603);
   }
+});
+
+const preview = "nathan_mcp_catalog_preview", publish = "nathan_mcp_catalog_publish";
+
+function catalogSetup(t) {
+  const s = setup(t, { NATHAN_MCP_WRITE_ENABLED: "true", BETTER_AUTH_SECRET: "local-test-only-approval-signing-material" });
+  const identifier = "https://dashboard.example.test/mcp";
+  const read = { effect: "read", scopes: ["mcp:call"] };
+  const input = { identifier, app: "dashboard", tools: { bob__list: read, cloudflare__get: read } };
+  s.run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES ('dashboard','mcp:call','Use tools','code')");
+  s.run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,'dashboard','admin')", identifier);
+  s.run("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by,tool_enforcement) VALUES (?,'dashboard','Dashboard','admin',1)", identifier);
+  const call = async (name, args, scope) => (await s.standard("tools/call", { name, arguments: args }, scope)).body.result;
+  const tools = () => s.all("SELECT name,effect,enabled,scopes FROM nathan_mcp_tools WHERE resource=? ORDER BY name", identifier);
+
+  const review = async () => {
+    const result = await call(preview, input);
+    assert.ok(result?.structuredContent, JSON.stringify(result));
+    const { review, confirm } = result.structuredContent;
+    assert.ok(confirm.includes(identifier) && confirm.includes(review));
+
+    return { ...input, review, confirm };
+  };
+
+  return { ...s, identifier, input, read, call, tools, review };
+}
+
+test("admin MCP previews and confirms only the reviewed read tools for the same live catalog", async t => {
+  const s = catalogSetup(t);
+  assert.ok((await s.names(s.modern)).includes(preview));
+  assert.ok((await s.names(s.standard)).includes(publish));
+  const args = await s.review();
+  assert.deepEqual(s.tools(), []);
+  assert.ok((await s.call(publish, args, "nathan:read")).isError);
+  s.env.NATHAN_MCP_WRITE_ENABLED = "false";
+  assert.ok((await s.call(publish, args)).isError);
+  s.env.NATHAN_MCP_WRITE_ENABLED = "true";
+
+  for (const change of [{ confirm: "yes" }, { app: "another" }, { identifier: "https://another.example.test/mcp" },
+    { tools: { bob__other: s.read } }, { prune: true }, { enable: true }, { removeScopes: true }]) {
+    assert.ok((await s.call(publish, { ...args, ...change })).isError);
+  }
+
+  for (const tool of [{ scopes: ["mcp:call"] }, { ...s.read, scopes: [] }, { ...s.read, scopes: ["unknown"] },
+    { ...s.read, effect: "write" }, { ...s.read, effect: "destructive" }, { ...s.read, enabled: true }]) {
+    assert.ok((await s.call(preview, { ...s.input, tools: { bad: tool } })).isError);
+  }
+
+  assert.deepEqual(s.tools(), []);
+  const applied = (await s.modern("tools/call", { name: publish, arguments: args })).body.result;
+  assert.equal(applied.structuredContent?.applied, 2, JSON.stringify(applied));
+  assert.deepEqual(s.tools(), ["bob__list", "cloudflare__get"].map(name => ({ name, effect: "read", enabled: 1, scopes: '["mcp:call"]' })));
+  assert.ok(s.audits().some(row => row.action === "mcp_tools_sync" && row.actor === "admin" && row.outcome === "succeeded"));
+  assert.ok((await s.call(publish, args)).isError);
+  assert.equal((await s.call(preview, s.input)).structuredContent.additions.length, 0);
+  s.run("UPDATE nathan_mcp_tools SET enabled=0 WHERE name='bob__list'");
+  assert.ok((await s.call(preview, s.input)).isError);
+  s.run("UPDATE nathan_mcp_tools SET enabled=1, effect='write' WHERE name='bob__list'");
+  assert.ok((await s.call(preview, s.input)).isError);
+  s.run("UPDATE nathan_mcp_tools SET effect='read', scopes='[]' WHERE name='bob__list'");
+  assert.ok((await s.call(preview, s.input)).isError);
+});
+
+test("catalog approval is bound to one session, the publication switch and the current scopes", async t => {
+  const s = catalogSetup(t);
+  const args = await s.review();
+  s.run("INSERT INTO session(id,token,userId,expiresAt,createdAt,updatedAt) SELECT 'other','other-token',userId,expiresAt,0,0 FROM session WHERE id='session'");
+  s.run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('other','admin','passkey')");
+  const params = { name: publish, arguments: args };
+  const other = await s.standard("tools/call", params, undefined, "other");
+  assert.match(other.body.result.content[0].text, /Invalid review/);
+  const otherEndpoint = await s.standard("tools/call", params, undefined, undefined, "/admin/mcp");
+  assert.match(otherEndpoint.body.result.content[0].text, /Invalid review/);
+  assert.equal((await s.studio(off(publish))).status, 200);
+  assert.equal((await s.standard("tools/call", params)).body.error.message, "Tool switched off in Identity Studio");
+  assert.deepEqual(s.tools(), []);
+  assert.equal((await s.studio(restore(publish))).status, 200);
+  assert.equal((await s.call(publish, args)).structuredContent.applied, 2);
+  assert.equal((await s.call(publish, await s.review())).structuredContent.applied, 0);
+  s.run("DELETE FROM nathan_rbac_permissions WHERE app_id='dashboard' AND key='mcp:call'");
+  assert.ok((await s.call(preview, s.input)).isError);
+});
+
+test("an intervening catalog edit invalidates a review even during the atomic publish", async t => {
+  const s = catalogSetup(t);
+  const before = await s.review();
+  s.run("INSERT INTO nathan_mcp_tools(resource,name,effect,enabled,created_by) VALUES (?,'paused','write',0,'admin')", s.identifier);
+  assert.ok((await s.call(publish, before)).isError);
+  const current = await s.review();
+  const binding = s.env.DB, batch = binding.batch.bind(binding);
+  binding.batch = async statements => {
+    if (statements.some(stmt => stmt.sql.includes("INSERT INTO nathan_mcp_tools")))
+      s.run("UPDATE nathan_mcp_tools SET title='Changed in Studio' WHERE name='paused'");
+
+    return batch(statements);
+  };
+
+  assert.ok((await s.call(publish, current)).isError);
+  assert.deepEqual(s.tools(), [{ name: "paused", effect: "write", enabled: 0, scopes: "[]" }]);
+  assert.ok(s.audits().some(row => row.action === "mcp_tools_sync" && row.outcome === "failed"));
+  binding.batch = batch;
+  assert.equal((await s.call(publish, await s.review())).structuredContent.applied, 2);
+  assert.deepEqual(s.tools().find(t => t.name === "paused"), { name: "paused", effect: "write", enabled: 0, scopes: "[]" });
+  s.run("UPDATE nathan_mcp_resources SET tool_enforcement=0 WHERE identifier=?", s.identifier);
+  assert.ok((await s.call(preview, s.input)).isError);
 });
