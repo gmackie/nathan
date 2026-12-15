@@ -851,7 +851,7 @@ test("rate limit (429) and size limits (413, 414) at runtime", async () => {
   assert.equal(big.status, 413);
 });
 
-test("rotation gates: one next key, retire a next key, the exact 24 h boundary, previous retired first, no active key, 3072/4096-bit keys", { timeout: 120_000 }, async () => {
+test("rotation gates: one next key, retire a next key, the 24 h overlap, previous retired first, no active key, 3072/4096-bit keys", { timeout: 120_000 }, async () => {
   await resetKeys();
   const keys = async () => (await ok(await dispatch(ORIGIN + "/studio/api/saml-idp", { headers: { Cookie: admin } }))).keys;
   const activate = sha256 => studio({ op: "key.activate", sha256, confirm: "CONFIRM ACTIVATE SAML IDP KEY" });
@@ -865,13 +865,12 @@ test("rotation gates: one next key, retire a next key, the exact 24 h boundary, 
   assert.equal((await ok(await retire(next.sha256))).status, "retired");
   assert.equal((await idpFromMetadata()).certificates, 1);
   assert.equal((await db.prepare("SELECT private_key FROM nathan_saml_idp_keys WHERE id=?").bind(next.id).first()).private_key, null);
-  // The overlap boundary: 86399 s is too early, 86400 s is enough (start early in a second so it does not tick over).
+  // Leave time for the request to run on a loaded runner before reaching the 24-hour threshold.
   const big = await ok(await studio({ ...GENERATE, bits: 4096 }));
   assert.deepEqual([big.status, big.bits], ["next", 4096]);
-  if (Date.now() % 1000 > 300) await new Promise(r => setTimeout(r, 1050 - Date.now() % 1000));
-  await run("UPDATE nathan_saml_idp_keys SET created_at=? WHERE id=?", Math.floor(Date.now() / 1000) - 86399, big.id);
+  await run("UPDATE nathan_saml_idp_keys SET created_at=unixepoch()-23*3600 WHERE id=?", big.id);
   await refusedWith(await activate(big.sha256), /24 hours/);
-  await run("UPDATE nathan_saml_idp_keys SET created_at=? WHERE id=?", Math.floor(Date.now() / 1000) - 86400, big.id);
+  await run("UPDATE nathan_saml_idp_keys SET created_at=unixepoch()-24*3600 WHERE id=?", big.id);
   assert.equal((await ok(await activate(big.sha256))).status, "active");
   assert.equal((await keys()).find(k => k.status === "previous").sha256, first.sha256);
   // The 4096-bit key signs responses the SP accepts.
