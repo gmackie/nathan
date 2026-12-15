@@ -12,6 +12,14 @@ export const MCP_VERSION = "2026-07-28";
 /** Newest first. A client asking for anything else in `initialize` is offered the newest. */
 export const STANDARD_MCP_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18"]);
 export const LATEST_STANDARD_MCP_VERSION = STANDARD_MCP_VERSIONS[0];
+const CATALOG_FIELDS = {
+  app: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
+  identifier: { type: "string", minLength: 1, maxLength: 512 },
+  tools: { type: "object", description: "Reviewed tool names mapped to their read effect and required scopes.",
+    additionalProperties: { type: "object", properties: {
+      effect: { type: "string", enum: ["read"] }, scopes: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", maxLength: 200 } }
+    }, required: ["effect", "scopes"], additionalProperties: false } }
+};
 const PAGE_INPUT = { offset: { type: "integer", minimum: 0, maximum: 999999 }, limit: { type: "integer", minimum: 1, maximum: 100 } };
 const PERSON_ID = { type: "string", minLength: 1, maxLength: 256 };
 const GROUP_ID = { type: "string", pattern: "^[a-z][a-z0-9_-]{0,79}$" };
@@ -72,6 +80,10 @@ export const READ_TOOLS = Object.freeze([
     inputSchema:{type:"object",properties:{app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"}},required:["app"],additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_mcp_resources_list", title: "Remote MCP servers", description: "List remote MCP servers (resources) with their application, scope catalog and live connections.",
     inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
+  { name: "nathan_mcp_catalog_preview", title: "Preview read-only MCP tools",
+    description: "Preview adding explicitly reviewed read tools to an enforced remote server. Supply the registered application id, exact resource identifier and tools keyed by name. Check the additions before confirming publication.",
+    inputSchema: { type: "object", properties: CATALOG_FIELDS, required: ["app", "identifier", "tools"], additionalProperties: false },
+    annotations: { readOnlyHint: true } },
   ...PEOPLE_READ_TOOLS
 ]);
 export const WRITE_TOOLS = Object.freeze([
@@ -166,6 +178,11 @@ export const WRITE_TOOLS = Object.freeze([
       full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
       required:["identifier","app","name","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
+  { name: "nathan_mcp_catalog_publish", title: "Publish reviewed MCP reads",
+    description: "Add exactly the reads reviewed with nathan_mcp_catalog_preview. Resend the same app, identifier and tools with the returned review and exact confirm string. Existing tools and enforcement stay unchanged.",
+    inputSchema: { type: "object", properties: { ...CATALOG_FIELDS, review: { type: "string", maxLength: 64 }, confirm: { type: "string", maxLength: 640 } },
+      required: ["app", "identifier", "tools", "review", "confirm"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false } },
   { name:"nathan_mcp_resource_set_enabled",title:"Enable/disable a remote MCP server",
     description:"Turn a registered remote MCP server's token issuance on or off. confirm must be \"CONFIRM ENABLE MCP <identifier>\" or \"CONFIRM DISABLE MCP <identifier>\".",
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},enabled:{type:"boolean"},confirm:{type:"string"}},
@@ -210,6 +227,7 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
   if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
   if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
+  if(name==="nathan_mcp_catalog_publish")return "CONFIRM PUBLISH MCP READS "+String(input.identifier)+" "+String(input.review);
   if(name==="nathan_mcp_resource_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE":"DISABLE")+" MCP "+String(input.identifier);
   return "";
 }
