@@ -80,7 +80,16 @@ export function allowsAdminTotp(env: AuthEnv) {
     env.NATHAN_ADMIN_STEPUP_METHOD === "passkey-or-totp";
 }
 
-/** The email marker is set only by management ingress after Access JWT verification. */
+/**
+ * Parent fleet management (NATH-27, owner decision 2026-11-29) uses Nathan's own administrator:
+ * Studio authorization already requires a verified, allowlisted administrator with completed
+ * bootstrap and enrolled authenticators, and forces a fresh step-up for every fleet action.
+ * Cloudflare Access is optional defense in depth: when management ingress verified an Access
+ * identity (the email marker), it must be this administrator. A legacy installation without
+ * bootstrap has no step-up, so it cannot operate a fleet.
+ */
 export function isFleetOperator(env: AuthEnv, email: string) {
-  return env.NATHAN_FLEET_PARENT === "true" && env[managementEmail] === email.trim().toLowerCase();
+  if (env.NATHAN_FLEET_PARENT !== "true" || env.NATHAN_BOOTSTRAP_REQUIRED !== "true") return false;
+  const accessEmail = env[managementEmail];
+  return accessEmail === undefined || accessEmail === email.trim().toLowerCase();
 }

@@ -467,7 +467,18 @@ test("fleet enrollment confines pending invitations to the verified parent and s
   const path = "/fleet/invitations";
   assert.equal((await post(path, { childIssuer })).status, 403);
   t.env.NATHAN_FLEET_PARENT = "true";
-  assert.equal((await post(path, { childIssuer })).status, 403);
+  // Owner decision 2026-11-29: Nathan's own administrator operates the fleet without Access,
+  // and every fleet action needs a fresh step-up even where the instance policy waives it.
+  assert.equal((await call(t, path, { session: "admin" })).status, 200);
+  assert.equal((await call(t, path, { session: "nostep" })).status, 403);
+  t.env.NATHAN_ADMIN_STEPUP_REQUIRED = "false";
+  assert.equal((await call(t, path, { session: "nostep" })).status, 403);
+  t.env.NATHAN_ADMIN_STEPUP_REQUIRED = "true";
+  assert.equal((await call(t, path, { session: "user" })).status, 403);
+  t.env.NATHAN_BOOTSTRAP_REQUIRED = "false";
+  assert.equal((await call(t, path, { session: "admin" })).status, 403, "a legacy install without bootstrap cannot operate a fleet");
+  t.env.NATHAN_BOOTSTRAP_REQUIRED = "true";
+  // With Access in front (optional), its verified identity must be this administrator.
   t.env[managementEmail] = PLAIN.email;
   assert.equal((await post(path, { childIssuer })).status, 403);
   t.env[managementEmail] = ADMIN.email;
