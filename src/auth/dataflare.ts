@@ -1,9 +1,10 @@
 import type { AuthEnv } from "./env";
+import { ADMIN_MCP_PATH, MCP_PATH } from "./mcp-endpoints.ts";
 
 const endpoint = "https://observe.gmac.io/otlp/v1/traces";
 function routeGroup(path: string) {
   if (path === "/healthz" || path === "/__nathan/healthz") return "health";
-  if (path === "/mcp") return "admin-mcp";
+  if (path === MCP_PATH || path === ADMIN_MCP_PATH) return "admin-mcp";
   if (path === "/studio" || path.startsWith("/studio/")) return "studio";
   if (path === "/sign-in" || path.startsWith("/sign-in/")) return "sign-in";
   if (path.startsWith("/api/auth/")) return "auth";

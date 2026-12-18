@@ -15,6 +15,7 @@ import { importJWK } from "jose";
 import { authWorker, randomKey, enrollAdmin, insertSession, studioPost, nathanUserToken } from "./helpers.mjs";
 import { MCP_VERSION } from "../../src/mcp/protocol.mjs";
 import { openSealed, SEAL_ALG } from "../../src/mcp/client-registration.mjs";
+import { deliverDirectoryClient } from "../../scripts/lib/directory-client.mjs";
 import { makeKey, openScimCredential } from "../../scripts/lib/client-command.mjs";
 
 const HOST = "id.example.test";
@@ -43,8 +44,8 @@ before(async () => {
 });
 
 let rpcId = 0;
-async function mcp(method, params = {}, bearer = token) {
-  const response = await worker.fetch(ORIGIN + "/mcp", {
+async function mcp(method, params = {}, bearer = token, target = worker) {
+  const response = await target.fetch(ORIGIN + "/mcp", {
     method: "POST",
     headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION,
       "Mcp-Method": method, ...(method === "tools/call" ? { "Mcp-Name": params.name } : {}) },
@@ -288,4 +289,178 @@ test("an administrator token whose session has no recent step-up gets no MCP acc
   });
   assert.equal(response.status, 401);
   assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM nathan_mcp_client_registrations WHERE registration_key='other/staging'").first()).n, 0);
+});
+
+for (const bootstrap of ["true", "false"]) {
+  test("directory provisioning needs recent verification even when optional, bootstrap=" + bootstrap, async t => {
+    const local = await authWorker(HOST, {
+      NATHAN_MCP_WRITE_ENABLED: "true", BETTER_AUTH_SECRET: SECRET,
+      NATHAN_ADMIN_STEPUP_REQUIRED: "false", NATHAN_BOOTSTRAP_REQUIRED: bootstrap
+    });
+    t.after(() => local.dispose());
+    const store = await local.getD1Database("DB");
+    const target = { fetch: (url, init) => local.dispatchFetch(url, init) };
+    const session = await enrollAdmin(store, SECRET);
+    const created = await studioPost(target, ORIGIN, "/studio/api/clients",
+      { name: "Agent", kind: "mcp", publicClient: true, redirectUri: AGENT_REDIRECT }, session.cookie);
+    assert.equal(created.status, 200);
+    const clientId = (await created.json()).client_id;
+    await store.prepare('UPDATE "oauthClient" SET "skipConsent"=1 WHERE "clientId"=?').bind(clientId).run();
+    const bearer = await nathanUserToken(target, { issuer: ISSUER, cookie: session.cookie, clientId,
+      redirectUri: AGENT_REDIRECT, scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
+    await store.prepare("DELETE FROM nathan_admin_assurance WHERE session_id=?").bind(session.id).run();
+    const { sealTo } = await makeKey({ keyDir });
+    const name = "Atlas directory fixture";
+    const invoke = () => mcp("tools/call", { name: "nathan_directory_client_create",
+      arguments: { name, sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name } }, bearer, target);
+    const refused = await invoke();
+    assert.equal(refused.body.result.isError, true);
+    for (const query of [
+      "SELECT COUNT(*) AS n FROM nathan_client_registrations WHERE registration_id='directory:Atlas directory fixture'",
+      "SELECT COUNT(*) AS n FROM oauthClient WHERE name='Atlas directory fixture'",
+      "SELECT COUNT(*) AS n FROM nathan_mcp_secret_handoffs"
+    ]) assert.equal((await store.prepare(query).first()).n, 0);
+    await store.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,'admin-1','passkey')").bind(session.id).run();
+    assert.ok(!(await invoke()).body.result.isError);
+  });
+}
+
+test("admin MCP delivers one issuer-bound directory reader and refuses replay or broader scopes", async () => {
+  const tool = "nathan_directory_client_create";
+  const key = await makeKey({ keyDir });
+  const name = "Atlas staging PIP";
+  const args = { name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name };
+  assert.ok((await mcp("tools/list")).body.result.tools.some(t => t.name === tool));
+  for (const override of [{ confirm: "CONFIRM DIRECTORY CLIENT Runway" }, { scope: "nathan:admin" },
+    { audience: ORIGIN + "/mcp" }, { sealTo: { ...key.sealTo, d: "private" } }]) {
+    assert.ok((await call(tool, { ...args, ...override })).isError);
+  }
+  const made = await call(tool, args);
+  assert.ok(!made.isError, made.text);
+  assert.deepEqual(Object.keys(made.value).sort(), ["clientId", "handoff", "name", "tokenRequest"]);
+  const { clientId, tokenRequest, handoff } = made.value;
+  assert.deepEqual(tokenRequest, { grant_type: "client_credentials", resource: ORIGIN + "/directory", scope: "nathan:directory.read" });
+  assert.ok((await call(tool, args)).isError);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM "oauthClient" WHERE name=?').bind(name).first()).n, 1);
+  const payload = await pickup(handoff.id, key.keyThumbprint);
+  assert.equal(payload.client_id, clientId);
+  assert.equal(payload.issuer, ISSUER);
+  assert.equal(payload.registration, "directory");
+  assert.equal(payload.handoff, handoff.id);
+  const again = await worker.fetch(handoff.pickup, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handoff: handoff.id }) });
+  assert.equal(again.status, 404);
+  const audit = JSON.stringify((await db.prepare("SELECT * FROM nathan_security_audit").all()).results);
+  assert.ok(![made.raw, audit].some(text => text.includes(payload.client_secret)));
+  assert.match(audit, /directory_client_handoff/);
+  const exchange = params => worker.fetch(ISSUER + "/oauth2/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded",
+      Authorization: "Basic " + btoa(clientId + ":" + payload.client_secret) },
+    body: new URLSearchParams({ ...tokenRequest, ...params }).toString()
+  });
+  assert.ok(!(await exchange({ scope: "nathan:admin" })).ok);
+  assert.ok(!(await exchange({ resource: ORIGIN + "/mcp" })).ok);
+  const issued = await exchange({});
+  assert.equal(issued.status, 200);
+  const { access_token } = await issued.json();
+  const read = () => worker.fetch(ORIGIN + "/directory/v1/changes?limit=1", { headers: { Authorization: "Bearer " + access_token } });
+  assert.equal((await read()).status, 200);
+  await db.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(clientId).run();
+  assert.equal((await read()).status, 401);
+});
+
+test("a failed directory handoff leaves no active credential or retrievable secret", async () => {
+  const name = "Runway staging PIP";
+  const key = await makeKey({ keyDir });
+  const args = { name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name };
+  await db.prepare("CREATE TRIGGER reject_delivery BEFORE INSERT ON nathan_mcp_secret_handoffs BEGIN SELECT RAISE(ABORT,'private diagnostic'); END").run();
+  try {
+    const failed = await call("nathan_directory_client_create", args);
+    assert.ok(failed.isError);
+    assert.doesNotMatch(failed.raw, /private diagnostic/);
+    assert.ok((await call("nathan_directory_client_create", args)).isError);
+    const rows = await db.prepare('SELECT c.disabled, r.client_id IS NOT NULL AS linked, h.id AS pickup ' +
+      'FROM "oauthClient" c LEFT JOIN nathan_client_registrations r ON c."clientId"=r.client_id ' +
+      'LEFT JOIN nathan_mcp_secret_handoffs h ON h.client_id=c."clientId" WHERE c.name=?').bind(name).all();
+    assert.deepEqual(rows.results, [{ disabled: 1, linked: 1, pickup: null }]);
+  } finally {
+    await db.prepare("DROP TRIGGER reject_delivery").run();
+  }
+});
+
+test("directory delivery sends the secret only to the protected sink and returns a receipt", async () => {
+  const tools = (await mcp("tools/list")).body.result.tools.map(t => t.name);
+  const deliveries = [];
+  const options = {
+    issuer: ISSUER, name: "Atlas isolated directory", tools,
+    call: async (name, args) => (await call(name, args)).value,
+    fetchImpl: worker.fetch,
+    deliver: async ({ clientId, clientSecret }) => {
+      const token = await worker.fetch(ISSUER + "/oauth2/token", {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: "Basic " + btoa(clientId + ":" + clientSecret) },
+        body: new URLSearchParams({ grant_type: "client_credentials", scope: "nathan:directory.read", resource: ORIGIN + "/directory" }).toString()
+      });
+      if (!token.ok) throw Error();
+      deliveries.push(clientId);
+      return { clientId, delivered: true, privateData: clientSecret };
+    }
+  };
+  for (const patch of [{ issuer: "invalid" }, { issuer: "http://" + HOST + "/api/auth" }, { tools: [] }, { deliver: undefined }]) {
+    await assert.rejects(deliverDirectoryClient({ ...options, ...patch }), /Invalid directory/);
+  }
+  assert.deepEqual(await deliverDirectoryClient(options), { clientId: deliveries[0], delivered: true });
+  assert.equal(deliveries.length, 1);
+  await assert.rejects(deliverDirectoryClient({ ...options, name: "Runway isolated directory",
+    deliver: async () => { throw Error("private storage diagnostics"); }
+  }), { message: "Directory delivery unconfirmed. Reconcile the client and destination before retrying." });
+});
+
+test("directory activation refuses a secret changed before sealing completes", async () => {
+  const key = await makeKey({ keyDir });
+  const name = "Rotation fixture";
+  await db.prepare(`CREATE TRIGGER fixture_rotate AFTER INSERT ON oauthClientResource
+    WHEN NEW.clientId IN (SELECT clientId FROM oauthClient WHERE name='Rotation fixture')
+    BEGIN UPDATE oauthClient SET clientSecret='changed-fixture-hash' WHERE clientId=NEW.clientId; END`).run();
+  try {
+    const result = await call("nathan_directory_client_create", { name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name });
+    assert.ok(result.isError);
+    const row = await db.prepare(`SELECT c.disabled, (c.clientSecret='changed-fixture-hash') changed,
+       (h.id IS NOT NULL) delivered FROM oauthClient c LEFT JOIN nathan_mcp_secret_handoffs h
+       ON c.clientId=h.client_id WHERE c.name=?`).bind(name).first();
+    assert.deepEqual(row, { disabled: 1, changed: 1, delivered: 0 });
+  } finally {
+    await db.prepare("DROP TRIGGER fixture_rotate").run();
+  }
+});
+
+test("directory retries recover an abandoned name once, with audit, and respect in-flight reservations", async () => {
+  const key = await makeKey({ keyDir });
+  const name = "Interrupted fixture";
+  const reservation = "directory:" + name;
+  const create = () => call("nathan_directory_client_create", {
+    name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name
+  });
+  const recoveries = () => db.prepare("SELECT count(*) FROM nathan_security_audit " +
+    "WHERE action='directory_reservation_recovered' AND target=? AND actor='admin-1'").bind(reservation).first("count(*)");
+  await db.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) " +
+    "VALUES (?,?,'[]')").bind(reservation, "admin-1").run();
+  assert.ok((await create()).isError);
+  assert.equal(await recoveries(), 0);
+  await db.prepare("UPDATE nathan_client_registrations SET created_at=unixepoch()-86400 WHERE registration_id=?")
+    .bind(reservation).run();
+  const results = await Promise.all([create(), create()]);
+  assert.equal(results.filter(r => !r.isError).length, 1);
+  assert.equal(await recoveries(), 1);
+  const id = results.find(r => !r.isError).value.clientId;
+  assert.equal(await db.prepare("SELECT client_id FROM nathan_client_registrations WHERE registration_id=?")
+    .bind(reservation).first("client_id"), id);
+
+  // Simulate termination after creation followed by a rename. Never take over
+  // an existing client merely because the original display name is available.
+  await db.prepare("UPDATE oauthClient SET name='Renamed fixture', disabled=1 WHERE clientId=?").bind(id).run();
+  await db.prepare("UPDATE nathan_client_registrations SET created_at=unixepoch()-86400,client_id=NULL WHERE registration_id=?")
+    .bind(reservation).run();
+  assert.ok((await create()).isError);
+  assert.equal(await recoveries(), 1);
 });

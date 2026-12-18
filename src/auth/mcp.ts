@@ -11,7 +11,7 @@ import { callMcpReadTool, readCatalog, readMcpResource, getMcpPrompt, completeMc
   MCP_RESOURCES, MCP_RESOURCE_TEMPLATES, MCP_PROMPTS } from "./mcp-read-model";
 import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWorkNegotiation } from "./mcp-work";
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
-import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient } from "./mcp-clients";
+import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient, createSealedDirectoryClient } from "./mcp-clients";
 import type { McpRequestContext } from "./mcp-management";
 import { syncCatalogReads, readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
 import { clientApprovalStatus } from "./client-approval";
@@ -129,6 +129,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     if(name==="nathan_mcp_resource_register")return registerMcpResource(env,args,principal.actor);
     if(name==="nathan_mcp_resource_set_enabled")return setMcpResourceEnabled(env,args,principal.actor);
     if(name==="nathan_token_audience_register")return registerAudience(env,auth,principal,args);
+    if(name==="nathan_directory_client_create")return createSealedDirectoryClient(env,auth,principal,args);
     if(name==="nathan_machine_client_create")return createMachineClient(env,auth,principal,args);
     // NATH-65: group writes go through the same service (and its audit) as Studio.
     const groupOp:Record<string,(a:any)=>any>={

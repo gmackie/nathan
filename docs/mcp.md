@@ -117,6 +117,14 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
   | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\` |
   | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name> FOR <audience>\` |
+  | `nathan_directory_client_create` (`name`, `sealTo`) | `CONFIRM DIRECTORY CLIENT <name>` |
+
+  A directory reader can read this issuer’s entire directory, including group membership and application roles. Use a separate name and one-time public P-256 key for each consumer and environment. Nathan fixes the grant to `client_credentials`, the scope to `nathan:directory.read` and the audience to the issuer origin plus `/directory`. Only a stepped-up administrator with MCP writes enabled can issue it. The client starts disabled and becomes active in the same transaction that stores the encrypted handoff. This uses the existing reservations and trigger in migrations 0037 and 0056.
+
+  For automation, `deliverDirectoryClient` in [scripts/lib/directory-client.mjs](../scripts/lib/directory-client.mjs) takes a pinned issuer, a client name, the current tool names, an authenticated MCP call function and a protected delivery callback. The callback receives the client ID and secret in memory and must acknowledge the matching ID after storage. The helper returns only the ID and delivery status.
+
+  The result contains `clientId`, `name`, `tokenRequest` and `handoff`. Pick up the JWE once at the expected issuer origin’s `/mcp/handoff`. Validate its key thumbprint, issuer, client ID, handoff ID, expiry and `registration: "directory"` before delivering directly to protected storage. Never log the response or copy the secret through chat. After an uncertain result, reconcile the client and delivery receipt before retrying. A retry can reclaim an unlinked reservation after one hour only if no client has its name or registration marker. Nathan audits the recovery. Existing clients, including renamed clients, retain their reservations. Disable a lost or superseded client in Studio and verify the directory rejects its access token. Delete the retired client in Studio before reusing the name. Switching off the tool prevents future registrations and leaves existing clients unchanged.
+
 
   These are narrower than Studio: \`nathan_app_register\` never changes an existing application's hostname, any-signed-in access is Studio-only, an identifier whose trailing-slash twin is registered is refused, remote MCP servers and audiences are never moved to another application, and removing a server or revoking a user's MCP connection stays in Studio.
 
