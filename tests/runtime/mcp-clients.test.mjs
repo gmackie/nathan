@@ -415,3 +415,52 @@ test("directory delivery sends the secret only to the protected sink and returns
     deliver: async () => { throw Error("private storage diagnostics"); }
   }), { message: "Directory delivery unconfirmed. Reconcile the client and destination before retrying." });
 });
+
+test("directory activation refuses a secret changed before sealing completes", async () => {
+  const key = await makeKey({ keyDir });
+  const name = "Rotation fixture";
+  await db.prepare(`CREATE TRIGGER fixture_rotate AFTER INSERT ON oauthClientResource
+    WHEN NEW.clientId IN (SELECT clientId FROM oauthClient WHERE name='Rotation fixture')
+    BEGIN UPDATE oauthClient SET clientSecret='changed-fixture-hash' WHERE clientId=NEW.clientId; END`).run();
+  try {
+    const result = await call("nathan_directory_client_create", { name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name });
+    assert.ok(result.isError);
+    const row = await db.prepare(`SELECT c.disabled, (c.clientSecret='changed-fixture-hash') changed,
+       (h.id IS NOT NULL) delivered FROM oauthClient c LEFT JOIN nathan_mcp_secret_handoffs h
+       ON c.clientId=h.client_id WHERE c.name=?`).bind(name).first();
+    assert.deepEqual(row, { disabled: 1, changed: 1, delivered: 0 });
+  } finally {
+    await db.prepare("DROP TRIGGER fixture_rotate").run();
+  }
+});
+
+test("directory retries recover an abandoned name once, with audit, and respect in-flight reservations", async () => {
+  const key = await makeKey({ keyDir });
+  const name = "Interrupted fixture";
+  const reservation = "directory:" + name;
+  const create = () => call("nathan_directory_client_create", {
+    name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name
+  });
+  const recoveries = () => db.prepare("SELECT count(*) FROM nathan_security_audit " +
+    "WHERE action='directory_reservation_recovered' AND target=? AND actor='admin-1'").bind(reservation).first("count(*)");
+  await db.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) " +
+    "VALUES (?,?,'[]')").bind(reservation, "admin-1").run();
+  assert.ok((await create()).isError);
+  assert.equal(await recoveries(), 0);
+  await db.prepare("UPDATE nathan_client_registrations SET created_at=unixepoch()-86400 WHERE registration_id=?")
+    .bind(reservation).run();
+  const results = await Promise.all([create(), create()]);
+  assert.equal(results.filter(r => !r.isError).length, 1);
+  assert.equal(await recoveries(), 1);
+  const id = results.find(r => !r.isError).value.clientId;
+  assert.equal(await db.prepare("SELECT client_id FROM nathan_client_registrations WHERE registration_id=?")
+    .bind(reservation).first("client_id"), id);
+
+  // Simulate termination after creation followed by a rename. Never take over
+  // an existing client merely because the original display name is available.
+  await db.prepare("UPDATE oauthClient SET name='Renamed fixture', disabled=1 WHERE clientId=?").bind(id).run();
+  await db.prepare("UPDATE nathan_client_registrations SET created_at=unixepoch()-86400,client_id=NULL WHERE registration_id=?")
+    .bind(reservation).run();
+  assert.ok((await create()).isError);
+  assert.equal(await recoveries(), 1);
+});
