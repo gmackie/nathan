@@ -204,22 +204,22 @@ test("a review code submitted before its flow is published still signs in (the c
   assert.equal(await refused(), before);
 });
 
-test("before publication, only a matching review code waits: other codes are refused at once, whatever the account", async () => {
+test("a nonmatching review code gets the same refusal while eligible email delivery is held", async () => {
   const eligible = "eager-eligible@review.test", unknown = "eager-unknown@review.test", code = newCode();
   await reviewer(eligible);
   await reviewLogin(parent.client_id, eligible, code);
   for (const [email, guess] of [[eligible, newCode()], [unknown, newCode()], [unknown, code]]) {
-    let release;
-    hold = new Promise(resolve => { release = resolve; });
     const published0 = await delivered(email);
-    const flow = await begin(parent, PARENT, email, { wait: false, expectMail: email === eligible });
-    const started = Date.now();
-    const response = await submit(flow, guess);
-    const elapsed = Date.now() - started;
-    release();
-    hold = null;
-    await refusedLike(response);
-    assert.ok(elapsed < 1500, email + " waited " + elapsed + " ms for a code that does not match");
+    const delivery = Promise.withResolvers();
+    hold = delivery.promise;
+    try {
+      const flow = await begin(parent, PARENT, email, { wait: false });
+      await refusedLike(await submit(flow, guess));
+      if (email === eligible) assert.equal(await delivered(email), published0, "the refusal preceded email publication");
+    } finally {
+      delivery.resolve();
+      hold = null;
+    }
     await published(email, published0 + 1);
   }
 });

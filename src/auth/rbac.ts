@@ -1,3 +1,4 @@
+import { appAccess, appProfile } from "./app-claims";
 import { allowedCustomerSubject } from "./app-operator";
 /**
  * NATH-13: roles and minimal RBAC in the identity Worker. Reads go through the one evaluator in
@@ -30,6 +31,12 @@ export async function resolveAccess(env: AuthEnv, applicationId: unknown, subjec
   const observedAt = new Date().toISOString();
   if (!isAppId(applicationId) || !isSubjectId(subject))
     return { allowed: false, reason: "invalid_input", roles: [], permissions: [], email: null, observedAt };
+  if (await appProfile(env, applicationId as string)) {
+    const { decision, user, observedAt } = await appAccess(env, applicationId as string, subject as string);
+    if (user && user.emailVerified !== 1)
+      return { ...revokedMembership(), email: null, observedAt };
+    return { ...decision, email: decision.allowed ? user?.email ?? null : null, observedAt };
+  }
   if (env.NATHAN_APP_ORIGIN && env.NATHAN_APP_ID === applicationId && !await allowedCustomerSubject(env,subject as string))
     return { allowed: false, reason: "application_denied", roles: [], permissions: [], email: null, observedAt };
   const rows = await read(env, [...accessQueries(applicationId as string, subject as string), {
@@ -66,7 +73,7 @@ export async function rbacOverview(env: AuthEnv, appId: unknown) {
   if (!isAppId(appId)) throw Error("Invalid application id");
   const [apps, permissions, roles, links, grants] = await read(env, [
     { sql: "SELECT id, hostname, enabled, access_mode AS accessMode FROM nathan_applications WHERE id=?", params: [appId] },
-    ...currentStateQueries(appId as string).slice(1),
+    ...currentStateQueries(appId as string).slice(1, 4),
     { sql: "SELECT g.id, g.role_key AS role, g.principal_type AS principalType, g.principal_id AS principalId, g.created_by AS createdBy, g.created_at AS createdAt, " +
         "CASE g.principal_type WHEN 'user' THEN (SELECT \"email\" FROM \"user\" WHERE \"id\"=g.principal_id) ELSE (SELECT name FROM nathan_groups WHERE id=g.principal_id) END AS label " +
         "FROM nathan_rbac_grants g WHERE g.app_id=? ORDER BY g.role_key, g.principal_type, label LIMIT 1000", params: [appId] }
@@ -306,6 +313,8 @@ async function applyOperation(env: AuthEnv, body: any, actor: string): Promise<R
   const prune = body.prune === true;
   const ops = planSync(currentState(await read(env, currentStateQueries(app))), manifest, { prune });
   if (body.dryRun === true) return { app, dryRun: true, ops };
+  if (ops.some(o => o.op === "claim.upsert") && body.confirmClaim !== "CONFIRM KANBANGER " + app)
+    throw Error("Explicit confirmation required to configure an application claim");
   if (prune && ops.some(o => o.op.endsWith(".delete")) && body.confirmPrune !== "CONFIRM PRUNE " + app)
     throw Error("Explicit confirmation required to prune");
   if (ops.some(o => o.op === "access_mode" && o.key === "any_signed_in") && body.confirm !== "CONFIRM ANY SIGNED IN " + app)

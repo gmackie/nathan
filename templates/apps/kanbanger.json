@@ -1,0 +1,25 @@
+{
+  "id": "kanbanger",
+  "hostname": "tracker.example.test",
+  "kind": "external",
+  "rbac": {
+    "accessMode": "approved",
+    "permissions": {},
+    "roles": {
+      "instance_admin": { "description": "Kanbanger instance administrator", "permissions": [] },
+      "user": { "description": "May sign in without workspace membership", "permissions": [] },
+      "owner": { "scope": "tenant", "description": "Workspace owner", "permissions": [] },
+      "admin": { "scope": "tenant", "description": "Workspace administrator", "permissions": [] },
+      "member": { "scope": "tenant", "description": "Workspace member", "permissions": [] },
+      "guest": { "scope": "tenant", "description": "Workspace guest", "permissions": [] }
+    },
+    "claim": {
+      "name": "kanbanger",
+      "tenantsField": "workspaces",
+      "adminRole": "instance_admin",
+      "tenantRoleOrder": ["owner", "admin", "member", "guest"],
+      "tenantCreation": "admins",
+      "accountInvitations": false
+    }
+  }
+}
