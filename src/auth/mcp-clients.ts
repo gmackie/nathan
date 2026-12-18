@@ -394,7 +394,7 @@ export async function createSealedDirectoryClient(env: AuthEnv, auth: any, princ
     // A terminated Worker may leave a name without a client. Recover only an
     // abandoned reservation. A renamed client still owns its metadata marker.
     const recovery = crypto.randomUUID();
-    const [, , held] = await env.DB.batch([
+    const [, , held] = await env.DB.batch<{ created_at: number }>([
       env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
         SELECT ?, ?, 'directory_reservation_recovered', registration_id, 'succeeded'
         FROM nathan_client_registrations
