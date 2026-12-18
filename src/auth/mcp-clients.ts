@@ -393,6 +393,8 @@ export async function createSealedDirectoryClient(env: AuthEnv, auth: any, princ
     const reservation = "directory:" + name;
     // A terminated Worker may leave a name without a client. Recover only an
     // abandoned reservation. A renamed client still owns its metadata marker.
+    const unclaimed = `NOT EXISTS (SELECT 1 FROM oauthClient WHERE name=? OR
+      CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.nathan_client_registration') END=?)`;
     const recovery = crypto.randomUUID();
     const [, , held] = await env.DB.batch<{ created_at: number }>([
       env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
@@ -400,14 +402,13 @@ export async function createSealedDirectoryClient(env: AuthEnv, auth: any, princ
         FROM nathan_client_registrations
         WHERE registration_id=? AND client_id IS NULL AND redirect_uri='[]'
           AND created_at <= unixepoch()-3600
-          AND NOT EXISTS (SELECT 1 FROM oauthClient WHERE name=? OR
-            CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.nathan_client_registration') END=?)`)
+          AND ${unclaimed}`)
         .bind(recovery, principal.actor, reservation, name, reservation),
       env.DB.prepare(`DELETE FROM nathan_client_registrations WHERE registration_id=?
         AND EXISTS (SELECT 1 FROM nathan_security_audit WHERE id=?)`).bind(reservation, recovery),
       env.DB.prepare(`INSERT INTO nathan_client_registrations(registration_id, requested_by, redirect_uri)
-        SELECT ?, ?, '[]' WHERE NOT EXISTS (SELECT 1 FROM oauthClient WHERE name=?)
-        ON CONFLICT(registration_id) DO NOTHING RETURNING created_at`).bind(reservation, principal.actor, name)
+        SELECT ?, ?, '[]' WHERE ${unclaimed}
+        ON CONFLICT(registration_id) DO NOTHING RETURNING created_at`).bind(reservation, principal.actor, name, reservation)
     ]);
     const createdAt = held.results[0]?.created_at;
     if (typeof createdAt !== "number") throw Error("Directory client name already in use or awaiting reconciliation");
@@ -440,11 +441,12 @@ export async function createSealedDirectoryClient(env: AuthEnv, auth: any, princ
       // Leave a successful but unacknowledged commit untouched. Never expose provider errors.
       await env.DB.batch([
         env.DB.prepare('UPDATE nathan_client_registrations SET client_id=(SELECT "clientId" FROM "oauthClient" ' +
-          'WHERE "userId"=? AND disabled=1 AND name=? AND json_valid(metadata) AND json_extract(metadata,?)=?) ' +
+          'WHERE "userId"=? AND disabled=1 AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,?) END=?) ' +
           'WHERE registration_id=? AND requested_by=? AND client_id IS NULL AND created_at=?')
-          .bind(principal.actor, name, "$.nathan_client_registration", reservation, reservation, principal.actor, createdAt),
-        env.DB.prepare('DELETE FROM nathan_client_registrations WHERE registration_id=? AND requested_by=? AND client_id IS NULL AND created_at=? ' +
-          'AND NOT EXISTS (SELECT 1 FROM "oauthClient" WHERE name=?)').bind(reservation, principal.actor, createdAt, name)
+          .bind(principal.actor, "$.nathan_client_registration", reservation, reservation, principal.actor, createdAt),
+        env.DB.prepare(`DELETE FROM nathan_client_registrations WHERE registration_id=? AND requested_by=?
+          AND client_id IS NULL AND created_at=? AND ${unclaimed}`)
+          .bind(reservation, principal.actor, createdAt, name, reservation)
       ]).catch(() => {});
       await audit(env, principal.actor, "directory_client_handoff", clientId ?? name, "failed").catch(() => {});
       throw Error("Directory client delivery was not confirmed. Reconcile the registration before retrying.");

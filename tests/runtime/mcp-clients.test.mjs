@@ -464,3 +464,25 @@ test("directory retries recover an abandoned name once, with audit, and respect 
   assert.ok((await create()).isError);
   assert.equal(await recoveries(), 1);
 });
+
+test("a rename during directory setup preserves the disabled client's reservation", async () => {
+  const key = await makeKey({ keyDir });
+  const name = "Rename during setup";
+  const create = () => call("nathan_directory_client_create", {
+    name, sealTo: key.sealTo, confirm: "CONFIRM DIRECTORY CLIENT " + name
+  });
+  await db.prepare(`CREATE TRIGGER fixture_rename AFTER INSERT ON oauthClientResource
+    BEGIN UPDATE oauthClient SET name='Renamed during setup' WHERE clientId=NEW.clientId AND name='Rename during setup'; END`).run();
+  try {
+    assert.ok((await create()).isError);
+  } finally {
+    await db.prepare("DROP TRIGGER fixture_rename").run();
+  }
+  const linked = await db.prepare(`SELECT c.disabled, r.registration_id FROM oauthClient c
+    LEFT JOIN nathan_client_registrations r ON r.client_id=c.clientId WHERE c.name='Renamed during setup'`).first();
+  assert.deepEqual(linked, { disabled: 1, registration_id: "directory:" + name });
+  assert.ok((await create()).isError);
+  // Even a lost reservation must not create a duplicate under the same marker.
+  await db.prepare("DELETE FROM nathan_client_registrations WHERE registration_id=?").bind("directory:" + name).run();
+  assert.ok((await create()).isError);
+});
