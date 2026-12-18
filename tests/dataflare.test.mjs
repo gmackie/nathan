@@ -30,3 +30,19 @@ test("Dataflare receives only coarse request telemetry and cannot change the aut
   assert.equal(span.name, "auth");
   assert.deepEqual(span.attributes, [{ key: "http.response.status_code", value: { intValue: "403" } }]);
 });
+
+test("both administrator MCP paths share a fixed telemetry label", async t => {
+  const origin = "https://login.example.test";
+  const groups = [];
+  t.mock.method(globalThis, "fetch", async (_, options) => {
+    groups.push(JSON.parse(options.body).resourceSpans[0].scopeSpans[0].spans[0].name);
+    return new Response(null, { status: 204 });
+  });
+  const env = { NATHAN_ISSUER: origin, NATHAN_DATAFLARE_PROJECT: "test", NATHAN_DATAFLARE_SERVER_KEY: "fixture" };
+  for (const path of ["/mcp", "/admin/mcp", "/admin/mcp/other"]) {
+    let sent;
+    await observeNathanRequest(new Request(origin + path), env, { waitUntil(p) { sent = p; } }, async () => new Response());
+    await sent;
+  }
+  assert.deepEqual(groups, ["admin-mcp", "admin-mcp", "other"]);
+});
