@@ -161,6 +161,7 @@ test("the account read shows sessions, sign-in methods, connected apps, access w
 
   const apps = Object.fromEntries(view.access.applications.map(a => [a.id, a]));
   assert.deepEqual(apps.notes, { id: "notes", enabled: true, accessMode: "approved", allowed: true, reason: "granted", roles: ["reader"], permissions: ["notes:read"],
+    tenantAccess: false, requiresMember: false,
     roleDefinitions: [{ key: "reader", permissions: ["notes:read"] }],
     via: [{ role: "reader", type: "group", id: "team", name: "The team" }] });
   assert.deepEqual([apps.wiki.allowed, apps.wiki.reason, apps.wiki.via], [true, "signed_in", []]);
@@ -609,6 +610,7 @@ test("grant preview matches the actual policy after removal and preserves an ove
   assert.equal(previewWithoutGrant(BOB.id, before.notes, 99), null);
   assert.equal(previewWithoutGrant(BOB.id, { ...before.notes, roleDefinitions: undefined }, 0), null);
   assert.equal(previewWithoutGrant(BOB.id, { ...before.notes, roleDefinitions: [] }, 0), null);
+  assert.equal(previewWithoutGrant(BOB.id, { ...before.notes, tenantAccess: undefined }, 0), null);
   const direct = previewWithoutGrant(BOB.id, before.notes, before.notes.via.findIndex(v => v.type === "user"));
   assert.deepEqual(direct.lost, ["notes:write"]);
   assert.deepEqual(direct.permissions, ["notes:read"]);
@@ -623,4 +625,34 @@ test("grant preview matches the actual policy after removal and preserves an ove
   assert.deepEqual(open.roles, []);
   t.deprovision();
   assert.equal(previewWithoutGrant(BOB.id, (await read()).notes, 0), null);
+});
+
+async function checkNotesRemoval(t, type, grantId, reason) {
+  const read = async () => (await account(t)).access.applications.find(app => app.id === "notes");
+  const before = await read();
+  assert.equal(before.allowed, true);
+  const preview = previewWithoutGrant(BOB.id, before, before.via.findIndex(path => path.type === type));
+  t.run("DELETE FROM nathan_rbac_grants WHERE id=?", grantId);
+  const after = await read();
+  assert.equal(after.reason, reason);
+  for (const field of ["allowed", "reason", "permissions", "roles"]) assert.deepEqual(preview[field], after[field]);
+  assert.deepEqual(preview.lost, ["notes:read"]);
+}
+
+test("a provisioned user loses admission with the direct member grant despite a group grant", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('notes','member')");
+  t.run("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('g3','notes','member','user',?,'t')", BOB.id);
+  t.run("INSERT INTO nathan_app_provisions(app_id,external_id_hash,subject_hash,user_id,email) VALUES ('notes','fixture','fixture',?,?)", BOB.id, BOB.email);
+  await checkNotesRemoval(t, "user", "g3", "app_membership_revoked");
+});
+
+test("an effective workspace grant preserves access without retaining app permissions", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_app_claim_profiles(app_id,claim_name,tenants_field,admin_role,tenant_role_order) VALUES ('notes','notes','workspaces','instance_admin',json_array('member'))");
+  t.run("INSERT INTO nathan_rbac_roles(app_id,key,scope) VALUES ('notes','member','tenant')");
+  t.run("INSERT INTO nathan_app_tenants(app_id,key,name,created_by) VALUES ('notes','acme','Acme','studio')");
+  t.run("INSERT INTO nathan_rbac_tenant_grants(app_id,tenant_key,role_key,principal_type,principal_id,source,created_by) " +
+    "VALUES ('notes','acme','member','user',?,'studio','studio')", BOB.id);
+  await checkNotesRemoval(t, "group", "g1", "granted");
 });
