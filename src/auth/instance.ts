@@ -29,7 +29,8 @@ import { allowsUpstreamAppEmail, APP_API_SCOPES, appApiResource, appClaimExtensi
 import { APP_CLAIM_NAME } from "../shared/app-claim.mjs";
 
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE, ...APP_API_SCOPES];
-import {ssoPluginOptions} from "./saml-policy.mjs";
+import { SAML_ACS_ENDPOINT, ssoPluginOptions } from "./saml-policy.mjs";
+import { resumeSamlAuthorization } from "./saml-authorization";
 import { nathanDatabaseHooks } from "./database-hooks";
 import { enrollmentCodeRefusal, enrollmentGuardedD1 } from "./enrollment-code-guard";
 import { admissionBeforeEmailVerification, withInviteeSupersession } from "./admission";
@@ -254,6 +255,12 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         }
       }),
       after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === SAML_ACS_ENDPOINT && ctx.context.newSession) {
+          const next = await resumeSamlAuthorization(ctx.context.responseHeaders?.get("location"),
+            browserOrigin(env), ctx.context.secret, ctx.context.newSession.session.createdAt);
+          if (next) throw ctx.redirect(next);
+          return;
+        }
         if (ctx.path === "/two-factor/verify-totp") {
           const factor = (ctx as typeof ctx & { adminTotp?: TotpFactor }).adminTotp;
           const result = ctx.context.returned as { user?: { id?: string }; token?: string } | null;
