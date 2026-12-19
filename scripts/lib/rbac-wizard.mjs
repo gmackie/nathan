@@ -79,6 +79,8 @@ export async function rbacCommand(args, file, apply) {
       console.log(JSON.stringify(ops, null, 2));
       if (ops.some(o => o.op === "access_mode" && o.key === "any_signed_in") &&
           await ask("This admits EVERY signed-in user to " + appId + ". Type " + appId + " to confirm") !== appId) return false;
+      if (ops.some(o => o.op === "claim.upsert") &&
+          await ask("Configure the Kanbanger app claim and workspace policy. Type " + appId + " to confirm") !== appId) return false;
       if (ops.some(o => o.op.endsWith(".delete")) &&
           await ask("Pruning deletes roles (and their grants) or permissions. Type PRUNE to confirm") !== "PRUNE") return false;
       return yesNo(message);

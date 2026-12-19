@@ -647,10 +647,12 @@ test("a provisioned user loses admission with the direct member grant despite a 
   await checkNotesRemoval(t, "user", "g3", "app_membership_revoked");
 });
 
-// This staging schema predates workspace tables. The main-based lifecycle
-// branch exercises the full workspace grant query and deletion in SQLite.
-test("workspace access alone cannot retain app permissions in a preview", async () => {
-  const app = (await account(setup())).access.applications.find(a => a.id === "notes");
-  const result = previewWithoutGrant(BOB.id, { ...app, tenantAccess: true }, 0);
-  assert.deepEqual(result, { allowed: true, reason: "granted", roles: [], permissions: [], lost: ["notes:read"] });
+test("an effective workspace grant preserves access without retaining app permissions", async () => {
+  const t = setup();
+  t.run("INSERT INTO nathan_app_claim_profiles(app_id,claim_name,tenants_field,admin_role,tenant_role_order) VALUES ('notes','notes','workspaces','instance_admin',json_array('member'))");
+  t.run("INSERT INTO nathan_rbac_roles(app_id,key,scope) VALUES ('notes','member','tenant')");
+  t.run("INSERT INTO nathan_app_tenants(app_id,key,name,created_by) VALUES ('notes','acme','Acme','studio')");
+  t.run("INSERT INTO nathan_rbac_tenant_grants(app_id,tenant_key,role_key,principal_type,principal_id,source,created_by) " +
+    "VALUES ('notes','acme','member','user',?,'studio','studio')", BOB.id);
+  await checkNotesRemoval(t, "group", "g1", "granted");
 });

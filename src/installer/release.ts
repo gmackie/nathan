@@ -1,11 +1,12 @@
 import type { InstallerEnv } from "./env";
+import { MAX_RELEASE_FILES } from "./release-limits.mjs";
 export type ReleaseFile={type:"module"|"migration";name:string;path:string;sha256:string;size:number;contentType:string};
 export type NathanRelease={version:1;release:string;builtAt:string;
   worker:{mainModule:string;compatibilityDate:string;compatibilityFlags:string[];observability:{enabled:boolean}};
   files:ReleaseFile[]};
 const MAX_FILE=12*1024*1024;
 function validateManifest(value:any):NathanRelease {
-  if(!value||value.version!==1||!value.release||!Array.isArray(value.files)||value.files.length>64||
+  if(!value||value.version!==1||!value.release||!Array.isArray(value.files)||value.files.length>MAX_RELEASE_FILES||
     !value.worker?.mainModule||!value.worker?.compatibilityDate)throw Error("Invalid release manifest");
   for(const file of value.files) {
     if(!["module","migration"].includes(file.type)||typeof file.path!=="string"||

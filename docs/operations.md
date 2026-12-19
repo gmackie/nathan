@@ -57,6 +57,30 @@ Use version-pinned Better Auth packages, plugin versions and lockfile. Before up
 - Periodic drift detection of DNS, Workers routes, client redirects and MFA policies.
 - Security update policy and signing-key rollovers supported by Better Auth.
 
+## Reconciling the two 0063 migrations
+
+D1 records the full filename. Keep both `0063_app_tenants.sql` and
+`0063_fleet_owner_start.sql` unchanged. They are independent. The tenant
+migration must precede `0064_app_admin_upstream_isolation.sql`. The next
+available migration number is 0065.
+
+Before upgrading, capture a recovery bookmark and compare the D1 ledger
+and schema with the deployed revision. Use Wrangler's migration list for the
+target database. Check the pending files against the following table.
+
+| Starting history | Expected pending migrations through 0064 |
+| --- | --- |
+| Through 0062 | Both 0063 files, then 0064 |
+| Through 0062 plus fleet | Tenant 0063, then 0064 |
+| Through 0062 plus tenant | Fleet 0063, then 0064 |
+| Tenant 0063 and isolation 0064 | Fleet 0063 |
+
+Stop on unknown files, schema drift or a missing dependency. Never mark a
+migration as applied by editing the ledger. After upgrading, verify all 65
+filenames through 0064, compare the schema with a fresh install, check
+foreign keys and compare client IDs, disabled flags and redirect URIs.
+Application order can differ between installations.
+
 ## Dataflare issuer telemetry
 
 The managed gmacko issuers can export request counts, HTTP 5xx outcomes and latency

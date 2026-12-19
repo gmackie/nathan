@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
+import { AppTenants } from "../../panels/AppTenants.tsx";
 import { apiGet, apiPost } from "../../api.ts";
 import { rbac as confirmations, type Confirmation } from "../../confirmations.ts";
 import {
@@ -11,7 +12,7 @@ const MODES = { approved: "Approved users and groups only", any_signed_in: "Any 
 const PRINCIPALS = { user: "Person", group: "Group" } as const;
 type AccessMode = keyof typeof MODES;
 interface Permission { key: string; description: string; source: string }
-interface Role extends Permission { permissions: string[] }
+interface Role extends Permission { permissions: string[]; scope?: "tenant" | "app" }
 interface Grant { id: string; role: string; principalType: "user" | "group"; principalId: string; label: string | null; createdAt: number }
 interface AccessView { app: { accessMode: AccessMode; enabled: boolean }; permissions: Permission[]; roles: Role[]; grants: Grant[] }
 type Apply = (body: Record<string, unknown>, confirm?: Confirmation) => Promise<void>;
@@ -25,6 +26,7 @@ export function ApplicationAccess({ id, onChange }: { id: string; onChange?: () 
     <ModeSettings key={data.app.accessMode} id={id} current={data.app.accessMode} apply={apply} />
     <Grants id={id} data={data} apply={apply} />
     <RolesAndPermissions id={id} data={data} apply={apply} />
+    <AppTenants app={id} />
     <RoleManifest id={id} data={data} after={() => { void state.reload(); onChange?.(); }} />
     {action.view}
   </>}</Loaded>;
@@ -131,17 +133,19 @@ function RoleManifest({ id, data, after }: { id: string; data: AccessView; after
   const action = useAction();
   const exportText = JSON.stringify({ accessMode: data.app.accessMode,
     permissions: Object.fromEntries(data.permissions.map(p => [p.key, p.description])),
-    roles: Object.fromEntries(data.roles.map(r => [r.key, { description: r.description, permissions: r.permissions }])) }, null, 2);
+    roles: Object.fromEntries(data.roles.map(r => [r.key, { description: r.description, permissions: r.permissions, ...(r.scope ? { scope: r.scope } : {}) }])) }, null, 2);
   const sync = (dryRun: boolean) => {
-    let parsed: { accessMode?: unknown };
+    let parsed: { accessMode?: unknown; claim?: unknown };
     try {
       parsed = JSON.parse(manifest);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
     } catch { void action.run(async () => { throw Error("Enter a JSON object for the RBAC manifest."); }); return; }
     const c = confirmations.sync(id, prune, parsed.accessMode === "any_signed_in");
-    void action.run(() => apiPost("/rbac", { op: "sync", app: id, manifest: parsed, prune, dryRun, ...(dryRun ? {} : { confirm: c.phrase, confirmPrune: c.confirmPrune }) }),
+    void action.run(() => apiPost("/rbac", { op: "sync", app: id, manifest: parsed, prune, dryRun, ...(dryRun ? {} : { confirm: c.phrase, confirmPrune: c.confirmPrune,
+      ...(parsed.claim ? { confirmClaim: "CONFIRM KANBANGER " + id } : {}) }) }),
       dryRun ? { message: "Changes previewed", details: value => <Facts label="Planned changes" value={value} /> }
-        : { confirm: { ...c, phrase: undefined }, message: "Roles applied", after });
+        : { confirm: { ...c, phrase: undefined,
+          question: parsed.claim ? c.question + " This also applies the Kanbanger workspace and invitation policy in the manifest." : c.question }, message: "Roles applied", after });
   };
   return <Section title="Roles as code">
     <details className="nathan-stack"><summary>View as code</summary>

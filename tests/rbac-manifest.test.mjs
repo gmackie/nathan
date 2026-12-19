@@ -108,3 +108,15 @@ test("planning for an unknown application fails", () => {
   const db = database();
   assert.throws(() => planSync(currentState(run(db, currentStateQueries("missing"))), validateManifest(manifest)), /not registered/);
 });
+
+test("the Kanbanger manifest registers the profile and scopes the workspace roles", t => {
+  const db = database();
+  t.after(() => db.close());
+  const template = JSON.parse(readFileSync("templates/apps/kanbanger.json", "utf8"));
+  sync(db, template.rbac);
+  assert.deepEqual(db.prepare("SELECT key,scope FROM nathan_rbac_roles ORDER BY key").all().map(row => [row.key, row.scope]),
+    [["admin", "tenant"], ["guest", "tenant"], ["instance_admin", "app"], ["member", "tenant"], ["owner", "tenant"], ["user", "app"]]);
+  assert.equal(db.prepare("SELECT claim_name FROM nathan_app_claim_profiles").get().claim_name, "kanbanger");
+  assert.deepEqual(sync(db, template.rbac), []);
+  assert.throws(() => validateManifest({ ...template.rbac, claim: { ...template.rbac.claim, adminRole: "owner" } }), /Invalid RBAC manifest/);
+});
