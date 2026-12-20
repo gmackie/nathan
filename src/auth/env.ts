@@ -7,6 +7,7 @@ export type ParentProof = { publicKey: { kty: "EC"; crv: "P-256"; x: string; y: 
 export interface AuthEnv {
   [managementEmail]?: string;
   [ownerInvitation]?: string;
+  NATHAN_FLEET_OWNER_SETUP?: string;
   NATHAN_FLEET_PARENT?: string;
   NATHAN_FLEET_PARENT_ISSUER?: string;
   NATHAN_FLEET_PARENT_SERVICE?: {
@@ -44,6 +45,8 @@ export interface AuthEnv {
   /** Enables authenticator app verification on the dedicated Access-protected management host. */
   NATHAN_MANAGEMENT_AUTHENTICATORS?: "passkey-or-totp";
   NATHAN_ISSUER: string;
+  NATHAN_DATAFLARE_PROJECT?: string;
+  NATHAN_DATAFLARE_SERVER_KEY?: string;
   /** Dedicated installation. NATHAN_ISSUER is the management origin; the named app binding serves NATHAN_APP_ORIGIN. */
   NATHAN_APP_ORIGIN?: string;
   /** Shared issuer's optional Access-protected Studio origin, https://admin.<issuer host>. */

@@ -14,10 +14,14 @@
  * the same D1 batch), aliases and the Full access marker, the tool catalog and its enforcement
  * switch, a manifest import, and removing a dynamically registered client or its connections.
  *
- * The caller (the Studio API router) has already verified an enrolled, stepped-up administrator and
- * same-origin JSON. Every write here is audited: "succeeded" in the batch that makes the change,
- * "rejected" when validation refuses the attempt, "failed" when the batch fails.
+ * Studio verifies the administrator and same-origin JSON. The admin MCP endpoint verifies its own
+ * OAuth audience and administrator session before a catalog review. Both use the same audited
+ * transaction to apply tool additions.
  */
+import { b64url } from "./client-approval";
+import type { McpContext } from "./mcp-context";
+import { requiredConfirm } from "../mcp/protocol.mjs";
+import { constantTimeEqual } from "../shared/security.mjs";
 import { managementEmail, type AuthEnv } from "./env";
 import { audit } from "./admin-service";
 import { isSiteMcpResource, mcpSensitiveScopes, validateMcpAudience } from "./mcp-endpoints";
@@ -103,7 +107,7 @@ async function loadServer(env: AuthEnv, identifierInput: unknown) {
   const [apps, permissions, metadataRows, toolRows] = (await env.DB.batch([
     env.DB.prepare("SELECT id, hostname, enabled, access_mode AS accessMode FROM nathan_applications WHERE id=? LIMIT 1").bind(server.app_id),
     env.DB.prepare("SELECT key, description, source FROM nathan_rbac_permissions WHERE app_id=? ORDER BY key LIMIT 500").bind(server.app_id),
-    env.DB.prepare("SELECT scope, label, description, group_key AS \"group\", requires, sensitive, admin_only AS adminOnly FROM nathan_mcp_scopes WHERE resource=?").bind(identifier),
+    env.DB.prepare("SELECT scope, label, description, group_key AS \"group\", requires, sensitive, admin_only AS adminOnly FROM nathan_mcp_scopes WHERE resource=? ORDER BY scope").bind(identifier),
     env.DB.prepare("SELECT " + TOOL_COLUMNS + " FROM nathan_mcp_tools WHERE resource=? ORDER BY name LIMIT ?").bind(identifier, MAX_TOOLS)
   ])).map(r => (r.results ?? []) as any[]);
   const sensitiveScopes = mcpSensitiveScopes(env, identifier);
@@ -567,15 +571,97 @@ async function toolOperation(env: AuthEnv, body: any, actor: string): Promise<Re
   if (syncPrunes(plan.ops) && body.confirmPrune !== toolPruneConfirmation(identifier)) throw Error("Explicit confirmation required to prune tools");
   if (syncRelaxes(plan.ops) && body.confirmRelax !== toolRelaxConfirmation(identifier)) throw Error("Explicit confirmation required to remove a required scope or switch a tool on");
   if (!plan.ops.length) return { identifier, applied: 0, ...plan };
+  await commitToolSync(env, actor, state, plan.ops);
+
+  return { identifier, applied: plan.ops.length, ...plan };
+}
+
+async function commitToolSync(env: AuthEnv, actor: string, state: ServerState, ops: ReturnType<typeof planToolSync>["ops"], guards: Statement[] = []) {
+  const { identifier, tools } = state;
   // Audited "attempted" before the first change, like the RBAC manifest sync.
   await audit(env, actor, "mcp_tools_sync", identifier, "attempted");
-  try { await env.DB.batch([...toolSyncStatements(identifier, plan.ops, tools, actor), touchServer(identifier)].map(s => prepare(env, s))); }
+
+  try { await env.DB.batch([...guards, ...toolSyncStatements(identifier, ops, tools, actor), touchServer(identifier)].map(s => prepare(env, s))); }
   catch (error) {
     await audit(env, actor, "mcp_tools_sync", identifier, "failed").catch(() => {});
+
     if (error && typeof error === "object") auditedFailures.add(error);
     throw error;
   }
-  return { identifier, applied: plan.ops.length, ...plan };
+}
+
+// The review covers the complete catalog, including tools omitted from the proposed additions.
+function requireReviewedTools(state: ServerState, expiresAt: number): Statement {
+  const rows = state.toolRows.map(t => [t.name, t.title, t.description, t.effect, t.provider, t.scopes, t.enabled, t.source, t.created_at, t.updated_at]);
+
+  return {
+    sql: "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
+      "SELECT lower(hex(randomblob(16))),'system','mcp_tool_conflict',?1,NULL WHERE unixepoch()>=?2 " +
+      "OR NOT EXISTS (SELECT 1 FROM nathan_mcp_resources r JOIN nathan_applications a ON r.app_id=a.id " +
+      "WHERE r.identifier=?1 AND r.enabled=1 AND r.tool_enforcement=1 AND r.updated_at=?3 AND a.enabled=1 AND a.hostname=?4 AND a.access_mode=?5) " +
+      "OR (SELECT count(*) FROM nathan_mcp_tools WHERE resource=?1)<>json_array_length(?6) " +
+      "OR EXISTS (SELECT " + TOOL_COLUMNS + " FROM nathan_mcp_tools WHERE resource=?1 " +
+      "EXCEPT SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,value->>8,value->>9 FROM json_each(?6))",
+    params: [state.identifier, expiresAt, state.server.updated_at, state.app?.hostname, state.app?.accessMode, JSON.stringify(rows)]
+  };
+}
+
+export type McpRequestContext = McpContext & { resource: string };
+
+/** Admin MCP can only add scoped reads. A preview never accepts options that change Studio policy. */
+export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContext, input: {
+  app: string; identifier: string; tools: unknown;
+}, approval?: string) {
+  const state = await loadServer(env, input.identifier);
+  const { identifier, app, server, tools } = state;
+
+  if (!app || app.id !== input.app || app.enabled !== 1 || server.enabled !== 1 ||
+      server.tool_enforcement !== 1 || isSiteMcpResource(env, identifier))
+    throw Error("Invalid target: choose an enabled remote server with enforced tool rules on the specified application");
+
+  const manifest = validateToolManifest(input.tools);
+
+  if (!manifest.length) throw Error("Invalid catalog: provide at least one reviewed tool");
+
+  for (const tool of manifest) {
+    if (tool.effect !== "read" || !tool.scopes.length || tool.enabled !== undefined)
+      throw Error("Invalid catalog: only explicitly reviewed, scoped reads are allowed");
+
+    if (tool.scopes.some(scope => !state.scopeSet.has(scope))) throw Error("Unknown scope in tool catalog");
+    const existing = tools.find(t => t.name === tool.name);
+
+    if (existing && (!existing.enabled || existing.provider !== "app" || existing.effect !== "read" ||
+        storedScopes(existing.scopes) !== storedScopes(tool.scopes)))
+      throw Error("Invalid catalog: an existing tool is disabled or has different permissions");
+  }
+
+  const additions = manifest.filter(tool => !tools.some(existing => existing.name === tool.name));
+  const plan = planToolSync(tools, additions, state.scopeSet);
+
+  if (plan.ops.some(op => op.op !== "tool.create")) throw Error("Invalid catalog: only additions are allowed");
+
+  const expiresAt = approval === undefined ? Math.min(nowSeconds() + 300, principal.expiresAt) : Number(approval.split(".")[0]);
+
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowSeconds()) throw Error("Invalid or expired review. Preview the catalog again.");
+
+  if (!env.BETTER_AUTH_SECRET) throw Error("Missing catalog review signing key");
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(env.BETTER_AUTH_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+
+  const snapshot = JSON.stringify(["nathan:catalog:reads:v1", env.NATHAN_ISSUER, principal.resource, principal.actor,
+    principal.clientId, principal.sessionId, expiresAt, identifier, app, server.updated_at, server.aliases, server.full_scope,
+    state.permissions, state.metadataRows, state.toolRows, manifest]);
+
+  const review = expiresAt + "." + b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(snapshot))));
+
+  if (approval === undefined) return { identifier, app: app.id, additions, unchanged: manifest.length - additions.length,
+    expiresAt, review, confirm: requiredConfirm("nathan_mcp_catalog_publish", { identifier, review }) };
+
+  if (!constantTimeEqual(review, approval)) throw Error("Invalid review. Preview the current catalog again.");
+
+  if (plan.ops.length) await commitToolSync(env, principal.actor, state, plan.ops, [requireScopeCatalog(state), requireReviewedTools(state, expiresAt)]);
+
+  return { identifier, app: app.id, applied: plan.ops.length };
 }
 
 // ---- writes: dynamically registered clients --------------------------------------------------------

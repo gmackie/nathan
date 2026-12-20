@@ -88,7 +88,7 @@ export async function handleDirectory(request: Request, env: AuthEnv, auth: any)
  * nathan:directory.read for the directory resource. The secret is returned once. Admin-only (checked
  * by the caller) and audited.
  */
-export async function createDirectoryClient(auth: any, env: AuthEnv, headers: Headers, input: any, actor: string) {
+export async function createDirectoryClient(auth: any, env: AuthEnv, headers: Headers, input: any, actor: string, reservation?: string) {
   const name = typeof input?.name === "string" ? input.name.trim() : "";
   const refuse = async (message: string) => {
     await audit(env, actor, "directory_client_create", name.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 100) || "-", "rejected").catch(() => {});
@@ -106,6 +106,9 @@ export async function createDirectoryClient(auth: any, env: AuthEnv, headers: He
         token_endpoint_auth_method: "client_secret_basic",
         client_credentials_scopes: [DIRECTORY_SCOPE],
         resources: [directoryResource(env)],
+        // Only the admin MCP handler supplies this server-side reservation. Migration 0056
+        // holds the new credential disabled until its encrypted handoff is committed.
+        ...(reservation ? { metadata: { nathan_client_registration: reservation } } : {}),
         skip_consent: false
       }
     });

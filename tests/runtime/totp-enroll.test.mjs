@@ -7,7 +7,7 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { hashPassword, symmetricEncrypt } from "better-auth/crypto";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { authWorker, randomKey, insertSession, cookiesOf, enrollAdmin } from "./helpers.mjs";
 
 const HOST = "login.example.test", ORIGIN = "https://" + HOST, SECRET = randomKey() + randomKey();
@@ -143,11 +143,22 @@ test("an already signed-in administrator can verify an existing app without rota
   const session = await insertSession(database, SECRET, subject);
   const clients = () => worker.dispatchFetch(ORIGIN + "/studio/api/v1/clients", { headers: { Cookie: session.cookie } });
   assert.equal((await clients()).status, 403);
+  const params = new URLSearchParams({ response_type: "code", client_id: "nathan-mcp", prompt: "consent",
+    redirect_uri: "http://127.0.0.1:40012/callback", scope: "openid nathan:read", resource: ORIGIN + "/mcp", state: randomKey(),
+    code_challenge_method: "S256", code_challenge: createHash("sha256").update(randomKey()).digest("base64url") });
+  const hop = await worker.dispatchFetch(ORIGIN + "/api/auth/oauth2/authorize?" + params,
+    { redirect: "manual", headers: { Cookie: session.cookie } });
+  const grant = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
+  const consent = async () => (await worker.dispatchFetch(grant, { headers: { Cookie: session.cookie } })).text();
+  const initial = await consent();
+  assert.match(initial, /data-consent-totp/);
+  assert.doesNotMatch(initial, /data-passkey-step-up|data-consent="allow"/);
   const { createOTP } = await import("@better-auth/utils/otp");
   const check = await worker.dispatchFetch(ORIGIN + "/api/auth/two-factor/verify-totp", {
     method: "POST", headers: { Cookie: session.cookie, Origin: ORIGIN, "Content-Type": "application/json" },
     body: JSON.stringify({ code: await createOTP(secret).totp(), trustDevice: false })
   });
   assert.equal(check.status, 200);
+  assert.match(await consent(), /data-consent="allow"/);
   assert.equal((await clients()).status, 200);
 });

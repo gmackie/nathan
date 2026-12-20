@@ -1,5 +1,7 @@
 # Admin MCP server
 
+For same-owner parent, child and app onboarding, start with [the local fleet MCP server](fleet-mcp.md). The individual CLI and manual steps below remain available for recovery and other configurations.
+
 For the new **Tools, Tasks, Events, Resources, Prompts, and Capabilities** workspace, People/approval read tools, and current extensions, see [MCP workspace](mcp-workspace.md). Open it in Studio at `#/mcp-server`.
 
 This page covers Nathan's own administration endpoint. To protect **your** application's MCP server (`<application root>/mcp`) with per-scope consent and a tool catalog that Nathan's SDK enforces inside the application, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).
@@ -30,7 +32,13 @@ The row is created from `NATHAN_ISSUER` on the first authorization request that 
 
 The client grants nothing by itself. A token is issued only after a signed-in user consents, and `/mcp` still requires everything below: a verified, allowlisted administrator whose token `sid` is a live session passing admin assurance, plus step-up and a confirm string for writes.
 
-**Agent sign-in without a local listener.** The agent creates a PKCE verifier and sends the owner to:
+**Sign in without copying URLs.** Use the registered client callback. For the built-in client, start a loopback listener on an available port and use `http://127.0.0.1:<port>/callback` as the exact redirect URI for both authorization and token exchange. Validate the returned state and issuer and redeem the code with the original S256 verifier. T3 Code uses its own registered callback.
+
+When administrator verification has expired, choose **Use your passkey** on the grant page. An enrolled authenticator app is also offered where policy permits it. Nathan checks the current session again, shows the same request and waits for **Allow**. **Deny** needs no extra verification. A cancelled prompt grants nothing. An expired authorization request still needs to be restarted by the client.
+
+On a mounted MCP site, selecting **groups:manage** may require a passkey. Verification keeps the checkbox choices and replaces the one-time ticket for the new session without extending its lifetime. Choose **Allow selected access** to finish, or clear the group permission to continue with read access.
+
+**Fallback for agents without a local listener.** The agent creates a PKCE verifier and sends the owner to:
 
 ```text
 https://<issuer host>/api/auth/oauth2/authorize?response_type=code&client_id=nathan-mcp
@@ -109,12 +117,41 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
   | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\` |
   | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name> FOR <audience>\` |
+  | `nathan_directory_client_create` (`name`, `sealTo`) | `CONFIRM DIRECTORY CLIENT <name>` |
+
+  A directory reader can read this issuer’s entire directory, including group membership and application roles. Use a separate name and one-time public P-256 key for each consumer and environment. Nathan fixes the grant to `client_credentials`, the scope to `nathan:directory.read` and the audience to the issuer origin plus `/directory`. Only a stepped-up administrator with MCP writes enabled can issue it. The client starts disabled and becomes active in the same transaction that stores the encrypted handoff. This uses the existing reservations and trigger in migrations 0037 and 0056.
+
+  For automation, `deliverDirectoryClient` in [scripts/lib/directory-client.mjs](../scripts/lib/directory-client.mjs) takes a pinned issuer, a client name, the current tool names, an authenticated MCP call function and a protected delivery callback. The callback receives the client ID and secret in memory and must acknowledge the matching ID after storage. The helper returns only the ID and delivery status.
+
+  The result contains `clientId`, `name`, `tokenRequest` and `handoff`. Pick up the JWE once at the expected issuer origin’s `/mcp/handoff`. Validate its key thumbprint, issuer, client ID, handoff ID, expiry and `registration: "directory"` before delivering directly to protected storage. Never log the response or copy the secret through chat. After an uncertain result, reconcile the client and delivery receipt before retrying. A retry can reclaim an unlinked reservation after one hour only if no client has its name or registration marker. Nathan audits the recovery. Existing clients, including renamed clients, retain their reservations. Disable a lost or superseded client in Studio and verify the directory rejects its access token. Delete the retired client in Studio before reusing the name. Switching off the tool prevents future registrations and leaves existing clients unchanged.
+
 
   These are narrower than Studio: \`nathan_app_register\` never changes an existing application's hostname, any-signed-in access is Studio-only, an identifier whose trailing-slash twin is registered is refused, remote MCP servers and audiences are never moved to another application, and removing a server or revoking a user's MCP connection stays in Studio.
 
 Every write checks current admin status, current session status, account role, the scope, and an explicit operation-specific confirmation. Successful and unsuccessful write attempts are recorded in \`nathan_security_audit\`.
 
 **Scope limitation:** Changing a client's disabled status may not revoke access tokens previously issued to it; token expiry or separate token revocation is necessary.
+
+## Publishing read tools over admin MCP
+
+Use `nathan_mcp_resources_list` to check the application, exact resource identifier and available scopes. The application and server must be enabled, with tool enforcement on. Review each tool against the upstream catalog first. Nathan checks the declared effect and permissions but cannot verify what the upstream implementation does.
+
+For example, send this input to `nathan_mcp_catalog_preview` for an example server that exposes `bob__list` and `cloudflare__get`.
+
+```json
+{
+  "app": "dashboard",
+  "identifier": "https://dashboard.example.test/mcp",
+  "tools": {
+    "bob__list": { "effect": "read", "scopes": ["mcp:call"] },
+    "cloudflare__get": { "effect": "read", "scopes": ["mcp:call"] }
+  }
+}
+```
+
+Check `additions` and `unchanged`. Each tool needs an explicit read effect and at least one current scope. Matching tools stay unchanged. Disabled tools and conflicting permissions block the request. To publish, send the same arguments to `nathan_mcp_catalog_publish` with the returned `review` and exact `confirm`. Use the same administrator session, client and MCP endpoint. The review expires after five minutes or at access token expiry, whichever comes first. Preview again after a catalog edit.
+
+Publication requires admin MCP writes. It only adds entries in Identity Studio. It leaves upstream connections, write controls, grants and existing tools untouched. Preview the same input again to verify that no additions remain.
 
 ## Switching a tool off in Identity Studio
 

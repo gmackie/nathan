@@ -46,6 +46,7 @@ async function signInAndConsent(flow, cookie = admin.cookie) {
   const location = new URL(first.headers.get("Location") ?? (await first.json()).url, ORIGIN);
   assert.equal(location.origin + location.pathname, ORIGIN + "/consent", "nathan-mcp never skips consent");
   assert.equal(location.searchParams.get("client_id"), "nathan-mcp");
+  await (await fetchIt(location.href, { headers: { Cookie: cookie } })).text();
   const response = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(location.search) }) });
@@ -120,7 +121,7 @@ test("other redirects, a missing verifier and a non-admin user get nothing", asy
     body: new URLSearchParams({ grant_type: "authorization_code", code: callback.searchParams.get("code"), redirect_uri: "http://127.0.0.1:41000/callback",
       client_id: "nathan-mcp", code_verifier: randomKey() + randomKey(), resource: ORIGIN + "/mcp" }).toString() });
   assert.notEqual(stolen.status, 200);
-  // A signed-in non-administrator can consent, but /mcp refuses the token.
+  // Stop an ineligible grant at consent before returning an unusable token.
   await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,?,?,\'user\')')
     .bind("u-plain", "Plain", "plain@example.test", new Date().toISOString(), new Date().toISOString()).run();
   const plain = await insertSession(db, SECRET, "u-plain");
@@ -128,9 +129,10 @@ test("other redirects, a missing verifier and a non-admin user get nothing", asy
   const first = await authorizeHop(plainFlow.url, plain.cookie);
   const location = first.headers.get("Location") ?? "";
   if (/\/consent/.test(location)) {
-    const callback2 = await signInAndConsent(plainFlow, plain.cookie);
-    const token = await redeem(callback2, plainFlow, "http://127.0.0.1:41001/callback");
-    assert.equal((await tools(token)).status, 401);
+    const blocked = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+      headers: { Cookie: plain.cookie, Origin: ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(new URL(location,ORIGIN).search) }) });
+    assert.equal(blocked.status,403);
   } else {
     assert.ok(!/[?&]code=/.test(location), "no code for a non-administrator");
   }
@@ -185,4 +187,84 @@ test("the consent page warns that this is administrator access and names the des
   const html = await (await fetchIt(consent.href, { headers: { Cookie: admin.cookie } })).text();
   assert.match(html, /administrator access/);
   assert.match(html, /oauth\/agent-callback/);
+});
+
+test("a stale administrator can verify on the signed grant and return to the original PKCE callback", async () => {
+  const { passkeySignIn, softwarePasskey } = await import("./passkey-authenticator.mjs");
+  const key = softwarePasskey();
+  await db.prepare("UPDATE passkey SET publicKey=?,credentialID=? WHERE userId='admin-1'").bind(key.publicKey, key.credentialId).run();
+  const stale = await insertSession(db, SECRET, "admin-1");
+  await db.prepare("INSERT INTO nathan_admin_assurance(session_id,user_id,method,verified_at) VALUES (?,'admin-1','passkey',unixepoch()-901)").bind(stale.id).run();
+  const redirectUri = "http://127.0.0.1:43218/callback";
+  const flow = authorizeUrl({ redirectUri });
+  const hop = await authorizeHop(flow.url, stale.cookie);
+  const grant = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
+  const page = async cookie => (await fetchIt(grant.href, { headers: { Cookie: cookie } })).text();
+  const submit = (cookie, accept) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+    headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(grant.search) }) });
+  const html = await page(stale.cookie);
+  assert.match(html, /data-passkey-step-up/);
+  assert.match(html, /data-consent="deny"/);
+  assert.doesNotMatch(html, /data-consent="allow"|data-consent-totp/);
+  const refused = await submit(stale.cookie, true);
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).code, "CONSENT_VERIFICATION_REQUIRED");
+  const modified = new URL(grant);
+  modified.searchParams.set("state", "different");
+  const invalid = await fetchIt(modified.href, { headers: { Cookie: stale.cookie } });
+  assert.equal(invalid.status, 400);
+  assert.doesNotMatch(await invalid.text(), /data-passkey-step-up/);
+  const fresh = await passkeySignIn(mf, ORIGIN, key, "admin-1");
+  const resumed = await page(fresh.cookie);
+  assert.doesNotMatch(resumed, /data-passkey-step-up/);
+  assert.match(resumed, /data-consent="allow"/);
+  assert.equal((await submit(stale.cookie, true)).status, 403, "another session cannot borrow the verification");
+  const callback = new URL((await (await submit(fresh.cookie, true)).json()).url);
+  assert.equal(callback.origin + callback.pathname, redirectUri);
+  const access = await redeem(callback, flow, redirectUri);
+  assert.equal(JSON.parse(Buffer.from(access.split(".")[1], "base64url")).sid, fresh.id);
+  assert.equal((await tools(access)).status, 200);
+  await db.prepare("DELETE FROM nathan_admin_assurance WHERE session_id=?").bind(fresh.id).run();
+  assert.equal((await submit(fresh.cookie, true)).status, 403, "recheck on Allow");
+  const denial = new URL((await (await submit(fresh.cookie, false)).json()).url);
+  assert.equal(denial.searchParams.get("error"), "access_denied");
+  assert.equal(denial.searchParams.get("state"), flow.state);
+  assert.equal(denial.searchParams.has("code"), false);
+});
+
+test("a second eligible administrator cannot take over another account's signed consent on reload or Allow", async () => {
+  const { passkeySignIn, softwarePasskey } = await import("./passkey-authenticator.mjs");
+  const key = softwarePasskey();
+  const run = (sql, ...params) => db.prepare(sql).bind(...params).run();
+  await run("INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt,role) VALUES ('peer','Peer','peer@example.test',1,datetime('now'),datetime('now'),'admin')");
+  await run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES ('peer','peer@example.test','admin-1')");
+  await run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk-peer',?,'peer',?,0,'singleDevice',0)", key.publicKey, key.credentialId);
+  await run("INSERT INTO twoFactor(id,secret,backupCodes,userId,verified) VALUES ('tf-peer','x','x','peer',1)");
+  const stale = await insertSession(db, SECRET, "admin-1");
+  const start = async cookie => {
+    const response = await authorizeHop(authorizeUrl({ redirectUri: "http://127.0.0.1:43219/callback" }).url, cookie);
+    const location = new URL(response.headers.get("Location") ?? (await response.json()).url, ORIGIN);
+    assert.equal(location.pathname, "/consent");
+    return {
+      view: session => fetchIt(location.href, { headers: { Cookie: session.cookie } }),
+      submit: (session, accept = true) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
+        headers: { Cookie: session.cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(location.search) }) })
+    };
+  };
+  const grant = await start(stale.cookie);
+  assert.match(await (await grant.view(stale)).text(), /data-passkey-step-up/);
+  const peer = await passkeySignIn(mf, ORIGIN, key, "peer");
+  assert.equal((await grant.submit(peer)).status, 403);
+  assert.equal((await grant.view(peer)).status, 403);
+  assert.equal((await grant.submit(peer)).status, 403);
+  assert.match(await (await grant.view(admin)).text(), /data-consent="allow"/);
+  assert.equal((await grant.submit(peer)).status, 403, "stale tab after another account signed in");
+  const denied = await grant.submit(stale, false);
+  assert.equal(new URL((await denied.json()).url).searchParams.get("error"), "access_denied");
+  const own = await start(peer.cookie);
+  assert.equal((await own.submit(peer)).status, 403, "Allow cannot create a first-view binding");
+  assert.match(await (await own.view(peer)).text(), /data-consent="allow"/);
+  assert.equal((await own.submit(peer)).status, 200);
 });

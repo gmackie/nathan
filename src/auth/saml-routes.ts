@@ -5,6 +5,7 @@
  * additive routing change.
  */
 import { browserOrigin, managementEmail, type AuthEnv } from "./env";
+import { SAML_AUTHORIZATION_RETURN } from "./saml-authorization";
 import { audit, isAdminPrincipal } from "./admin-service";
 import { mayAdminister } from "./bootstrap";
 import { samlProviderFromPath, samlConnectionUsable, resolveSsoConnection, inspectSamlMessage, formDataMatches } from "./saml-policy.mjs";
@@ -123,7 +124,13 @@ export async function handleSamlRoutes(request:Request,env:AuthEnv,auth:any,url:
     const headers=new Headers({"Content-Type":"application/json",Origin:issuer.origin});
     for(const h of ["Cookie","User-Agent","cf-connecting-ip"]){const v=request.headers.get(h);if(v)headers.set(h,v);}
     let callbackURL = "/";
-    if (body.oauth_query === undefined) {
+    if (body.oauth_query !== undefined && target.type === "saml") {
+      // Better Auth carries callbackURL in server-side RelayState. Its social
+      // sign-in continuation does not run on a SAML assertion callback.
+      if (typeof body.oauth_query !== "string" || !body.oauth_query || body.oauth_query.length > 6144)
+        return reject(400, "Invalid SAML authorization request");
+      callbackURL = SAML_AUTHORIZATION_RETURN + "?" + body.oauth_query;
+    } else if (body.oauth_query === undefined) {
       if (env[managementEmail] && body.setup === "passkey") callbackURL = "/security?setup=admin#passkeys-section";
       else if (body.studio === true) callbackURL = "/studio";
     }

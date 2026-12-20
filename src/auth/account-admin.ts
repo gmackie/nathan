@@ -40,7 +40,7 @@ import { issuerOf } from "./rbac";
 import { applyMcpOperation } from "./mcp-oauth";
 import { adminProtection, otherActiveAdmins, otherActiveAdminsCount, scimBanReason } from "./scim/lifecycle";
 import { scimUserOperation } from "./scim/reviews";
-import { directoryQueries, directoryView, auditStatement } from "../shared/rbac-store.mjs";
+import { directoryQueries, directoryView, roleDefinitions, auditStatement } from "../shared/rbac-store.mjs";
 import { timestampMs, userBanned } from "../shared/token-claims.mjs";
 
 type Statement = { sql: string; params: unknown[] };
@@ -197,10 +197,11 @@ export async function accountView(env: AuthEnv, idInput: unknown, viewer: { user
     // Who wrote the current administrator block, from this module's own audit row.
     statement("SELECT actor, created_at AS at FROM nathan_security_audit WHERE target=? AND action='account_block' AND outcome='succeeded' " +
       "ORDER BY created_at DESC LIMIT 1", id),
+    statement("SELECT app_id FROM nathan_active_app_provisions WHERE user_id=?", id),
     ...access
   ]);
   const rows = results.map(r => (r.results ?? []) as any[]);
-  const [users, links, flags, sessionRows, accounts, passkeys, totp, consents, refreshTokens, accessTokens, clients, mcp, blocks] = rows;
+  const [users, links, flags, sessionRows, accounts, passkeys, totp, consents, refreshTokens, accessTokens, clients, mcp, blocks, provisions] = rows;
   const user = users[0] as UserRow | undefined;
   if (!user) throw new AccountRefusal("Unknown account", true);
   const link = (links[0] ?? null) as LinkRow | null;
@@ -240,11 +241,24 @@ export async function accountView(env: AuthEnv, idInput: unknown, viewer: { user
   };
   count(refreshTokens, "refreshTokens"); count(accessTokens, "accessTokens");
 
-  const view = directoryView({ issuer: issuerOf(env), observedAt: new Date(now).toISOString(), results: rows.slice(rows.length - access.length) });
+  const snapshot = rows.slice(rows.length - access.length);
+  const context = { issuer: issuerOf(env), observedAt: new Date(now).toISOString() };
+  const view = directoryView({ ...context, results: snapshot });
+  // Resolve tenant-only access with the same policy, groups and verified email.
+  // Do not expose workspace identities or treat tenant roles as app roles.
+  const withoutAppGrants = snapshot.slice();
+  withoutAppGrants[2] = [];
+  const fallback = directoryView({ ...context, results: withoutAppGrants });
+  // Same D1 batch as the decision. Only expose definitions for the person's
+  // effective roles, and only to this privileged Studio projection.
+  const roleRows = snapshot[4];
   const groupName = new Map<string, string>((view?.groups ?? []).map((g: any) => [g.id, g.name]));
   const applications = Object.entries(view?.applications ?? {}).map(([appId, decision]: [string, any]) => ({
     id: appId, enabled: decision.enabled, accessMode: decision.accessMode, allowed: decision.allowed, reason: decision.reason,
     roles: decision.roles, permissions: decision.permissions,
+    tenantAccess: fallback?.applications[appId]?.reason === "granted",
+    requiresMember: provisions.some(p => p.app_id === appId),
+    roleDefinitions: roleDefinitions(roleRows.filter(r => r.app === appId && decision.roles.includes(r.key))),
     // Why: every grant that reaches this person for the application, directly or through a group.
     via: (view?.grants ?? []).filter((g: any) => g.app === appId)
       .map((g: any) => ({ role: g.role, type: g.via.type, id: g.via.id, ...(g.via.type === "group" ? { name: groupName.get(g.via.id) ?? null } : {}) }))

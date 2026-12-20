@@ -6,7 +6,10 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { authWorker, cookiesOf, randomKey, studioShell } from "./helpers.mjs";
+import { createHash } from "node:crypto";
+import { makeSignature } from "better-auth/crypto";
+import { signedOAuthQuery } from "../../src/auth/oauth-query.mjs";
+import { authWorker, browserRedirect, cookiesOf, randomKey, studioShell } from "./helpers.mjs";
 import { makeCertificate } from "../fixtures/x509.mjs";
 import { idpMetadata, authnRequestId, samlResponse } from "../fixtures/saml-idp.mjs";
 
@@ -207,6 +210,7 @@ test("creating a connection through Studio registers it disabled with Nathan's S
     metadataXml: idpMetadata({ entityID: IDP, ssoUrl: "https://idp.acme.example/sso", certB64s: [idp.certB64] })
   }));
   assert.equal(created.enabled, false);
+  assert.doesNotMatch(await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text(), /data-sso=/);
   assert.equal(created.domainVerified, false);
   assert.deepEqual(created.sp, { entityId: SP_ENTITY, acsUrl: ACS, metadataUrl: SP_ENTITY });
   assert.equal(created.verification.txtHost, "_better-auth-token-" + PID + "." + DOMAIN);
@@ -269,6 +273,7 @@ test("Better Auth's DNS TXT check verifies the domain only with the issued token
 test("enabling after domain verification opens SSO for the domain", async () => {
   const enabled = await ok(await studio("/studio/api/saml/status", { providerId: PID, enabled: true, confirm: "CONFIRM ENABLE SAML " + PID }));
   assert.equal(enabled.enabled, true);
+  assert.match(await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text(), /data-sso=/);
   assert.equal(await auditCount("saml_connection_enable", "succeeded"), 1);
 });
 
@@ -280,6 +285,74 @@ test("SP-initiated SAML login creates a session in workerd", async () => {
   assert.equal(user.v, 1, "just-in-time users inside the verified domain have a verified email");
   const account = await db.prepare('SELECT "providerId" AS p FROM "account" WHERE "providerId"=?').bind(PID).first();
   assert.ok(account, "SAML account linked to the connection");
+});
+async function samlAuthorization(skipConsent) {
+  const client = "saml-" + randomKey().slice(0, 8);
+  const redirect = "https://app.example.test/callback";
+  await db.prepare('INSERT INTO "oauthClient"("id","clientId","redirectUris","disabled","skipConsent","tokenEndpointAuthMethod","requirePKCE","subjectType","createdAt","updatedAt") VALUES (?,?,?,0,?,\'none\',1,\'public\',?,?)')
+    .bind("oc-" + client, client, JSON.stringify([redirect]), Number(skipConsent), Date.now(), Date.now()).run();
+  const verifier = randomKey() + randomKey(), state = randomKey(), nonce = randomKey();
+  const query = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: redirect,
+    scope: "openid profile email", state, nonce, code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    code_challenge_method: "S256", ...(skipConsent ? {} : { prompt: "login consent", max_age: "0" }) });
+  const login = await browserRedirect(mf, ORIGIN + "/api/auth/oauth2/authorize?" + query);
+  assert.equal(login.pathname, "/sign-in");
+  const oauth_query = signedOAuthQuery(login.search);
+  assert.ok(oauth_query);
+  const { id, relayState } = await startLogin("jane@" + DOMAIN, { oauth_query });
+  const response = await post(samlResponse(good({ inResponseTo: id })), relayState);
+  assert.equal(response.status, 302);
+  const token = sessionCookie(response);
+  assert.ok(token);
+  const cookie = "__Secure-nathan.session_token=" + token;
+  let next = new URL(response.headers.get("location"), ORIGIN);
+  assert.equal(next.origin + next.pathname, ORIGIN + "/api/auth/oauth2/authorize");
+  assert.equal(next.searchParams.get("nonce"), nonce);
+  assert.equal(next.searchParams.get("code_challenge"), query.get("code_challenge"));
+  assert.equal(next.searchParams.has("sig"), false);
+  next = await browserRedirect(mf, next, cookie);
+  if (!skipConsent) {
+    assert.equal(next.origin + next.pathname, ORIGIN + "/consent");
+    assert.ok(!next.searchParams.has("code"));
+    const approved = await ok(await studio("/api/auth/oauth2/consent", { accept: true, oauth_query: signedOAuthQuery(next.search) }, cookie));
+    next = new URL(approved.url);
+  }
+  assert.equal(next.origin + next.pathname, redirect);
+  assert.equal(next.searchParams.get("state"), state);
+  assert.ok(next.searchParams.get("code"));
+  const issued = await ok(await mf.dispatchFetch(ORIGIN + "/api/auth/oauth2/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: client, grant_type: "authorization_code", redirect_uri: redirect,
+      code: next.searchParams.get("code"), code_verifier: verifier }).toString()
+  }));
+  assert.ok(issued.id_token);
+  const claims = JSON.parse(Buffer.from(issued.id_token.split(".")[1], "base64url").toString());
+  assert.equal(claims.nonce, nonce);
+  assert.equal(claims.aud, client);
+}
+
+test("SAML returns the signed application request through the issuer with PKCE", () => samlAuthorization(true));
+test("SAML preserves consent while completing a fresh login prompt", () => samlAuthorization(false));
+
+test("a forged OAuth query cannot start SAML or supply a return URL", async () => {
+  const response = await studio("/sign-in/sso/start", { email: "jane@" + DOMAIN,
+    oauth_query: "redirect_uri=https%3A%2F%2Fevil.example&sig=invalid" }, "");
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get("location"), null);
+});
+
+test("the ACS refuses expired authorization even after a valid SAML login", async () => {
+  // The raw SSO endpoint accepts a callback without an oauth_query. The ACS
+  // must independently verify the return marker before resuming authorization.
+  const expired = new URLSearchParams({ client_id: "expired", exp: "1" });
+  expired.set("sig", await makeSignature(expired.toString(), SECRET));
+  const start = await ok(await studio("/api/auth/sign-in/sso", {
+    providerId: PID, providerType: "saml", callbackURL: "/sign-in/sso/return?" + expired
+  }, ""));
+  const response = await post(samlResponse(good({ inResponseTo: authnRequestId(start.url) })),
+    new URL(start.url).searchParams.get("RelayState"));
+  assert.ok(sessionCookie(response));
+  assert.equal(response.headers.get("location"), ORIGIN + "/sign-in?error=invalid_authorization");
 });
 
 test("shared enterprise sign-in honors the Studio destination and keeps passkey setup on the management host", async () => {
@@ -596,8 +669,8 @@ test("Studio and sign-in pages carry the SAML UI with valid scripts", async () =
     "CONFIRM ENABLE SAML ", "CONFIRM RETIRE CERTIFICATE "])
     assert.ok(studioCode.includes(control), control);
   const signIn = await (await mf.dispatchFetch(ORIGIN + "/sign-in")).text();
-  assert.ok(signIn.includes("Sign in with SSO"));
-  assert.ok(signIn.includes('<form class="nathan-form" data-sso=""'), "the SSO form");
+  assert.doesNotMatch(signIn, /Sign in with SSO|data-sso=/, "the last connection is disabled");
+  assert.match(signIn, /data-passkey=/);
   // NATH-38: no inline code on the Kumo sign-in page; the SSO start lives in the SRI-pinned sign-in island.
   assert.doesNotMatch(signIn, /<script nonce="[^"]+">/, "no inline script");
   const island = /<script type="module" src="(\/__nathan\/ui\/sign-in-[A-Za-z0-9]+\.js)" integrity="sha384-[^"]+" nonce="[^"]+"><\/script>/.exec(signIn)?.[1];
@@ -605,4 +678,20 @@ test("Studio and sign-in pages carry the SAML UI with valid scripts", async () =
   const code = await (await mf.dispatchFetch(ORIGIN + island)).text();
   assert.ok(code.includes("/sign-in/sso/start"));
   execFileSync(process.execPath, ["--input-type=module", "--check"], { input: code });
+});
+
+test("hosted SSO appears for a verified OIDC connection without exposing its domain", async () => {
+  await db.prepare(`INSERT INTO "ssoProvider"(id,issuer,"userId","providerId",domain,"domainVerified","oidcConfig")
+    SELECT 'pilot','https://work.example.test',"userId",'pilot','work.example.test',0,'{}'
+    FROM "ssoProvider" WHERE "providerId"=?`).bind(PID).run();
+  try {
+    const html = async () => (await mf.dispatchFetch(ORIGIN + "/sign-in")).text();
+    assert.doesNotMatch(await html(), /data-sso=/);
+    await db.prepare('UPDATE "ssoProvider" SET "domainVerified"=1 WHERE id=?').bind("pilot").run();
+    const page = await html();
+    assert.match(page, /data-sso=/);
+    assert.doesNotMatch(page, /work\.example\.test/);
+  } finally {
+    await db.prepare('DELETE FROM "ssoProvider" WHERE id=?').bind("pilot").run();
+  }
 });

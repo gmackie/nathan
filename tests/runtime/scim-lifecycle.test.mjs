@@ -903,3 +903,68 @@ test("NATH-62..65 end to end: SCIM attributes fill a rule group; owners act with
   assert.ok(kinds.includes("group.frozen") && kinds.includes("group.unfrozen"), JSON.stringify(kinds));
   assert.ok((await all("SELECT action FROM nathan_security_audit WHERE actor='u-grp-owner'")).some(r => r.action === "group_unfreeze"));
 });
+
+test("NATH-80: a directory transfer changes two app decisions and a frozen team cannot retain a departed member", async t => {
+  const enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+  const push = async (id, attributes) => {
+    const email = id + "@acme.example";
+    await user(id, email);
+    return ok(await scim("acme", "POST", "/Users", { ...entra.createUser, userName: email,
+      externalId: "pilot-" + id, emails: [{ primary: true, type: "work", value: email }], [enterprise]: attributes }), 201);
+  };
+  const change = async (person, path, value) => ok(await scim("acme", "PATCH", "/Users/" + person.id,
+    { schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations: [{ op: "Replace", path, value }] }));
+  const eventually = async (check, label) => {
+    const start = performance.now();
+    while (performance.now() - start < 10_000) {
+      if (await check()) return Math.ceil(performance.now() - start);
+      await sleep(80);
+    }
+    assert.fail("Timed out waiting for " + label);
+  };
+  await ok(await resync("acme"));
+  const manager = await push("pilot-manager", { department: "Finance" });
+  const staff = [];
+  for (let i = 0; i < 20; i++)
+    staff.push(await push("pilot-" + i, { department: "Pilot Finance", manager: { value: manager.id } }));
+  const session = await insertSession(db, BETTER_AUTH_SECRET, "pilot-manager");
+  const people = (path, cookie = session.cookie) => auth.fetch(AUTH_ORIGIN + "/people/api/" + path, { headers: { Cookie: cookie } });
+  const chart = (await ok(await people("chart?id=pilot-manager"))).data;
+  assert.equal(chart.reports.length, 20);
+  assert.doesNotMatch(JSON.stringify(chart), /@acme\.example/);
+  await user("pilot-customer", "pilot-customer@example.test");
+  const customer = await insertSession(db, BETTER_AUTH_SECRET, "pilot-customer");
+  assert.equal((await people("search?q=pilot", customer.cookie)).status, 403);
+  const group = (id, department) => studio("/studio/api/v1/groups", {
+    op: "group.create", id, name: department, kind: "rule", owner: "pilot-manager@acme.example",
+    rule: { match: { attribute: "department", op: "eq", value: department } }
+  });
+  await ok(await group("pilot-finance", "Pilot Finance"));
+  await ok(await group("pilot-ops", "Pilot Operations"));
+  await sql("INSERT INTO nathan_applications(id,hostname,enabled,access_mode) VALUES ('ops','ops.example.test',1,'approved')");
+  await sql("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('ops','viewer')");
+  for (const [app, source] of [["billing", "pilot-finance"], ["ops", "pilot-ops"]])
+    await sql("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES (?,?,'viewer','group',?,'test')", source, app, source);
+  const access = async id => (await ok(await auth.fetch(AUTH_ORIGIN + "/studio/api/v1/users/account?id=" + id,
+    { headers: { Cookie: admin.cookie } }))).data.access.applications.filter(a => a.allowed).map(a => a.id);
+  assert.deepEqual(await access("pilot-0"), ["billing"]);
+  const mover = await login("pilot-0"), leaver = await login("pilot-19");
+  for (const cookie of [mover, leaver]) assert.equal((await viaGateway(cookie)).status, 200);
+  const transfer = () => change(staff[0], enterprise + ":department", "Pilot Operations");
+  await transfer();
+  const deny = async cookie => [401, 403].includes((await viaGateway(cookie)).status);
+  const transferMs = await eventually(() => deny(mover), "gateway to deny former team member");
+  await eventually(async () => JSON.stringify(await access("pilot-0")) === '["ops"]', "operations access");
+  await transfer();
+  assert.deepEqual(await access("pilot-0"), ["ops"]);
+  for (let i = 1; i < 6; i++) await change(staff[i], enterprise + ":department", "Pilot Operations");
+  await eventually(async () => (await one("SELECT state FROM nathan_groups WHERE id='pilot-finance'")).state === "frozen", "six of twenty held");
+  assert.equal((await viaGateway(leaver)).status, 200);
+  await change(staff[19], "active", "False");
+  const departureMs = await eventually(() => deny(leaver), "gateway to deny departed employee");
+  await eventually(async () => !await one("SELECT 1 FROM nathan_group_members WHERE group_id='pilot-finance' AND user_id='pilot-19'"), "removal during freeze");
+  assert.equal((await people("person?id=pilot-19")).status, 404);
+  assert.deepEqual(await access("pilot-19"), []);
+  assert.deepEqual(await access("pilot-18"), ["billing"]);
+  t.diagnostic("Local gateway denial after SCIM responses (1 s cache), transfer " + transferMs + " ms, departure " + departureMs + " ms");
+});

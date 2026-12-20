@@ -22,6 +22,8 @@
 import type { AuthEnv } from "./env";
 import { makeSignature } from "better-auth/crypto";
 import { audit } from "./admin-service";
+import { adminAssurance } from "./bootstrap";
+import { createDirectoryClient, directoryResource, DIRECTORY_SCOPE } from "./directory";
 import { applyTokenOperation } from "./tokens";
 import { markStudioEnableReason } from "./client-approval";
 import { adminOnlyMcpResource, ensureMcpClientLink, nathanMcpResources } from "./mcp-endpoints";
@@ -30,7 +32,7 @@ import {
   adminMcpClientBody, adminMcpClientScopes, adminMcpResource, type ClientFacts
 } from "./client-lifecycle";
 import {
-  registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
+  hashClientSecret, registrationKey, clientName, clientAuth, validateRedirectUris, importSealKey, sealPayload, validClientId,
   newHandoffId, validHandoffId, HANDOFF_TTL_SECONDS,
   registrationPurpose, validateAdminMcpRedirects, applicationTypeFor, ADMIN_MCP_PURPOSE
 } from "../mcp/client-registration.mjs";
@@ -168,7 +170,7 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
   if (confidential && args.sealTo === undefined) throw Error("Confidential clients need sealTo (run `node scripts/nathan.mjs client key`)");
   if (!confidential && args.sealTo !== undefined) throw Error("Public clients have no secret; omit sealTo");
   // Refuse a bad key before anything is created.
-  if (confidential) await importSealKey(args.sealTo);
+  const recipient = confidential ? await importSealKey(args.sealTo) : null;
   await refuseRealmHosts(env, redirectUris);
 
   return audited(env, principal.actor, "mcp_client_register", key, async () => {
@@ -188,9 +190,16 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
       if (existing.purpose !== purpose) throw Error(key + " is already registered with purpose " + existing.purpose + "; use another app or stage label");
       if (existing.redirectUris === null) throw Error("The client registered for " + key + " no longer exists; delete it with nathan_client_delete first");
       const current: string[] = JSON.parse(existing.redirectUris);
+      // If the registration reply was lost, only the original actor and recipient
+      // can locate the same unspent envelope. Never mint or rotate on a retry.
+      const handoff = recipient && args.requirePasskeyApproval === true && existing.disabled === 1
+        ? await env.DB.prepare("SELECT id, key_thumbprint AS keyThumbprint, expires_at AS expiresAt " +
+          "FROM nathan_mcp_secret_handoffs WHERE client_id=? AND created_by=? AND key_thumbprint=? AND expires_at>unixepoch()")
+          .bind(existing.client_id, principal.actor, recipient.thumbprint).first() : null;
       await audit(env, principal.actor, "mcp_client_register", key + " client=" + existing.client_id, "existing");
       return {
         created: false, registration: key, purpose, clientId: existing.client_id, issuer: issuer(env), disabled: existing.disabled === 1,
+        ...(handoff ? { handoff: { ...handoff, pickup: origin(env) + "/mcp/handoff" } } : {}),
         redirectUris: current, tokenEndpointAuthMethod: existing.tokenEndpointAuthMethod,
         redirectUrisMatch: current.length === redirectUris.length && current.every((u, i) => u === redirectUris[i]),
         note: "Already registered; no secret was issued. If the secret was never delivered, use nathan_client_rotate_secret. " +
@@ -223,9 +232,10 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
       // An admin MCP client grants administrator access to whoever completes its sign-in, so only a
       // person in Identity Studio may enable it (nathan_client_set_disabled refuses).
       const linked = await env.DB.prepare(
-        "UPDATE nathan_mcp_client_registrations SET client_id=?, linked_at=unixepoch(), studio_enable_required=? " +
+        "UPDATE nathan_mcp_client_registrations SET client_id=?, linked_at=unixepoch(), studio_enable_required=?, studio_enable_reasons=? " +
         "WHERE registration_key=? AND claim_token=? AND client_id IS NULL RETURNING client_id"
-      ).bind(clientId, adminMcp ? 1 : 0, key, claimToken).first();
+      ).bind(clientId, adminMcp || args.requirePasskeyApproval === true ? 1 : 0,
+        args.requirePasskeyApproval === true ? "fleet_setup" : null, key, claimToken).first();
       if (!linked) throw Error("Registration of " + key + " was taken over by another call; retry to read its result");
       // Park the sealed secret and record success together.
       await env.DB.batch([
@@ -236,7 +246,7 @@ export async function registerClient(env: AuthEnv, auth: any, principal: McpPrin
       if (adminMcp) return {
         created: true, registration: key, purpose, clientId, issuer: issuer(env), disabled: true, redirectUris,
         tokenEndpointAuthMethod: method, resource: adminMcpResource(env), adminEndpoint: adminOnlyMcpResource(env), scopes: adminMcpClientScopes(env),
-        next: "An administrator enables this client in Identity Studio (Applications). Then configure the MCP client with " +
+        next: "Request passkey approval with nathan_client_set_disabled (disabled: false) and check nathan_client_approval_status. Then configure the MCP client with " +
           "url " + adminMcpResource(env) + ", OAuth client ID " + clientId + " and scopes nathan:read (add nathan:admin for writes, " +
           "offline_access for refresh tokens). Every sign-in shows the consent screen."
       };
@@ -366,6 +376,82 @@ export async function pickupHandoff(request: Request, env: AuthEnv) {
   // audit failure must not lose the (already deleted) handoff.
   await audit(env, "handoff_pickup", "mcp_secret_handoff", row.client_id + " issued_by=" + row.created_by + " ip=" + ip.slice(0, 64), "picked_up").catch(() => {});
   return new Response(JSON.stringify({ sealed: row.sealed, clientId: row.client_id, keyThumbprint: row.key_thumbprint }), { status: 200, headers });
+}
+
+/** Directory credentials have a fixed scope and resource. They are never ordinary API clients. */
+export async function createSealedDirectoryClient(env: AuthEnv, auth: any, principal: McpPrincipal, args: Args) {
+  // Directory readers cover the entire issuer, even when ordinary admin step-up is optional.
+  if (!principal.sessionId || !(await adminAssurance(env, principal.actor, principal.sessionId, true)).ok)
+    throw Error("Recent administrator verification required");
+  const name = typeof args.name === "string" ? args.name.trim() : "";
+  if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name) || args.confirm !== "CONFIRM DIRECTORY CLIENT " + name)
+    throw Error("Invalid directory client name or confirmation");
+  await importSealKey(args.sealTo);
+  return asAdminSession(env, auth, principal, async headers => {
+    // One reservation per name across retries and concurrent administrators. Studio deletion
+    // releases it via removalStatements. Never reissue a secret in response to a replay.
+    const reservation = "directory:" + name;
+    // A terminated Worker may leave a name without a client. Recover only an
+    // abandoned reservation. A renamed client still owns its metadata marker.
+    const unclaimed = `NOT EXISTS (SELECT 1 FROM oauthClient WHERE name=? OR
+      CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.nathan_client_registration') END=?)`;
+    const recovery = crypto.randomUUID();
+    const [, , held] = await env.DB.batch<{ created_at: number }>([
+      env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
+        SELECT ?, ?, 'directory_reservation_recovered', registration_id, 'succeeded'
+        FROM nathan_client_registrations
+        WHERE registration_id=? AND client_id IS NULL AND redirect_uri='[]'
+          AND created_at <= unixepoch()-3600
+          AND ${unclaimed}`)
+        .bind(recovery, principal.actor, reservation, name, reservation),
+      env.DB.prepare(`DELETE FROM nathan_client_registrations WHERE registration_id=?
+        AND EXISTS (SELECT 1 FROM nathan_security_audit WHERE id=?)`).bind(reservation, recovery),
+      env.DB.prepare(`INSERT INTO nathan_client_registrations(registration_id, requested_by, redirect_uri)
+        SELECT ?, ?, '[]' WHERE ${unclaimed}
+        ON CONFLICT(registration_id) DO NOTHING RETURNING created_at`).bind(reservation, principal.actor, name, reservation)
+    ]);
+    const createdAt = held.results[0]?.created_at;
+    if (typeof createdAt !== "number") throw Error("Directory client name already in use or awaiting reconciliation");
+    let clientId: string | undefined;
+    try {
+      const made = await createDirectoryClient(auth, env, headers, { name, confirm: args.confirm }, principal.actor, reservation);
+      if (typeof made.client_id !== "string" || !made.client_id) throw Error();
+      const id: string = made.client_id;
+      clientId = id;
+      if (typeof made.client_secret !== "string" || !made.client_secret) throw Error();
+      const delivery = await prepareHandoff(env, args.sealTo, principal.actor, id, "directory", made.client_secret);
+      await commit(env, [
+        guardedSuccess(env, principal.actor, "directory_client_handoff", id, id,
+          'c."disabled"=1 AND c."userId"=? AND c."name"=? AND json_extract(c.metadata,?)=? ' +
+          `AND c.clientSecret=? AND c.tokenEndpointAuthMethod='client_secret_basic'
+           AND c.grantTypes=json_array('client_credentials') AND c.clientCredentialsScopes=json_array(?)
+           AND (SELECT COUNT(*) FROM oauthClientResource WHERE clientId=c.clientId)=1
+           AND EXISTS (SELECT 1 FROM oauthClientResource WHERE clientId=c.clientId AND resourceId=?)
+           AND EXISTS (SELECT 1 FROM nathan_client_registrations
+             WHERE registration_id=? AND requested_by=? AND client_id IS NULL AND created_at=?)`,
+          [principal.actor, name, "$.nathan_client_registration", reservation, await hashClientSecret(made.client_secret),
+            DIRECTORY_SCOPE, directoryResource(env), reservation, principal.actor, createdAt]),
+        env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=?").bind(clientId, reservation),
+        ...delivery.statements,
+        env.DB.prepare('UPDATE "oauthClient" SET disabled=0 WHERE "clientId"=?').bind(clientId)
+      ]);
+      return { clientId, name, tokenRequest: made.tokenRequest, handoff: delivery.handoff };
+    } catch {
+      // A disabled client must remain linked so Studio deletion releases its name.
+      // Leave a successful but unacknowledged commit untouched. Never expose provider errors.
+      await env.DB.batch([
+        env.DB.prepare('UPDATE nathan_client_registrations SET client_id=(SELECT "clientId" FROM "oauthClient" ' +
+          'WHERE "userId"=? AND disabled=1 AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,?) END=?) ' +
+          'WHERE registration_id=? AND requested_by=? AND client_id IS NULL AND created_at=?')
+          .bind(principal.actor, "$.nathan_client_registration", reservation, reservation, principal.actor, createdAt),
+        env.DB.prepare(`DELETE FROM nathan_client_registrations WHERE registration_id=? AND requested_by=?
+          AND client_id IS NULL AND created_at=? AND ${unclaimed}`)
+          .bind(reservation, principal.actor, createdAt, name, reservation)
+      ]).catch(() => {});
+      await audit(env, principal.actor, "directory_client_handoff", clientId ?? name, "failed").catch(() => {});
+      throw Error("Directory client delivery was not confirmed. Reconcile the registration before retrying.");
+    }
+  });
 }
 
 /**

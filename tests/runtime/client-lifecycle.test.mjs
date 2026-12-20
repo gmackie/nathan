@@ -92,6 +92,7 @@ async function code(clientId, redirectUri, options = {}) {
   let next = started.location, consented = false;
   if (next?.pathname === "/consent") {
     consented = true;
+    await (await worker.fetch(next.href, { headers: { Cookie: options.cookie ?? member.cookie } })).text();
     const accepted = await studioPost(worker, ORIGIN, "/api/auth/oauth2/consent", { accept: true, oauth_query: next.search.slice(1) }, options.cookie ?? member.cookie);
     assert.equal(accepted.status, 200, await accepted.clone().text());
     next = new URL((await accepted.json()).url);

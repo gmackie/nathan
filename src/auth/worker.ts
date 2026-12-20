@@ -1,3 +1,4 @@
+import { observeNathanRequest } from "./dataflare";
 import { serveUiAsset } from "../ui/assets.ts";
 import { pruneReviewSessions, withoutReviewSession } from "./review-login";
 import { handleOwnerGroupsApi, type OwnerSession } from "./groups/owner-api";
@@ -7,6 +8,7 @@ import { handlePublishedPeopleApi } from "./people/published-api";
 import { peoplePage } from "../ui/pages/people/PeoplePage.tsx";
 import { runGroupWork } from "./groups/engine";
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { consentCheck, consentScopes, consentSubject } from "./consent-assurance";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { emailEnabled, emailSignIn } from "./email-sign-in";
 import { beginEmailSignIn as beginSingleAppSignIn, clientIp, finishEmailSignIn as finishSingleAppSignIn } from "./single-app";
@@ -20,6 +22,7 @@ import {isRawManagementEndpoint} from "./management-boundary.mjs";
 import { managementPassword, managementPasswordPath, passwordTarget } from "./management-password";
 import { parseCookie } from "../shared/security.mjs";
 import { expireFleetInvitations } from "./fleet/invitations";
+import { fleetOwner, fleetOwnerCookie } from "./fleet/owner-start";
 import { showChildConsent } from "./fleet/consent";
 import { proveInvitation } from "./fleet/enrollment-proof";
 import { isFleetOperator } from "./env";
@@ -34,6 +37,7 @@ import { totpQrResponse } from "./totp-qr";
 import {effectiveAdminPolicy,managementAllowsTotp,tightenAdminPolicy} from "./security-policy";
 import {handleScim} from "./scim/gateway";
 import {listScimConnections,createScimConnection,setScimConnectionEnabled,rotateScimToken} from "./scim/admin";
+import { hasSsoConnection } from "./saml-policy.mjs";
 import {samlProtocolGate,handleSamlRoutes} from "./saml-routes";
 export { NathanAppAuth } from "./app-auth";
 export {NathanScimDirectory} from "./scim/directory";
@@ -128,6 +132,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   }
   const socialProviders=await loadSocialCredentials(env);
   const auth = createAuth(env,socialProviders);
+  if (url.pathname === "/security/fleet/start" || url.pathname === "/security/fleet/claim")
+    return fleetOwner(request, env, auth, url.pathname.endsWith("/start"));
   if (url.pathname === managementPasswordPath) return managementPassword(request,env,auth);
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
@@ -210,7 +216,8 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const providers = enabledProviderIds(socialProviders);
     const query = signedOAuthQuery(url.search);
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
-    return signInPage(providers, env.ENABLE_PASSWORD === "true", env.ENTERPRISE_SSO === "true",
+    const showSso = env.ENTERPRISE_SSO === "true" && await hasSsoConnection(env.DB);
+    return signInPage(providers, env.ENABLE_PASSWORD === "true", showSso,
       { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders),
         appearance: await hostedAppearance(env, url.search),
         managementAccount: env[managementEmail],
@@ -222,11 +229,18 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const verified = await verifyOAuthQueryParams(url.search.slice(1), secret);
     const clientId = url.searchParams.get("client_id") ?? "Application";
     const scope = url.searchParams.get("scope") ?? "";
-    const administratorAccess = scope.split(/\s+/).some(value => value === "nathan:read" || value === "nathan:admin");
+    const scopes = consentScopes(scope, url.searchParams.getAll("resource"));
+    const current = verified && (scopes.admin || scopes.group)
+      ? await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers })) : null;
+    if (current && !await consentSubject(env, url.searchParams, current.user.id, true))
+      return reject(403, "Account changed. Restart authorization with the original account.");
+    const check = verified ? await consentCheck(env, current, scopes) : null;
+    if (check?.owner === "claim" && (clientId !== NATHAN_MCP_CLIENT_ID ||
+        !parseCookie(request.headers.get("Cookie"), fleetOwnerCookie))) check.owner = "restart";
     return consentPage(Boolean(verified), clientId, scope,
-      { issuer: issuer.host, appearance: await hostedAppearance(env, url.search),
+      { issuer: issuer.host, check, account: current?.user?.email, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.
-        ...(verified && clientId === NATHAN_MCP_CLIENT_ID && administratorAccess
+        ...(verified && clientId === NATHAN_MCP_CLIENT_ID && scopes.admin
           ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
   }
   // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.
@@ -771,7 +785,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
     env.DB.prepare("DELETE FROM nathan_email_sign_ins WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_delivery_order WHERE expires_at<=unixepoch()"),
     env.DB.prepare("DELETE FROM nathan_email_flow_requests WHERE expires_at<=unixepoch()"),
-    env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*') AND unixepoch(expiresAt)<=unixepoch()")
+    env.DB.prepare("DELETE FROM verification WHERE (identifier GLOB 'nathan-email:*' OR identifier GLOB 'hosted-email-*' OR identifier GLOB 'nathan-consent:*') AND unixepoch(expiresAt)<=unixepoch()")
   ]);
   await pruneRbacChanges(env);
   await pruneMcp(env);
@@ -786,7 +800,7 @@ export async function runNathanMaintenance(event: ScheduledController, env: Auth
 }
 
 export default {
-  fetch: handleNathanRequest,
+  fetch: (request: Request, env: AuthEnv, ctx: ExecutionContext) => observeNathanRequest(request, env, ctx, handleNathanRequest),
   scheduled: runNathanMaintenance
 };
 

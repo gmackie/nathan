@@ -11,8 +11,9 @@ import { callMcpReadTool, readCatalog, readMcpResource, getMcpPrompt, completeMc
   MCP_RESOURCES, MCP_RESOURCE_TEMPLATES, MCP_PROMPTS } from "./mcp-read-model";
 import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWorkNegotiation } from "./mcp-work";
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
-import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient } from "./mcp-clients";
-import { readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
+import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient, createSealedDirectoryClient } from "./mcp-clients";
+import type { McpRequestContext } from "./mcp-management";
+import { syncCatalogReads, readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
 import { clientApprovalStatus } from "./client-approval";
 import { executeMemberTool, MemberToolRefusal } from "./member-mcp-tools";
 import { MEMBER_READ_TOOLS, MEMBER_WRITE_TOOLS, memberTool } from "../mcp/member-tools.mjs";
@@ -67,9 +68,9 @@ async function limit(env:AuthEnv,actor:string){
   ).bind(key,(bucket+2)*60).first<{request_count:number}>();
   return Boolean(row && row.request_count<=60);
 }
-async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:any,principal:McpContext) {
+async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:any,principal:McpRequestContext) {
   if(name==="nathan_status")return {
-    issuer:issuer(env),resource:resource(env),
+    issuer:issuer(env),resource:principal.resource ?? resource(env),
     features:{oidc:true,mcp:MCP_VERSION,mcpStandardVersions:[...STANDARD_MCP_VERSIONS],enterpriseSso:env.ENTERPRISE_SSO==="true"},
     mcpWritesEnabled:env.NATHAN_MCP_WRITE_ENABLED==="true"
   };
@@ -85,6 +86,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
   if(name==="nathan_audit_recent")return {events:await recentAudit(env)};
   if(name==="nathan_app_access_get")return readAppAccess(env,args);
   if(name==="nathan_mcp_resources_list")return listMcpResources(env);
+  if(name==="nathan_mcp_catalog_preview")return syncCatalogReads(env,principal,args,false);
   if(name==="nathan_client_approval_status")return clientApprovalStatus(env,args.clientId);
   // NATH-65: the MCP principal is a stepped-up Nathan administrator (authenticatedPrincipal).
   const admin={userId:principal.actor,admin:true};
@@ -123,9 +125,11 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     if(name==="nathan_app_rbac_sync")return syncAppRbac(env,args,principal.actor);
     if(name==="nathan_role_grant")return grantRole(env,args,principal.actor);
     if(name==="nathan_role_revoke")return revokeRole(env,args,principal.actor);
+    if(name==="nathan_mcp_catalog_publish")return syncCatalogReads(env,principal,args,true);
     if(name==="nathan_mcp_resource_register")return registerMcpResource(env,args,principal.actor);
     if(name==="nathan_mcp_resource_set_enabled")return setMcpResourceEnabled(env,args,principal.actor);
     if(name==="nathan_token_audience_register")return registerAudience(env,auth,principal,args);
+    if(name==="nathan_directory_client_create")return createSealedDirectoryClient(env,auth,principal,args);
     if(name==="nathan_machine_client_create")return createMachineClient(env,auth,principal,args);
     // NATH-65: group writes go through the same service (and its audit) as Studio.
     const groupOp:Record<string,(a:any)=>any>={
@@ -259,7 +263,7 @@ export async function mcpServerInventory(env:AuthEnv,context:McpContext,source:"
 }
 
 /** One execution path for both wire versions. Private OA commands are deliberately absent. */
-async function callTool(name:string,rawArgs:unknown,params:any,env:AuthEnv,auth:any,principal:McpContext,negotiation:McpWorkNegotiation){
+async function callTool(name:string,rawArgs:unknown,params:any,env:AuthEnv,auth:any,principal:McpRequestContext,negotiation:McpWorkNegotiation){
   try{
     const args=toolInput(env,name,rawArgs);
     const work=await dispatchMcpWork(env,principal,"tools/call",{...params,name,arguments:args},negotiation);
@@ -281,7 +285,7 @@ const withoutMeta=(params:any)=>{
   const {_meta,...rest}=params;return rest;
 };
 /** Returns a current-protocol result; legacy adaptation is explicit at the response boundary. */
-async function dispatchMcp(method:string,params:any,env:AuthEnv,auth:any,principal:McpContext,negotiation:McpWorkNegotiation):Promise<any>{
+async function dispatchMcp(method:string,params:any,env:AuthEnv,auth:any,principal:McpRequestContext,negotiation:McpWorkNegotiation):Promise<any>{
   const input=withoutMeta(params);
   if(method==="server/discover"){
     if(Object.keys(input).length)throw new McpReadError("Discovery accepts only request metadata");
@@ -360,9 +364,11 @@ export async function handleMcp(request:Request,env:AuthEnv,auth:any){
   if(request.method!=="POST")return new Response(null,{status:405,headers:{Allow:"POST"}});
   const source=request.headers.get("Origin");
   if(source&&source!==new URL(env.NATHAN_ISSUER).origin)return new Response("Cross-origin calls denied",{status:403});
-  let principal:McpContext|null;
-  try{principal=await authenticatedMcpContext(request,env,auth,new URL(env.NATHAN_ISSUER).origin+path,byRole);}catch{return unauthorized(env,path);}
-  if(!principal)return unauthorized(env,path);
+  const audience=new URL(env.NATHAN_ISSUER).origin+path;
+  let verified:McpContext|null;
+  try{verified=await authenticatedMcpContext(request,env,auth,audience,byRole);}catch{return unauthorized(env,path);}
+  if(!verified)return unauthorized(env,path);
+  const principal={...verified,resource:audience};
   if(!await limit(env,principal.actor))return new Response("Rate limit exceeded",{status:429});
   let parsed:any;
   try{
@@ -386,7 +392,7 @@ export async function handleMcp(request:Request,env:AuthEnv,auth:any){
 }
 
 /** NATH-68 compatibility stays stateless and shares the same live principal and native services. */
-async function standardMcp(request:Request,parsed:unknown,env:AuthEnv,auth:any,principal:McpContext){
+async function standardMcp(request:Request,parsed:unknown,env:AuthEnv,auth:any,principal:McpRequestContext){
   let decoded:{kind:string;message:any;version:string};
   try{decoded=decodeStandardRequest(request,parsed);}
   catch{return Response.json(mcpError(null,-32600,"Invalid MCP request or unsupported protocol version"),{status:400,headers:RESPONSE_HEADERS});}

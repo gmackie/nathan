@@ -56,3 +56,47 @@ Use version-pinned Better Auth packages, plugin versions and lockfile. Before up
 - Third-party email delivery and outage behavior.
 - Periodic drift detection of DNS, Workers routes, client redirects and MFA policies.
 - Security update policy and signing-key rollovers supported by Better Auth.
+
+## Reconciling the two 0063 migrations
+
+D1 records the full filename. Keep both `0063_app_tenants.sql` and
+`0063_fleet_owner_start.sql` unchanged. They are independent. The tenant
+migration must precede `0064_app_admin_upstream_isolation.sql`. The next
+available migration number is 0065.
+
+Before upgrading, capture a recovery bookmark and compare the D1 ledger
+and schema with the deployed revision. Use Wrangler's migration list for the
+target database. Check the pending files against the following table.
+
+| Starting history | Expected pending migrations through 0064 |
+| --- | --- |
+| Through 0062 | Both 0063 files, then 0064 |
+| Through 0062 plus fleet | Tenant 0063, then 0064 |
+| Through 0062 plus tenant | Fleet 0063, then 0064 |
+| Tenant 0063 and isolation 0064 | Fleet 0063 |
+
+Stop on unknown files, schema drift or a missing dependency. Never mark a
+migration as applied by editing the ledger. After upgrading, verify all 65
+filenames through 0064, compare the schema with a fresh install, check
+foreign keys and compare client IDs, disabled flags and redirect URIs.
+Application order can differ between installations.
+
+## Dataflare issuer telemetry
+
+The managed gmacko issuers can export request counts, HTTP 5xx outcomes and latency
+to Observe. The production project is `nathan`, and the staging project is
+`nathan-staging`. Create or verify those projects at `https://observe.gmac.io`.
+Set `NATHAN_DATAFLARE_SERVER_KEY` as a Worker secret through the stage's deployment
+secret store. Use the Observe server ingest key. Requests are sent only when both
+the project and key are present.
+
+The exporter sends a fixed route group, HTTP status, timestamps and random span
+identifiers. It omits request URLs, headers, bodies, response contents, account
+identifiers and exceptions. The credential pages require no client script.
+Delivery runs in the background and has a short timeout.
+
+Verify on staging before enabling the production secret. Request `/healthz` and
+OIDC discovery, then check the project's OTLP endpoint metrics in Dataflare.
+Confirm the `health` and `auth` groups receive traffic and inspect a stored span
+for the expected attributes. Remove the stage's export secret and redeploy to
+pause export.

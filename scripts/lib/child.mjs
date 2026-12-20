@@ -64,7 +64,7 @@ export const manifestPath = plan => plan.dir + "/child.json";
 export const configPath = plan => plan.dir + "/wrangler.auth.jsonc";
 
 /** The child's Wrangler configuration, modelled on deploy/kanbanger-beta (NATH-55). */
-export function renderWranglerConfig(plan, { databaseId, parentWorker } = {}) {
+export function renderWranglerConfig(plan, { databaseId, parentWorker, fleetOwnerSetup, enableMcpWrites } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(databaseId ?? "")) throw Error("A verified D1 database UUID is required");
   if (!/^[a-f0-9]{32}$/.test(plan.accountId ?? "")) throw Error("accountId is required");
   const config = {
@@ -91,7 +91,8 @@ export function renderWranglerConfig(plan, { databaseId, parentWorker } = {}) {
       NATHAN_SECURITY_PROFILE: "standard",
       NATHAN_ADMIN_STEPUP_REQUIRED: "true",
       NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp",
-      NATHAN_MCP_WRITE_ENABLED: "false",
+      NATHAN_MCP_WRITE_ENABLED: enableMcpWrites === true ? "true" : "false",
+      ...(fleetOwnerSetup === true ? { NATHAN_FLEET_OWNER_SETUP: "true" } : {}),
       ENABLE_PASSWORD: "false",
       ENABLE_EMAIL_OTP: "false",
       ENTERPRISE_SSO: "false"
@@ -370,7 +371,7 @@ export async function provisionChild(plan, deps) {
   }
   manifest = manifestFor(plan, databaseId, { zoneId: state.zone.id, ...(deps.parentWorker ? { parentWorker: deps.parentWorker } : {}) });
   await writeOwned(fs, manifestPath(plan), JSON.stringify(manifest, null, 2) + "\n");
-  await writeOwned(fs, configPath(plan), renderConfigFile(plan, { databaseId, parentWorker: deps.parentWorker }));
+  await writeOwned(fs, configPath(plan), renderConfigFile(plan, { databaseId, parentWorker: deps.parentWorker, fleetOwnerSetup: deps.fleetOwnerSetup, enableMcpWrites: deps.enableMcpWrites }));
 
   // 2. Schema and the owner reservation. Both are idempotent.
   await run("npx", ["wrangler", "d1", "migrations", "apply", plan.databaseName, "--remote", "--config", configPath(plan)]);
