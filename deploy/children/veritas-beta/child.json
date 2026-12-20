@@ -1,0 +1,16 @@
+{
+  "kit": "nathan-child/v1",
+  "app": "veritas",
+  "stage": "beta",
+  "hostname": "id.beta.veritas.forgegraf.com",
+  "issuer": "https://id.beta.veritas.forgegraf.com/api/auth",
+  "appHost": "beta.veritas.forgegraf.com",
+  "parentIssuer": "https://id.gmac.io/api/auth",
+  "accountId": "c07a7e704db1808e1fff91bed2b1cd49",
+  "instanceName": "Veritas beta",
+  "workerName": "nathan-veritas-beta-auth",
+  "databaseName": "nathan-veritas-beta-auth",
+  "databaseId": "54343ea3-1651-4f7c-880e-6fac78c7ec42",
+  "zoneId": "8298ca7f182ebc11789a64e431024eef",
+  "parentWorker": "nathan-prod-auth"
+}
