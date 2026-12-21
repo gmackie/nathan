@@ -206,24 +206,25 @@ test("a switch that cannot be read fails closed", async t => {
 
 const preview = "nathan_mcp_catalog_preview", publish = "nathan_mcp_catalog_publish";
 
-function catalogSetup(t) {
+function catalogSetup(t, app = "dashboard", host = "dashboard.example.test", identifier = "https://" + host + "/mcp") {
   const s = setup(t, { NATHAN_MCP_WRITE_ENABLED: "true", BETTER_AUTH_SECRET: "local-test-only-approval-signing-material" });
-  const identifier = "https://dashboard.example.test/mcp";
+
+  if (app !== "dashboard") s.run("INSERT INTO nathan_applications(id,hostname,enabled) VALUES (?,?,1)", app, host);
   const read = { effect: "read", scopes: ["mcp:call"] };
-  const input = { identifier, app: "dashboard", tools: { bob__list: read, cloudflare__get: read } };
-  s.run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES ('dashboard','mcp:call','Use tools','code')");
-  s.run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,'dashboard','admin')", identifier);
-  s.run("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by,tool_enforcement) VALUES (?,'dashboard','Dashboard','admin',1)", identifier);
+  const input = { identifier, app, tools: { bob__list: read, cloudflare__get: read } };
+  s.run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES (?,'mcp:call','Use tools','code')", app);
+  s.run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,'admin')", identifier, app);
+  s.run("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by,tool_enforcement) VALUES (?,?,?,'admin',1)", identifier, app, app);
   const call = async (name, args, scope) => (await s.standard("tools/call", { name, arguments: args }, scope)).body.result;
   const tools = () => s.all("SELECT name,effect,enabled,scopes FROM nathan_mcp_tools WHERE resource=? ORDER BY name", identifier);
 
-  const review = async () => {
-    const result = await call(preview, input);
+  const review = async (proposal = input) => {
+    const result = await call(preview, proposal);
     assert.ok(result?.structuredContent, JSON.stringify(result));
     const { review, confirm } = result.structuredContent;
     assert.ok(confirm.includes(identifier) && confirm.includes(review));
 
-    return { ...input, review, confirm };
+    return { ...proposal, review, confirm };
   };
 
   return { ...s, identifier, input, read, call, tools, review };
@@ -307,4 +308,73 @@ test("an intervening catalog edit invalidates a review even during the atomic pu
   assert.deepEqual(s.tools().find(t => t.name === "paused"), { name: "paused", effect: "write", enabled: 0, scopes: "[]" });
   s.run("UPDATE nathan_mcp_resources SET tool_enforcement=0 WHERE identifier=?", s.identifier);
   assert.ok((await s.call(preview, s.input)).isError);
+});
+
+const portalHost = "gatekeeper.gmac.io", portalIdentifier = "https://" + portalHost + "/mcp";
+
+const taskTools = ["bob__bob_create_work_item", "bob__bob_update_work_item", "bob__bob_add_comment",
+  "kanbanger__create_task", "kanbanger__update_task", "kanbanger__add_comment"];
+
+const taskWrite = { effect: "write", scopes: ["mcp:call"] };
+const proposalFor = (s, names = taskTools) => ({ ...s.input, tools: Object.fromEntries(names.map(name => [name, taskWrite])) });
+
+test("admin MCP adds only separately confirmed Portal task writes, preserving reads and enforcing live state", async t => {
+  const s = catalogSetup(t, "gatekeeper", portalHost);
+  const reads = await s.review();
+  assert.match(reads.confirm, /^CONFIRM PUBLISH MCP READS /);
+  assert.equal((await s.call(publish, reads)).structuredContent.applied, 2);
+  const before = s.tools();
+  const proposal = proposalFor(s);
+  const args = await s.review(proposal);
+  assert.equal(args.confirm, "CONFIRM PUBLISH MCP TASK WRITES " + portalIdentifier + " " + args.review);
+  assert.ok((await s.call(publish, args, "nathan:read")).isError);
+  assert.ok((await s.call(publish, { ...args, confirm: args.confirm.replace("TASK WRITES", "READS") })).isError);
+  assert.ok((await s.call(publish, { ...args, tools: proposalFor(s, [taskTools[0]]).tools })).isError);
+  s.run("UPDATE nathan_mcp_tools SET title='Changed after preview' WHERE name='bob__list'");
+  assert.ok((await s.call(publish, args)).isError);
+  assert.deepEqual(s.tools(), before);
+  const fresh = await s.review(proposal);
+  const applied = (await s.modern("tools/call", { name: publish, arguments: fresh })).body.result;
+  assert.equal(applied.structuredContent?.applied, 6, JSON.stringify(applied));
+  assert.deepEqual(s.tools().filter(row => row.effect === "read"), before);
+  assert.deepEqual(s.all("SELECT name,effect,provider,enabled,scopes FROM nathan_mcp_tools WHERE effect='write' ORDER BY name"),
+    [...taskTools].sort().map(name => ({ name, effect: "write", provider: "app", enabled: 1, scopes: '["mcp:call"]' })));
+  assert.deepEqual(s.audits().at(-1), { actor: "admin", action: "mcp_write", target: publish, outcome: "succeeded" });
+  assert.ok((await s.call(publish, fresh)).isError);
+  assert.equal((await s.call(preview, proposal)).structuredContent.unchanged, 6);
+  s.run("UPDATE nathan_mcp_tools SET enabled=0 WHERE name=?", taskTools[0]);
+  assert.ok((await s.call(preview, proposal)).isError);
+  s.run("UPDATE nathan_mcp_tools SET enabled=1, effect='read' WHERE name=?", taskTools[0]);
+  assert.ok((await s.call(preview, proposal)).isError);
+  const subset = proposalFor(s, [taskTools[5]]);
+  assert.equal((await s.call(preview, subset)).structuredContent.unchanged, 1);
+  s.run("DELETE FROM nathan_rbac_permissions WHERE app_id='gatekeeper' AND key='mcp:call'");
+  assert.ok((await s.call(preview, subset)).isError);
+});
+
+test("task publication requires the exact Portal resource, owning app, effect, names and sole scope", async t => {
+  for (const [app, host, id] of [["other", portalHost, portalIdentifier], ["gatekeeper", "another.example.test", portalIdentifier],
+    ["gatekeeper", portalHost, portalIdentifier + "/"], ["gatekeeper", portalHost, "https://other.example.test/mcp"]]) {
+    const other = catalogSetup(t, app, host, id);
+    assert.ok((await other.call(preview, proposalFor(other))).isError);
+    assert.deepEqual(other.tools(), []);
+  }
+
+  const s = catalogSetup(t, "gatekeeper", portalHost);
+  s.run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES ('gatekeeper','other:write','Other','code')");
+  const proposal = proposalFor(s, [taskTools[0]]);
+  const rejected = async tools => assert.ok((await s.call(preview, { ...proposal, tools })).isError, JSON.stringify(tools));
+
+  for (const name of taskTools) await rejected({ [name]: s.read });
+
+  for (const name of ["bob__bob_delete_work_item", "kanbanger__delete_task", "source__create_task", "bob__create_task",
+    "kanbanger__create_task_extra", "kanbanger__CREATE_TASK", "kanbanger__move_task"]) await rejected({ ...proposal.tools, [name]: taskWrite });
+
+  for (const change of [{ effect: "destructive" }, { effect: undefined }, { scopes: [] }, { scopes: ["other:write"] },
+    { scopes: ["mcp:call", "other:write"] }, { scopes: ["mcp:call", "mcp:call"] }, { provider: "app" },
+    { provider: "nathan" }, { enabled: true }, { enabled: false }, { prune: true }])
+    await rejected({ [taskTools[0]]: { ...taskWrite, ...change } });
+  await rejected({ ...proposal.tools, ...s.input.tools });
+  assert.deepEqual(s.tools(), []);
+  assert.equal((await s.call(publish, await s.review(proposal))).structuredContent.applied, 1);
 });

@@ -13,7 +13,7 @@ import { dispatchMcpWork, workCapabilities, workTools, McpWorkError, type McpWor
 import { EXTRA_EXTENSIONS, extraResourceDescriptors, readExtraResource, listMcpSkills, getMcpSkill, decorateUiTools } from "./mcp-extras";
 import { registerClient, updateRedirects, rotateSecret, deleteClient, createMachineClient, createSealedDirectoryClient } from "./mcp-clients";
 import type { McpRequestContext } from "./mcp-management";
-import { syncCatalogReads, readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
+import { syncCatalogTools, readAppAccess, listMcpResources, registerApp, syncAppRbac, grantRole, revokeRole, registerMcpResource, setMcpResourceEnabled, registerAudience } from "./mcp-access";
 import { clientApprovalStatus } from "./client-approval";
 import { executeMemberTool, MemberToolRefusal } from "./member-mcp-tools";
 import { MEMBER_READ_TOOLS, MEMBER_WRITE_TOOLS, memberTool } from "../mcp/member-tools.mjs";
@@ -86,7 +86,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
   if(name==="nathan_audit_recent")return {events:await recentAudit(env)};
   if(name==="nathan_app_access_get")return readAppAccess(env,args);
   if(name==="nathan_mcp_resources_list")return listMcpResources(env);
-  if(name==="nathan_mcp_catalog_preview")return syncCatalogReads(env,principal,args,false);
+  if(name==="nathan_mcp_catalog_preview")return syncCatalogTools(env,principal,args,false);
   if(name==="nathan_client_approval_status")return clientApprovalStatus(env,args.clientId);
   // NATH-65: the MCP principal is a stepped-up Nathan administrator (authenticatedPrincipal).
   const admin={userId:principal.actor,admin:true};
@@ -125,7 +125,7 @@ async function executeTool(name:string,args:Record<string,any>,env:AuthEnv,auth:
     if(name==="nathan_app_rbac_sync")return syncAppRbac(env,args,principal.actor);
     if(name==="nathan_role_grant")return grantRole(env,args,principal.actor);
     if(name==="nathan_role_revoke")return revokeRole(env,args,principal.actor);
-    if(name==="nathan_mcp_catalog_publish")return syncCatalogReads(env,principal,args,true);
+    if(name==="nathan_mcp_catalog_publish")return syncCatalogTools(env,principal,args,true);
     if(name==="nathan_mcp_resource_register")return registerMcpResource(env,args,principal.actor);
     if(name==="nathan_mcp_resource_set_enabled")return setMcpResourceEnabled(env,args,principal.actor);
     if(name==="nathan_token_audience_register")return registerAudience(env,auth,principal,args);

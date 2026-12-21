@@ -70,15 +70,15 @@ export async function listMcpResources(env: AuthEnv) {
   return { issuer: overview.issuer, resources: overview.resources, grants: overview.grants };
 }
 
-const catalogReads = z.object({
+const catalogInput = z.object({
   app: appId, identifier: z.string().min(1).max(512), tools: mcpToolManifest, review: z.string().max(64).optional()
 });
 
-export async function syncCatalogReads(env: AuthEnv, principal: McpRequestContext, args: unknown, publish: boolean) {
-  const checked = catalogReads.safeParse(args);
+export async function syncCatalogTools(env: AuthEnv, principal: McpRequestContext, args: unknown, publish: boolean) {
+  const checked = catalogInput.safeParse(args);
 
   if (!checked.success || (publish && !checked.data.review) ||
-      Object.values(checked.data.tools).some(tool => tool.effect !== "read" || !tool.scopes?.length ||
+      Object.values(checked.data.tools).some(tool => (tool.effect !== "read" && tool.effect !== "write") || !tool.scopes?.length ||
         tool.enabled !== undefined || tool.provider !== undefined)) throw Error("Invalid tool catalog");
 
   try {
