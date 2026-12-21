@@ -464,6 +464,8 @@ test("NATH-39: the MCP register schema accepts the scope catalog the service and
   const body = { op: "resource.register", identifier: "https://notes.example.com/mcp", app: "notes", name: "Notes", full: null,
     aliases: { "notes:basic": ["notes:read"] },
     scopes: { "notes:read": { label: "Read notes", description: "List notes.", group: "notes" }, "notes:export": { label: "Export", sensitive: true, requires: ["notes:read"] } } };
+
+  assert.equal(schemas.mcpInput.safeParse({ ...body, op: "resource.registerDisabled" }).success, true);
   assert.equal(schemas.mcpInput.safeParse(body).success, true, "keyed catalog, full: null (Studio's 'no full marker')");
   assert.equal(schemas.mcpInput.safeParse({ ...body, scopes: [{ scope: "notes:read", label: "Read" }] }).success, true, "array form still accepted");
   assert.equal(schemas.mcpInput.safeParse({ ...body, scopes: { "notes:read": { sensitive: "yes" } } }).success, false);

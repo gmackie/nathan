@@ -61,8 +61,11 @@ Use version-pinned Better Auth packages, plugin versions and lockfile. Before up
 
 D1 records the full filename. Keep both `0063_app_tenants.sql` and
 `0063_fleet_owner_start.sql` unchanged. They are independent. The tenant
-migration must precede `0064_app_admin_upstream_isolation.sql`. The next
-available migration number is 0065.
+migration must precede `0064_app_admin_upstream_isolation.sql`. Migration
+`0065_disabled_mcp_audiences.sql` adds two insert guards without rewriting
+rows. Apply it before upgrading the auth Worker. Verify both guards in
+sqlite_master and all 66 filenames. On Worker rollback, retain the guards
+and disabled registrations. Never recreate an audience enabled.
 
 Before upgrading, capture a recovery bookmark and compare the D1 ledger
 and schema with the deployed revision. Use Wrangler's migration list for the

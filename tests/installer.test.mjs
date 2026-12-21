@@ -56,3 +56,17 @@ test("wizard validates optional SCIM connection and stable domain",()=>{
     {id:"acme-hr",domain:"acme.example",organizationId:null});
   assert.throws(()=>validateInstallPlan({...base,scimEnabled:true,scimConnectionId:"bad",scimDomain:"oops"}));
 });
+
+test("the installer accepts all identity migrations plus the Worker and rejects oversized manifests", async () => {
+  const { loadRelease } = await import("../src/installer/release.ts");
+  const { identityMigrationNames } = await import("../scripts/lib/identity-migrations.mjs");
+  const names = await identityMigrationNames("migrations");
+  const file = (type, name) => ({ type, name, path: type + "s/" + name, sha256: "0".repeat(64), size: 1 });
+  const files = [file("module", "worker.js"), ...names.map(name => file("migration", name))];
+  const manifest = { version: 1, release: "test", worker: { mainModule: "worker.js", compatibilityDate: "2026-01-01" }, files };
+  const env = { ASSETS: { fetch: async () => Response.json(manifest) } };
+
+  assert.equal((await loadRelease(env)).files.length, files.length);
+  files.push(...Array(100).fill(files[0]));
+  await assert.rejects(loadRelease(env), /Invalid release manifest/);
+});

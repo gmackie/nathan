@@ -265,6 +265,23 @@ test("only an enrolled administrator registers an MCP server, and its catalog ca
   assert.match(code, /"\/mcp"/);
 });
 
+test("a disabled server rejects authorization until explicitly enabled, even for an authorized user", async () => {
+  const identifier = "https://notes.example.com/private/mcp";
+  const body = { op: "resource.registerDisabled", identifier, app: "notes", ...CATALOG };
+  assert.equal((await studio(body, alice)).status, 403);
+  const registered = await studio(body, admin);
+  assert.equal(registered.status, 200);
+  assert.equal((await registered.json()).enabled, false);
+  const client = (await registerClient()).body;
+  const url = () => authorizeUrl(client.client_id, { resource: identifier, verifier: randomKey() + randomKey() });
+  const denied = await auth.fetch(url(), { redirect: "manual", headers: { Cookie: alice.cookie } });
+  assert.equal(denied.status, 302);
+  assert.equal(new URL(denied.headers.get("Location")).searchParams.get("error"), "invalid_target");
+  assert.equal((await studio({ op: "resource.status", identifier, enabled: true, confirm: "CONFIRM ENABLE MCP " + identifier }, admin)).status, 200);
+  assert.ok((await consentPage(alice, url())).ticket);
+  assert.equal((await studio({ op: "resource.remove", identifier, confirm: "CONFIRM REMOVE MCP " + identifier }, admin)).status, 200);
+});
+
 test("discovery: protected-resource metadata, 401 challenges and authorization-server metadata", async () => {
   for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
     const prm = await (await call(mcp, path)).json();

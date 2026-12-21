@@ -3,7 +3,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { isReservedScope } from "../../../../../shared/mcp-scopes.mjs";
 import { validateAudience } from "../../../../../shared/token-claims.mjs";
 import { apiGet, apiPost } from "../../api.ts";
-import { ApplicationPicker, Code, CopyField, Loaded, Notice, Prose, Row, ScopePicker, TextField, Wizard, toast, useFields, useLoad,
+import { ApplicationPicker, CheckField, Code, CopyField, Loaded, Notice, Prose, Row, ScopePicker, TextField, Wizard, toast, useFields, useLoad,
   type PickedApplication, type PickedScope } from "../../kit.tsx";
 import { gateSnippet, mcpServerHref, type McpRegistration } from "./model.ts";
 
@@ -47,6 +47,7 @@ async function copy(text: string, label: string) {
 export function AddServer({ issuerOrigin, onClose }: { issuerOrigin: string; onClose: () => void }) {
   const [application, setApplication] = useState<PickedApplication | null>(null);
   const [selected, setSelected] = useState<PickedScope[]>([]);
+  const [startDisabled, setStartDisabled] = useState(false);
   const fields = useFields({ endpoint: "", name: "" });
   const identifier = fields.values.endpoint.trim();
   const name = fields.values.name.trim();
@@ -75,6 +76,8 @@ export function AddServer({ issuerOrigin, onClose }: { issuerOrigin: string; onC
         <TextField label="Name shown on consent" {...fields.text("name")} />
         <TextField label="MCP endpoint" type="url" {...fields.text("endpoint")} placeholder="https://app.example.com/mcp"
           description="Enter the exact HTTPS URL as clients will use it, including the path. Leave off query parameters and fragments." />
+        <CheckField label="Start disabled" checked={startDisabled} onChange={setStartDisabled} />
+        <Prose>A disabled server cannot receive tokens. You can enable it later from the server menu.</Prose>
       </> },
       { id: "scopes", title: "Advertise existing scopes", render: () => <>
         <Prose>Application permissions become MCP scopes. Choose which scopes to advertise in Worker metadata. You can add scopes in Studio after registration.</Prose>
@@ -83,13 +86,15 @@ export function AddServer({ issuerOrigin, onClose }: { issuerOrigin: string; onC
       </> },
       { id: "review", title: "Review", render: () => <>
         <CopyField label="MCP endpoint" value={identifier} />
+        <Prose>Token issuance will start <strong>{startDisabled ? "disabled" : "enabled"}</strong>.</Prose>
         <Prose>Clients will see <strong>{name}</strong> when they connect to <strong>{application?.id}</strong>.</Prose>
         <Notice title="Tool rules start off">Keep the app’s scope checks in place. Add its tools and required scopes in Studio before turning on tool rules.</Notice>
       </> }
     ]}
     onSubmit={async () => {
-      const result = await apiPost<McpRegistration>("/mcp", { op: "resource.register", identifier, app, name, expectNew: true });
-      toast.success("MCP server registered");
+      const op = startDisabled ? "resource.registerDisabled" : "resource.register";
+      const result = await apiPost<McpRegistration & { enabled: boolean }>("/mcp", { op, identifier, app, name, expectNew: true });
+      toast.success(result.enabled === false ? "MCP server registered with token issuance disabled" : "MCP server registered");
       return { ...result, scopes: selected };
     }}
     result={registration => <>

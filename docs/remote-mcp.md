@@ -48,7 +48,9 @@ You need a Nathan installation (`https://login.example.com`), an Identity Studio
 
 Grant the roles to users or groups. A user without a role on the app gets no access through MCP either.
 
-**2. Register the MCP server.** Identity Studio → **Remote MCP servers**: the resource is the exact HTTPS URL of the MCP endpoint, `<application root>/mcp`, for example `https://notes.example.com/mcp`; the application is `notes`. Optional catalog metadata:
+**2. Register the MCP server.** To prepare a private audience before activation, select **Start disabled** under **Server details** in the **Add MCP server** wizard. Check the token issuance status on the review step. The audience starts disabled in the initial write. When authorized, use **Enable server** on the server record. This leaves the application and its grants unchanged.
+
+Identity Studio → **Remote MCP servers**: the resource is the exact HTTPS URL of the MCP endpoint, `<application root>/mcp`, for example `https://notes.example.com/mcp`; the application is `notes`. Optional catalog metadata:
 
 ```json
 {
@@ -285,9 +287,10 @@ Every route below is under `/studio/api/v1` and needs an administrator with comp
 
 ### Servers (the original pair)
 
-`GET /mcp` returns every MCP server with its live catalog and the live grants. `POST /mcp` takes an `op`. Both are unchanged, and the legacy `/studio/api/mcp` routes call the same functions.
+`GET /mcp` returns every MCP server with its live catalog and the live grants. `POST /mcp` takes an `op`. The legacy `/studio/api/mcp` routes call the same functions.
 
 - `resource.register` `{identifier, app, name, full?, aliases?, scopes?}`. Identifiers follow the audience rules (exact `https`, no query, fragment or percent-encoding; Nathan's own `/mcp`, `/directory` and `/api/auth` are refused). An identifier that is already a Better Auth token audience is refused. The other way round, the tokens section of Studio (`/studio/api/tokens`) refuses `audience.register`, `audience.remove`, `audience.link` and `audience.unlink` for an identifier registered as an MCP server, so Better Auth never issues tokens for an MCP server and the app binding of its audience changes only here, never diverging from the MCP server's app. Moving a server to another application ends its connections. It replaces the whole scope metadata (every row is deleted and written again) and does not touch tools.
+- `resource.registerDisabled` accepts the same catalog fields and requires an unused identifier. Apply migration 0065 before deploying the Worker. It prevents concurrent plain and disabled MCP registrations from sharing an identifier. The operation registers the audience, disabled server, scopes and `succeeded_disabled` audit outcome in one transaction. Both registration operations return the stored `enabled` status. Ordinary `resource.register` creates enabled servers and preserves status when editing an existing catalog. Use the distinct disabled operation so an older Worker rejects the request. Never fall back to registering and then disabling.
 - `resource.status` `{identifier, enabled, confirm: "CONFIRM ENABLE MCP <id>" | "CONFIRM DISABLE MCP <id>"}`. A disabled server gets no tokens and its tokens fail the grant check.
 - `resource.remove` `{identifier, confirm: "CONFIRM REMOVE MCP <id>"}` removes the audience, the server, its tools and every grant.
 - `grant.revoke` `{grantId, confirm: "CONFIRM REVOKE <grantId>"}`.

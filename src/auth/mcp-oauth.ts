@@ -987,16 +987,23 @@ export async function mcpOverview(env: AuthEnv) {
   return { issuer: mcpIssuer(env), metadata: mcpAuthorizationServerMetadata(env), resources: out, grants };
 }
 
-export const MCP_OPERATIONS = ["resource.register", "resource.status", "resource.remove", "grant.revoke"];
+export const MCP_OPERATIONS = ["resource.register", "resource.registerDisabled", "resource.status", "resource.remove", "grant.revoke"];
+
 export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) {
   const op = body?.op;
+
   if (!MCP_OPERATIONS.includes(op)) throw Error("Unknown MCP operation");
+
   if (op === "grant.revoke") {
     if (typeof body.grantId !== "string" || !/^nmcp_g_[A-Za-z0-9_-]{43}$/.test(body.grantId)) throw Error("Invalid grant id");
+
     if (body.confirm !== "CONFIRM REVOKE " + body.grantId) throw Error("Explicit confirmation required");
+
     if (!await dropGrant(env, body.grantId, actor, "admin_revocation")) throw Error("Unknown grant");
+
     return { grantId: body.grantId, revoked: true };
   }
+
   const identifier = validateMcpAudience(env, body.identifier);
   if (op === "resource.status" || op === "resource.remove") {
     const existing = await loadResource(env, identifier);
@@ -1020,44 +1027,65 @@ export async function applyMcpOperation(env: AuthEnv, body: any, actor: string) 
     ]);
     return { identifier, enabled: body.enabled };
   }
-  // resource.register: the app's permissions are the catalog; metadata is validated against them.
+
+  // A distinct operation makes older Studio servers reject disabled creation.
+  const disabled = op === "resource.registerDisabled";
+
+  if (body.enabled !== undefined) throw Error("Invalid resource: use resource.registerDisabled for creation or resource.status for status changes");
   if (typeof body.app !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(body.app)) throw Error("Invalid application id");
+
   if (!await env.DB.prepare("SELECT id FROM nathan_applications WHERE id=? LIMIT 1").bind(body.app).first()) throw Error("Unknown application");
   const betterAuthResource = await env.DB.prepare('SELECT "identifier" FROM "oauthResource" WHERE "identifier"=? LIMIT 1').bind(identifier).first();
-  if (betterAuthResource && identifier !== legacyMcpResource(env))
+
+  if (betterAuthResource && (disabled || identifier !== legacyMcpResource(env)))
     throw Error("Invalid resource: it is already a Better Auth token audience; use another identifier");
   const audience = await env.DB.prepare("SELECT app_id FROM nathan_token_audiences WHERE identifier=? LIMIT 1").bind(identifier).first<{ app_id: string | null }>();
   const mcp = await loadResource(env, identifier);
+
+  if (disabled && audience) throw Error("Invalid resource: audience already registered");
   if (audience && !mcp) throw Error("Invalid resource: it is already a token audience; use another identifier");
+
   // The admin MCP never moves a resource to another application (that ends its connections).
   if (body.keepOwner === true && mcp && mcp.app_id !== body.app) throw Error("Invalid resource: it belongs to another application; move it in Identity Studio");
   const permissionKeys = ((await env.DB.prepare("SELECT key FROM nathan_rbac_permissions WHERE app_id=? LIMIT 500").bind(body.app).all<{ key: string }>()).results ?? []).map(p => p.key);
+
   const config = validateResourceConfig({ name: body.name, full: body.full, aliases: body.aliases, scopes: body.scopes }, permissionKeys,
     { sensitiveScopes: mcpSensitiveScopes(env, identifier) });
+
   // Admin MCP callers (keepOwner, expectNew) checked what they read; a statement that fails a NOT NULL
   // constraint rolls the whole batch back if a concurrent change has moved or created the resource since.
-  const guarded = body.keepOwner === true || body.expectNew === true;
+  // Disabled creation uses plain INSERTs. A concurrent claim of either row aborts the entire batch.
+  const guarded = !disabled && (body.keepOwner === true || body.expectNew === true);
   const guard = guarded ? [env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,?,?,NULL WHERE " +
     "(?=1 AND EXISTS(SELECT 1 FROM nathan_mcp_resources WHERE identifier=? AND app_id<>?)) OR (?=1 AND EXISTS(SELECT 1 FROM nathan_mcp_resources WHERE identifier=?))")
     .bind(crypto.randomUUID(), actor, "mcp_resource_register_guard", identifier, body.keepOwner === true ? 1 : 0, identifier, body.app, body.expectNew === true ? 1 : 0, identifier)] : [];
-  try { await env.DB.batch([
-    ...guard,
-    env.DB.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?) " +
-      "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, updated_at=unixepoch()").bind(identifier, body.app, actor),
-    env.DB.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,full_scope,aliases,created_by) VALUES (?,?,?,?,?,?) " +
-      "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, name=excluded.name, full_scope=excluded.full_scope, aliases=excluded.aliases, updated_at=unixepoch()")
-      .bind(identifier, body.app, config.name, config.full, JSON.stringify(config.aliases), actor),
-    // Moving a resource to another application ends its connections: they were consented for the old one.
-    env.DB.prepare("DELETE FROM nathan_mcp_grants WHERE resource=? AND ? IS NOT NULL AND ?<>?").bind(identifier, mcp?.app_id ?? null, mcp?.app_id ?? null, body.app),
-    env.DB.prepare("DELETE FROM nathan_mcp_scopes WHERE resource=?").bind(identifier),
-    ...config.scopes.map(s => env.DB.prepare("INSERT INTO nathan_mcp_scopes(resource,scope,label,description,group_key,requires,sensitive,admin_only) VALUES (?,?,?,?,?,?,?,?)")
-      .bind(identifier, s.scope, s.label, s.description, s.group, JSON.stringify(s.requires), s.sensitive ? 1 : 0, s.adminOnly ? 1 : 0)),
-    env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
-      .bind(crypto.randomUUID(), actor, "mcp_resource_register", identifier + " app=" + body.app, "succeeded")
-  ]); } catch (error) {
+
+  let enabled: boolean;
+
+  try {
+    const results = await env.DB.batch<{ enabled: number }>([
+      ...guard,
+      env.DB.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?) " +
+        (disabled ? "" : "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, updated_at=unixepoch()")).bind(identifier, body.app, actor),
+      env.DB.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,full_scope,aliases,created_by,enabled) VALUES (?,?,?,?,?,?,?) " +
+        (disabled ? "" : "ON CONFLICT(identifier) DO UPDATE SET app_id=excluded.app_id, name=excluded.name, full_scope=excluded.full_scope, aliases=excluded.aliases, updated_at=unixepoch() ") +
+        "RETURNING enabled")
+        .bind(identifier, body.app, config.name, config.full, JSON.stringify(config.aliases), actor, disabled ? 0 : 1),
+      // Moving a resource to another application ends its connections: they were consented for the old one.
+      env.DB.prepare("DELETE FROM nathan_mcp_grants WHERE resource=? AND ? IS NOT NULL AND ?<>?").bind(identifier, mcp?.app_id ?? null, mcp?.app_id ?? null, body.app),
+      env.DB.prepare("DELETE FROM nathan_mcp_scopes WHERE resource=?").bind(identifier),
+      ...config.scopes.map(s => env.DB.prepare("INSERT INTO nathan_mcp_scopes(resource,scope,label,description,group_key,requires,sensitive,admin_only) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(identifier, s.scope, s.label, s.description, s.group, JSON.stringify(s.requires), s.sensitive ? 1 : 0, s.adminOnly ? 1 : 0)),
+      env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
+        .bind(crypto.randomUUID(), actor, "mcp_resource_register", identifier + " app=" + body.app, disabled ? "succeeded_disabled" : "succeeded")
+    ]);
+
+    enabled = results[guard.length + 1].results[0].enabled === 1;
+  } catch (error) {
     if (guarded) throw Error("Invalid resource: it changed while this request ran; read it again");
     throw error;
   }
-  return { identifier, app: body.app, name: config.name, full: config.full, aliases: config.aliases, scopes: config.scopes,
+
+  return { identifier, app: body.app, enabled, name: config.name, full: config.full, aliases: config.aliases, scopes: config.scopes,
     protectedResourceMetadata: { resource: identifier, authorization_servers: [mcpIssuer(env)] } };
 }

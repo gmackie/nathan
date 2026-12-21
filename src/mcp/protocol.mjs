@@ -173,9 +173,9 @@ export const WRITE_TOOLS = Object.freeze([
       required:["app","grantId","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_mcp_resource_register",title:"Register a remote MCP server",
-    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. Resources cannot be removed from here. confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
+    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. For a new server only, pass enabled: false with confirm \"CONFIRM REGISTER DISABLED MCP <identifier>\" to block token issuance from creation. Otherwise new servers start enabled, catalog updates preserve status and confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},name:{type:"string",maxLength:100},
-      full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
+      enabled:{type:"boolean",const:false},full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
       required:["identifier","app","name","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name: "nathan_mcp_catalog_publish", title: "Publish reviewed MCP tools",
@@ -229,7 +229,7 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_app_rbac_sync")return "CONFIRM RBAC SYNC "+String(input.app);
   if(name==="nathan_role_grant")return "CONFIRM GRANT "+String(input.app)+"/"+String(input.role)+" "+(input.principalType==="group"?String(input.group):email);
   if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
-  if(name==="nathan_mcp_resource_register")return "CONFIRM REGISTER MCP "+String(input.identifier);
+  if(name==="nathan_mcp_resource_register")return (input.enabled===false?"CONFIRM REGISTER DISABLED MCP ":"CONFIRM REGISTER MCP ")+String(input.identifier);
   if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
   if(name==="nathan_directory_client_create")return "CONFIRM DIRECTORY CLIENT "+String(input.name??"").trim();
   if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);

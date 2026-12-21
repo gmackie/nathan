@@ -486,3 +486,26 @@ test("a rename during directory setup preserves the disabled client's reservatio
   await db.prepare("DELETE FROM nathan_client_registrations WHERE registration_id=?").bind("directory:" + name).run();
   assert.ok((await create()).isError);
 });
+
+test("admin MCP requires explicit disabled creation and reports the stored policy audience", async () => {
+  const identifier = "https://gatekeeper-runway.example.test/mcp", app = "gatekeeper-runway";
+  const registration = { identifier, app, name: "Runway policy", enabled: false, scopes: { "authzen:evaluate": { sensitive: true } } };
+  const created = await call("nathan_app_register", { id: app, hostname: new URL(identifier).hostname, confirm: "CONFIRM REGISTER APP " + app });
+  assert.equal(created.value.enabled, false);
+  const manifest = { permissions: { "authzen:evaluate": "Evaluate" }, roles: {} };
+  const synced = await call("nathan_app_rbac_sync", { app, manifest, confirm: "CONFIRM RBAC SYNC " + app });
+  assert.ok(!synced.isError, synced.text);
+  const tool = "nathan_mcp_resource_register";
+  const wrong = await call(tool, { ...registration, confirm: "CONFIRM REGISTER MCP " + identifier });
+  assert.equal(wrong.isError, true);
+  assert.equal(await db.prepare("SELECT identifier FROM nathan_token_audiences WHERE identifier=?").bind(identifier).first(), null);
+
+  const result = await call(tool, { ...registration, confirm: "CONFIRM REGISTER DISABLED MCP " + identifier });
+  assert.ok(!result.isError, result.text);
+  assert.equal(result.value.enabled, false);
+  const listed = (await call("nathan_mcp_resources_list", {})).value;
+  const policy = listed.resources.find(r => r.identifier === identifier);
+  assert.equal(policy.enabled, false);
+  assert.deepEqual(policy.scopes.map(s => [s.scope, s.sensitive]), [["authzen:evaluate", true]]);
+  assert.ok(!listed.grants.some(g => g.resource === identifier));
+});

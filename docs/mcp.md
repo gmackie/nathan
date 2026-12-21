@@ -113,11 +113,27 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_app_rbac_sync\` (`manifest` as in Studio's Permissions and roles as code; `dryRun`; `prune` also needs `confirmPrune` \`CONFIRM PRUNE <app>\`; `accessMode: any_signed_in` is refused, set it in Studio) | \`CONFIRM RBAC SYNC <app>\` |
   | \`nathan_role_grant\` (`principalType` user with `email`, or group with `group`) | \`CONFIRM GRANT <app>/<role> <email or group>\` |
   | \`nathan_role_revoke\` (`grantId` from \`nathan_app_access_get\`) | \`CONFIRM REVOKE GRANT <grantId>\` |
-  | \`nathan_mcp_resource_register\` (`identifier`, `app`, `name`, optional `scopes`, `aliases`, `full`; replacing an existing catalog also needs `confirmUpdate` \`CONFIRM UPDATE MCP <identifier>\` and returns the previous one) | \`CONFIRM REGISTER MCP <identifier>\` |
+  | `nathan_mcp_resource_register` with `identifier`, `app`, `name` and optional `scopes`, `aliases`, `full`. New servers start enabled. Replacing a catalog preserves the current status, requires `confirmUpdate` set to `CONFIRM UPDATE MCP <identifier>` and returns the previous catalog. | `CONFIRM REGISTER MCP <identifier>` |
+  | `nathan_mcp_resource_register` with the same fields and `enabled: false` creates a **new** server with token issuance disabled. Existing identifiers are refused, even with `confirmUpdate`. | `CONFIRM REGISTER DISABLED MCP <identifier>` |
   | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
   | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\` |
   | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name> FOR <audience>\` |
   | `nathan_directory_client_create` (`name`, `sealTo`) | `CONFIRM DIRECTORY CLIENT <name>` |
+
+  To stage a private policy audience, verify that `tools/list` advertises `enabled` on `nathan_mcp_resource_register`. Check that the dedicated application's only permission is `authzen:evaluate`. Send these arguments with the exact approved application and URL.
+
+  ```json
+  {
+    "app": "gatekeeper-runway",
+    "identifier": "https://gatekeeper-runway.example.test/mcp",
+    "name": "Runway policy",
+    "enabled": false,
+    "scopes": { "authzen:evaluate": { "sensitive": true } },
+    "confirm": "CONFIRM REGISTER DISABLED MCP https://gatekeeper-runway.example.test/mcp"
+  }
+  ```
+
+  Check `created: true` and `enabled: false` in the result. Read back the owner, disabled status and scope with `nathan_mcp_resources_list`. This overview is capped. In Studio, check the exact server’s connections at `GET /studio/api/v1/mcp/servers/connections?identifier=<encoded URL>` and require `total: 0`. On a timeout, missing result or existing identifier, inspect the exact server before retrying. Never fall back to enabled registration. Enabling the server later requires separate approval and `nathan_mcp_resource_set_enabled`. Application status and role grants are independent.
 
   A directory reader can read this issuer’s entire directory, including group membership and application roles. Use a separate name and one-time public P-256 key for each consumer and environment. Nathan fixes the grant to `client_credentials`, the scope to `nathan:directory.read` and the audience to the issuer origin plus `/directory`. Only a stepped-up administrator with MCP writes enabled can issue it. The client starts disabled and becomes active in the same transaction that stores the encrypted handoff. This uses the existing reservations and trigger in migrations 0037 and 0056.
 

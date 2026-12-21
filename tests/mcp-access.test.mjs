@@ -191,3 +191,112 @@ test("reserved issuer paths are refused with or without a trailing slash", () =>
   for (const path of ["/mcp", "/mcp/", "/directory", "/directory/", "/people", "/people/"])
     assert.throws(() => validateAudience(ORIGIN + path, ORIGIN), /reserved/);
 });
+
+test("disabled registration has its own confirmation and only accepts literal false", () => {
+  const name = "nathan_mcp_resource_register";
+  const args = { app: "policy", identifier: RESOURCE, name: "Policy", enabled: false, confirm: "CONFIRM REGISTER DISABLED MCP " + RESOURCE };
+  const schema = z.fromJSONSchema(WRITE_TOOLS.find(t => t.name === name).inputSchema);
+
+  assert.equal(requiredConfirm(name, args), args.confirm);
+  assert.equal(schema.parse(args).enabled, false);
+
+  for (const enabled of [true, "false", 0, null]) assert.equal(schema.safeParse({ ...args, enabled }).success, false);
+});
+
+test("a private policy audience is disabled on insert, stays disabled on edit and only activates explicitly", async () => {
+  const t = setup();
+  const app = "gatekeeper-runway", identifier = "https://gatekeeper-runway.example.test/mcp";
+  await registerApp(t.env, { id: app, hostname: "gatekeeper-runway.example.test" }, ADMIN);
+  await syncAppRbac(t.env, { app, manifest: { permissions: { "authzen:evaluate": "Evaluate" }, roles: {} } }, ADMIN);
+  const args = { identifier, app, name: "Policy", scopes: { "authzen:evaluate": { sensitive: true } } };
+  // An enabled insert followed by an immediate disable would still fire this trigger.
+  t.db.exec("CREATE TRIGGER no_enabled_insert BEFORE INSERT ON nathan_mcp_resources WHEN NEW.enabled=1 BEGIN SELECT RAISE(ABORT, 'enabled insert'); END");
+  const created = await registerMcpResource(t.env, { ...args, enabled: false }, ADMIN);
+  assert.equal(created.created, true);
+  assert.equal(created.enabled, false);
+  t.db.exec("DROP TRIGGER no_enabled_insert");
+  const read = async () => (await listMcpResources(t.env)).resources.find(r => r.identifier === identifier);
+  assert.equal((await read()).enabled, false);
+  assert.deepEqual((await read()).scopes.map(s => [s.scope, s.sensitive]), [["authzen:evaluate", true]]);
+  assert.equal(t.rows("SELECT actor FROM nathan_security_audit WHERE action='mcp_resource_register' AND outcome='succeeded_disabled'")[0].actor, ADMIN);
+  assert.equal(t.rows("SELECT * FROM nathan_mcp_grants").length, 0);
+  const edit = { ...args, name: "Edited", confirmUpdate: "CONFIRM UPDATE MCP " + identifier };
+  assert.equal((await registerMcpResource(t.env, edit, ADMIN)).enabled, false);
+  assert.equal((await read()).enabled, false);
+  await setMcpResourceEnabled(t.env, { identifier, enabled: true }, ADMIN);
+  await assert.rejects(registerMcpResource(t.env, { ...edit, enabled: false, name: "Replace" }, ADMIN), /already registered|new resource/);
+  assert.equal((await read()).enabled, true);
+  assert.equal((await read()).name, "Edited");
+  assert.equal(t.rows("SELECT enabled FROM nathan_applications WHERE id=?", app)[0].enabled, 0);
+});
+
+test("disabled registration cannot replace an audience created concurrently", async () => {
+  const t = setup();
+  await registerApp(t.env, { id: "policy", hostname: "policy.example.test" }, ADMIN);
+  const body = { op: "resource.registerDisabled", identifier: RESOURCE, app: "policy", name: "Policy" };
+  const attempts = await Promise.allSettled(["First", "Second"].map(name => applyMcpOperation(t.env, { ...body, name }, ADMIN)));
+  const winners = attempts.filter(r => r.status === "fulfilled");
+  assert.equal(winners.length, 1);
+  assert.deepEqual(t.rows("SELECT name, enabled FROM nathan_mcp_resources"), [{ name: winners[0].value.name, enabled: 0 }]);
+  assert.equal(t.rows("SELECT * FROM nathan_security_audit WHERE action='mcp_resource_register'").length, 1);
+});
+
+test("disabled registration refuses ambiguous input and rolls back if its audit write fails", async () => {
+  const t = setup();
+  await registerApp(t.env, { id: "policy", hostname: "policy.example.test" }, ADMIN);
+  const body = { identifier: RESOURCE, app: "policy", name: "Policy" };
+  await assert.rejects(applyMcpOperation(t.env, { ...body, op: "resource.register", enabled: false }, ADMIN), /registerDisabled/);
+  t.db.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON nathan_security_audit WHEN NEW.action='mcp_resource_register' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+  await assert.rejects(registerMcpResource(t.env, { ...body, enabled: false }, ADMIN), /^Error: MCP change rejected$/);
+  assert.deepEqual(t.rows("SELECT identifier FROM nathan_token_audiences WHERE identifier=?", RESOURCE), []);
+  assert.deepEqual(t.rows("SELECT identifier FROM nathan_mcp_resources WHERE identifier=?", RESOURCE), []);
+});
+
+test("a plain token audience and a disabled MCP server cannot both claim one identifier", async () => {
+  const { applyTokenOperation } = await import("../src/auth/tokens.ts");
+
+  for (const first of ["plain", "mcp"]) {
+    const t = setup();
+    await registerApp(t.env, { id: "policy", hostname: "policy.example.test" }, ADMIN);
+    const mcp = () => applyMcpOperation(t.env, { op: "resource.registerDisabled", identifier: RESOURCE, app: "policy", name: "Policy" }, ADMIN);
+    const insertOAuth = body => t.db.prepare("INSERT INTO oauthResource(id,identifier,name,disabled) VALUES ('api',?,?,0)").run(body.identifier, body.name);
+
+    const plain = () => applyTokenOperation({ api: { adminCreateOAuthResource: async ({ body }) => {
+      await mcp();
+
+      insertOAuth(body);
+    } } }, t.env, new Headers(), { op: "audience.register", identifier: RESOURCE }, ADMIN);
+
+    if (first === "plain") {
+      // Interleave after the MCP service's preflight reads, immediately before its transaction.
+      const batch = t.env.DB.batch.bind(t.env.DB);
+      t.env.DB.batch = async statements => {
+        t.env.DB.batch = batch;
+        // Better Auth has created its resource but has yet to write the Nathan binding.
+        insertOAuth({ identifier: RESOURCE, name: RESOURCE });
+
+        return batch(statements);
+      };
+
+      await assert.rejects(mcp(), /already a token audience/);
+    } else await assert.rejects(plain(), /already an MCP server/);
+
+    assert.deepEqual(t.rows("SELECT app_id FROM nathan_token_audiences WHERE identifier=?", RESOURCE), first === "mcp" ? [{ app_id: "policy" }] : []);
+    assert.deepEqual(t.rows("SELECT enabled FROM nathan_mcp_resources WHERE identifier=?", RESOURCE), first === "mcp" ? [{ enabled: 0 }] : []);
+    assert.equal(t.rows("SELECT id FROM oauthResource WHERE identifier=?", RESOURCE).length, first === "plain" ? 1 : 0);
+  }
+});
+
+test("leaving mounted-site mode can seed Nathan's own MCP policy but never an API audience", async () => {
+  const t = setup();
+  const identifier = ORIGIN + "/mcp";
+  await registerApp(t.env, { id: "site", hostname: "site.example.test" }, ADMIN);
+  await applyMcpOperation({ ...t.env, NATHAN_MCP_SITE_ENABLED: "true" },
+    { op: "resource.register", identifier, app: "site", name: "Site" }, ADMIN);
+  const seed = t.db.prepare("INSERT INTO oauthResource(id, identifier, name, accessTokenTtl, allowedScopes) VALUES (?,?,?,?,?)");
+  const admin = ["nathan:read", "nathan:admin", "offline_access"];
+  seed.run("admin", ORIGIN + "/admin/mcp", "Admin", 300, JSON.stringify(admin));
+  assert.throws(() => seed.run("api", identifier, "Plain", 900, '["nathan:api"]'), /already an MCP server/);
+  seed.run("legacy", identifier, "Nathan", 300, JSON.stringify([...admin, "nathan:member", "nathan:groups.manage"]));
+  assert.equal(t.rows("SELECT app_id FROM nathan_mcp_resources WHERE identifier=?", identifier)[0].app_id, "site");
+});
