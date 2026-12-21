@@ -608,7 +608,12 @@ function requireReviewedTools(state: ServerState, expiresAt: number): Statement 
 
 export type McpRequestContext = McpContext & { resource: string };
 
-/** Admin MCP can only add scoped reads. A preview never accepts options that change Studio policy. */
+const PORTAL_TASK_WRITES = new Set([
+  "bob__bob_create_work_item", "bob__bob_update_work_item", "bob__bob_add_comment",
+  "kanbanger__create_task", "kanbanger__update_task", "kanbanger__add_comment"
+]);
+
+/** Admin MCP reviews scoped reads and Gatekeeper task writes separately. Studio retains control of existing tools. */
 export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContext, input: {
   app: string; identifier: string; tools: unknown;
 }, approval?: string) {
@@ -623,14 +628,24 @@ export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContex
 
   if (!manifest.length) throw Error("Invalid catalog: provide at least one reviewed tool");
 
+  const writes = manifest.some(tool => tool.effect === "write");
+
+  if (writes && (app.id !== "gatekeeper" || app.hostname !== "gatekeeper.gmac.io" ||
+      identifier !== "https://gatekeeper.gmac.io/mcp" || input.identifier !== identifier))
+    throw Error("Invalid target: task writes require the registered Gatekeeper Portal");
+
   for (const tool of manifest) {
-    if (tool.effect !== "read" || !tool.scopes.length || tool.enabled !== undefined)
-      throw Error("Invalid catalog: only explicitly reviewed, scoped reads are allowed");
+    if (tool.effect !== (writes ? "write" : "read") || !tool.scopes.length || tool.enabled !== undefined)
+      throw Error("Invalid catalog: review scoped reads separately from task writes");
+
+    if (PORTAL_TASK_WRITES.has(tool.name) !== writes ||
+        (writes && (tool.scopes.length !== 1 || tool.scopes[0] !== "mcp:call")))
+      throw Error("Invalid catalog: only approved Portal task tools with mcp:call may be published as writes");
 
     if (tool.scopes.some(scope => !state.scopeSet.has(scope))) throw Error("Unknown scope in tool catalog");
     const existing = tools.find(t => t.name === tool.name);
 
-    if (existing && (!existing.enabled || existing.provider !== "app" || existing.effect !== "read" ||
+    if (existing && (!existing.enabled || existing.provider !== "app" || existing.effect !== tool.effect ||
         storedScopes(existing.scopes) !== storedScopes(tool.scopes)))
       throw Error("Invalid catalog: an existing tool is disabled or has different permissions");
   }
@@ -648,14 +663,16 @@ export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContex
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(env.BETTER_AUTH_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 
-  const snapshot = JSON.stringify(["nathan:catalog:reads:v1", env.NATHAN_ISSUER, principal.resource, principal.actor,
+  const purpose = writes ? "nathan:catalog:task-writes:v1" : "nathan:catalog:reads:v1";
+
+  const snapshot = JSON.stringify([purpose, env.NATHAN_ISSUER, principal.resource, principal.actor,
     principal.clientId, principal.sessionId, expiresAt, identifier, app, server.updated_at, server.aliases, server.full_scope,
     state.permissions, state.metadataRows, state.toolRows, manifest]);
 
   const review = expiresAt + "." + b64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(snapshot))));
 
   if (approval === undefined) return { identifier, app: app.id, additions, unchanged: manifest.length - additions.length,
-    expiresAt, review, confirm: requiredConfirm("nathan_mcp_catalog_publish", { identifier, review }) };
+    expiresAt, review, confirm: requiredConfirm("nathan_mcp_catalog_publish", { identifier, review, tools: input.tools }) };
 
   if (!constantTimeEqual(review, approval)) throw Error("Invalid review. Preview the current catalog again.");
 

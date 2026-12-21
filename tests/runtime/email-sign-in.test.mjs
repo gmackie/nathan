@@ -34,6 +34,15 @@ async function requestCode(email, query, ip, browser = "") {
   return response;
 }
 const verify = (browser, code, extra = {}) => post("/sign-in/email/verify", { code, flowId: flows.get(browser), ...extra }, browser);
+async function verifySingleUse(first, second) {
+  // Miniflare shares Undici's body stream, which can be cancelled while the other request finishes.
+  const completions = await Promise.all([first, second].map(async request => {
+    const response = await request;
+    return { response, data: await response.json() };
+  }));
+  assert.deepEqual(completions.map(r => r.response.status).sort(), [200, 400]);
+  return completions.find(r => r.response.ok);
+}
 const invite = async email => {
   const id = crypto.randomUUID();
   await sql("INSERT INTO nathan_invitations(id,email,created_by,expires_at) VALUES (?,?,'admin',unixepoch()+3600)", id, email);
@@ -230,9 +239,8 @@ test("a verified, provisioned administrator can sign in once and still needs a r
   await sql("UPDATE twoFactor SET secret=? WHERE userId=?", await symmetricEncrypt({ key: secret, data: key }), "admin-1");
   const start = await requestCode("admin@example.test"), browser = cookie(start, "__Host-nathan-email");
   const { code, link } = await mailFor("admin@example.test");
-  const results = await Promise.all([verify(browser, code), verify(browser, code, { flowId: link.hash.slice(1).split(".")[0] })]);
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
-  assert.deepEqual(await results.find(r => r.ok).json(), { twoFactorRedirect: true });
+  const result = await verifySingleUse(verify(browser, code), verify(browser, code, { flowId: link.hash.slice(1).split(".")[0] }));
+  assert.deepEqual(result.data, { twoFactorRedirect: true });
   const loggedIn = await post("/sign-in/email/verify", { totp: await createOTP(key).totp(), flowId: flows.get(browser) }, browser);
   const session = cookie(loggedIn, "__Secure-nathan.session_token");
   assert.ok(session);
@@ -291,12 +299,10 @@ test("an active directory user outside enterprise SSO finishes enrolled TOTP bef
   assert.equal(cookie(primary, "__Secure-nathan.session_token"), "");
   assert.equal(await one('SELECT id FROM session WHERE userId=\'mfa\''), null);
   const totp = await createOTP(key).totp();
-  const completions = await Promise.all([0, 1].map(() => post("/sign-in/email/verify", { totp, flowId: flows.get(browser) }, browser)));
-  assert.deepEqual(completions.map(r => r.status).sort(), [200, 400]);
-  const finished = completions.find(r => r.ok);
-  assert.equal(finished.status, 200, await finished.clone().text());
-  assert.equal(new URL((await finished.json()).url, ORIGIN).pathname, "/consent");
-  const session = cookie(finished, "__Secure-nathan.session_token");
+  const finish = () => post("/sign-in/email/verify", { totp, flowId: flows.get(browser) }, browser);
+  const finished = await verifySingleUse(finish(), finish());
+  assert.equal(new URL(finished.data.url, ORIGIN).pathname, "/consent");
+  const session = cookie(finished.response, "__Secure-nathan.session_token");
   assert.ok(session);
   assert.equal((await one("SELECT count(*) AS n FROM session WHERE userId='mfa'")).n, 1);
   assert.ok(await one('SELECT e.session_id FROM nathan_email_otp_sessions e JOIN session s ON s.id=e.session_id WHERE s.userId=\'mfa\' AND e.hosted=1'));
