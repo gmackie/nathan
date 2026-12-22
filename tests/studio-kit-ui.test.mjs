@@ -16,16 +16,21 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
 assert.ok(existsSync("src/ui/generated/ui-manifest.json"), "run `node scripts/build-ui.mjs` first (npm test does)");
+
 await mkdir(".nathan/test-ui", { recursive: true });
+
 const outfile = ".nathan/test-ui/studio-kit-ui.mjs";
+
 await build({
   entryPoints: ["tests/fixtures/studio-kit-ui.tsx"], outfile, bundle: true, platform: "node", format: "esm",
   jsx: "automatic", packages: "external", logLevel: "error", logOverride: { "module-level-directive": "silent" }
 });
+
 const ui = await import(pathToFileURL(outfile).href + "?" + Date.now());
 
 const CSP = /^default-src 'none'; connect-src 'self'; img-src 'none'; style-src 'self' 'nonce-[^']+'; script-src 'self' 'nonce-[^']+'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'$/;
 const pages = new Map();
+
 async function page(name) {
   if (!pages.has(name)) {
     const response = ui.kitPage(name);
@@ -34,12 +39,15 @@ async function page(name) {
     ui.rewriteTags(html, tag => { tags.push({ name: tag.name, attrs: Object.fromEntries(tag.attributes.map(a => [a.name, a.value])) }); });
     pages.set(name, { response, html, tags, text: html.replace(/<!-- -->/g, "") });
   }
+
   return pages.get(name);
 }
+
 const find = (p, name, attrs = {}) => p.tags.filter(t => t.name === name && Object.entries(attrs).every(([k, v]) => t.attrs[k] === v));
 
 test("every kit component renders under the page's Content-Security-Policy without style attributes or inline scripts", async () => {
   assert.ok(ui.KIT_CASES.length >= 14);
+
   for (const name of ui.KIT_CASES) {
     const { response, html, tags } = await page(name);
     assert.equal(response.status, 200, name);
@@ -57,12 +65,15 @@ test("the build still refuses echarts and shiki, and the kit does not import the
   const build = readFileSync("scripts/build-ui.mjs", "utf8");
   assert.match(build, /const FORBIDDEN = \/node_modules\\\/\(echarts\|zrender\|shiki\|@shikijs\)\\\/\/;/);
   assert.match(build, /if \(forbidden\.length\) throw Error\("An island bundles echarts or shiki: "/);
+
   for (const file of readdirSync("src/ui/pages/studio/kit")) {
     const text = readFileSync("src/ui/pages/studio/kit/" + file, "utf8");
     assert.doesNotMatch(text, /kumo\/components\/(chart|code)["']|from "@cloudflare\/kumo"|echarts|shiki/, file + " imports only per-component Kumo entry points");
     assert.match(text, /^\/\*\*[\s\S]*?\*\//, file + " opens with a usage comment");
   }
+
   const kit = readFileSync("src/ui/pages/studio/kit.tsx", "utf8");
+
   for (const name of ["ResourceList", "RecordPage", "RowMenu", "Wizard", "EmptyState", "toast", "CopyField", "ApplicationPicker", "PersonPicker", "GroupPicker",
     "RolePicker", "ScopePicker"]) assert.equal(typeof ui[name] === "undefined" ? kit.includes(name) : true, true, name + " is part of the kit");
 });
@@ -99,8 +110,10 @@ test("RecordPage: breadcrumbs, status, and tabs that are links to #/area/page/id
   const record = await page("record");
   const id = encodeURIComponent("https://notes.example.com/mcp");
   assert.equal(find(record, "nav", { "aria-label": "Breadcrumb" }).length, 1);
+
   for (const href of ["#/mcp", "#/mcp/servers"]) assert.ok(find(record, "a", { href }).length, "breadcrumb " + href);
   assert.match(record.text, /<h1 id="studio-panel-title"[^>]*>Notes<\/h1>/);
+
   for (const badge of ["Enabled", "Tool switches enforced"]) assert.ok(record.text.includes(badge), badge);
   const tabs = find(record, "a", { role: "tab" });
   assert.deepEqual(tabs.map(t => t.attrs.href), ["overview", "scopes", "tools"].map(tab => "#/mcp/servers/" + id + "/" + tab));
@@ -142,6 +155,7 @@ test("RowMenu, EmptyState, CopyField, Facts and the pickers", async () => {
   assert.equal(find(facts, "pre").length, 0, "facts, not JSON");
 
   const pickers = await page("pickers");
+
   for (const label of ["Application", "Person", "Group", "Role", "Role of notes", "Scopes", "Scopes of notes"]) assert.ok(pickers.text.includes(">" + label + "<"), label + " is labelled");
   const inputs = find(pickers, "input", { role: "combobox" });
   assert.equal(inputs.length, 7);
@@ -154,15 +168,18 @@ test("RowMenu, EmptyState, CopyField, Facts and the pickers", async () => {
 
 test("the pickers and the palette read only routes that exist today", () => {
   const routes = new Set();
+
   for (const file of readdirSync("src/auth/studio-api").filter(f => f.endsWith(".ts")))
     for (const [, path] of readFileSync("src/auth/studio-api/" + file, "utf8").matchAll(/method: "GET", path: "([^"]+)"/g)) routes.add(path);
   // The palette itself reads nothing: each area's file declares how its records are found.
   assert.doesNotMatch(readFileSync("src/ui/pages/studio/CommandPalette.tsx", "utf8"), /apiGet|apiPost|["'`]\/(apps|clients|mcp|groups|directory)/);
+
   for (const file of ["src/ui/pages/studio/kit/pickers.tsx", "src/ui/pages/studio/areas/home/HomePage.tsx", "src/ui/pages/studio/areas/people.tsx",
     "src/ui/pages/studio/areas/applications.tsx", "src/ui/pages/studio/areas/mcp.tsx"]) {
     const text = readFileSync(file, "utf8");
     const reads = [...text.matchAll(/(?:apiGet(?:<[^(]*>)?|read<[^(]*>)\("([^"]+)"/g)].map(m => m[1]);
     assert.ok(reads.length, file + " reads something");
+
     for (const path of reads) assert.ok(routes.has(path), file + " reads GET " + path + ", which exists");
     assert.doesNotMatch(text, /apiPost/, file + " never writes");
   }
@@ -176,13 +193,24 @@ const STALE = () => json(403, { ok: false, error: { code: "step_up_required", me
 async function withFetch(responses, run) {
   const calls = [];
   const original = globalThis.fetch;
-  globalThis.fetch = async (url, init = {}) => { calls.push({ url, method: init.method ?? "GET", body: init.body }); return responses.shift()(); };
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method ?? "GET", body: init.body });
+
+    return responses.shift()();
+  };
+
   try { return await run(calls); } finally { globalThis.fetch = original; }
 }
 
 test("a write refused for a stale verification is repeated once after the administrator verifies, with the same body", async () => {
   const asked = [];
-  const remove = ui.setStepUpHandler(async request => { asked.push(request); return true; });
+
+  const remove = ui.setStepUpHandler(async request => {
+    asked.push(request);
+
+    return true;
+  });
+
   try {
     await withFetch([STALE, () => json(200, { ok: true, data: { revoked: true } })], async calls => {
       assert.deepEqual(await ui.apiPost("/admins/revoke", { id: "u1", confirm: "CONFIRM REVOKE ADMIN u1" }), { revoked: true });
@@ -216,12 +244,14 @@ test("a write refused for a stale verification is repeated once after the admini
 
 test("declining, or having no step-up dialog, leaves the refusal for the page to show with the link to /security", async () => {
   const remove = ui.setStepUpHandler(async () => false);
+
   try {
     await withFetch([STALE], async calls => {
       await assert.rejects(ui.apiPost("/admins/revoke", { id: "u1" }), error => error.code === "step_up_required" && error.status === 403);
       assert.equal(calls.length, 1, "nothing is repeated when the administrator declines");
     });
   } finally { remove(); }
+
   await withFetch([STALE], async calls => {
     await assert.rejects(ui.apiGet("/admins"), error => error.code === "step_up_required");
     assert.equal(calls.length, 1, "without a handler the call behaves as before");

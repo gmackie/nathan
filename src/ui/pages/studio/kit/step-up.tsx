@@ -40,7 +40,9 @@ export function StepUpProvider({ children, verify = passkeyStepUp }: { children?
     declined.current = !ok;
     setAsking(false);
     setBusy(false);
+
     for (const resolve of resolvers) resolve(ok);
+
     if (ok) notifySteppedUp();
   }, []);
 
@@ -53,6 +55,7 @@ export function StepUpProvider({ children, verify = passkeyStepUp }: { children?
 
   useEffect(() => setStepUpHandler(({ write }) => {
     if (!write && declined.current && !waiting.current.length) return Promise.resolve(false);
+
     return ask();
   }), [ask]);
   // Leaving the page with the dialog open answers "no" to whoever is still waiting.
@@ -61,10 +64,13 @@ export function StepUpProvider({ children, verify = passkeyStepUp }: { children?
   const confirm = async () => {
     setBusy(true);
     setError(null);
+
     try { await verify(); finish(true); }
     catch (e) { setBusy(false); setError(e instanceof Error ? e.message : "Passkey confirmation failed"); }
   };
+
   const icon = <Fingerprint size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />;
+
   const recovery = useCallback(() => <>
     <Button size="sm" variant="secondary" onClick={() => void ask()}>Confirm it's you</Button>
     <LinkButton href={STEP_UP_FALLBACK} variant="ghost" size="sm">Use an authenticator app</LinkButton>

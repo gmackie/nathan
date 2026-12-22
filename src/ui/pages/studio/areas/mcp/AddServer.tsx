@@ -10,6 +10,7 @@ import { gateSnippet, mcpServerHref, type McpRegistration } from "./model.ts";
 export function GateSetup({ registration, tokenIssuer }: { registration: McpRegistration; tokenIssuer: string }) {
   const issuerOrigin = new URL(tokenIssuer).origin;
   const site = registration.identifier === issuerOrigin + "/mcp";
+
   const snippet = site ? `import { withNathan } from "@nathan/worker";
 import app from "./app.mjs";
 import { handleSiteMcp } from "./mcp.mjs";
@@ -21,8 +22,10 @@ export default withNathan(app, {
     fetch: handleSiteMcp
   }
 });` : gateSnippet(registration);
+
   const config = JSON.stringify(site ? { vars: { NATHAN_ISSUER: issuerOrigin, NATHAN_MCP_SITE_ENABLED: "true" } } :
     { vars: { NATHAN_ISSUER: tokenIssuer }, services: [{ binding: "NATHAN", service: "nathan-auth", entrypoint: "NathanVerifier", props: { applicationId: registration.app } }] }, null, 2);
+
   return <div className="nathan-stack">
     <CopyField label="NATHAN_ISSUER" value={site ? issuerOrigin : tokenIssuer} />
     {site
@@ -55,9 +58,11 @@ export function AddServer({ issuerOrigin, onClose }: { issuerOrigin: string; onC
   const permissions = useLoad(() => apiGet<{ app: { id: string }; permissions: { key: string; description: string }[] }>("/rbac", { app }), [app], Boolean(app));
   // Only the server knows whether this installation has enabled mounted-site MCP.
   let validEndpoint = identifier === issuerOrigin + "/mcp";
+
   if (!validEndpoint) {
     try { validateAudience(identifier, issuerOrigin); validEndpoint = true; } catch { /* Explain the format next to the field. */ }
   }
+
   const close = (created: boolean) => {
     if (created) location.hash = mcpServerHref(identifier);
     onClose();
@@ -95,6 +100,7 @@ export function AddServer({ issuerOrigin, onClose }: { issuerOrigin: string; onC
       const op = startDisabled ? "resource.registerDisabled" : "resource.register";
       const result = await apiPost<McpRegistration & { enabled: boolean }>("/mcp", { op, identifier, app, name, expectNew: true });
       toast.success(result.enabled === false ? "MCP server registered with token issuance disabled" : "MCP server registered");
+
       return { ...result, scopes: selected };
     }}
     result={registration => <>

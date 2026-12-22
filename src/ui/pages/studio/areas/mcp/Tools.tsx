@@ -17,14 +17,18 @@ export const TOOL_STATES: Record<McpTool["state"], RecordStatus> = {
   missing_scope: { label: "Scope missing", variant: "warning" },
   unavailable: { label: "Unavailable", variant: "warning" }
 };
+
 const EFFECTS: Record<McpEffect, string> = { read: "Read", write: "Write", destructive: "Destructive" };
+
 type Editor = { tool?: McpTool; suggestion?: string };
 
 export function GateState({ detail }: { detail: McpDetail }) {
   const { enforcement } = detail;
   const title = enforcement.enabled ? "Tool rules are on · gate unverified" : "Tool rules are off";
+
   const observed = enforcement.gate === "recent" ? "A recent gate check-in was reported."
     : enforcement.gate === "stale" ? "The last reported gate check-in is stale." : "No gate check-in has been reported yet.";
+
   return <Notice title={title} tone={enforcement.enabled ? "alert" : "default"}>
     {observed} {enforcement.enabled ? "Verify that the app routes every MCP request through the Nathan SDK gate." : "The app’s own scope checks control tool access."}
   </Notice>;
@@ -38,21 +42,27 @@ export function Tools({ detail, onChange }: { detail: McpDetail; onChange: () =>
   const { identifier } = detail.server;
   const { tools, served, enforcement, catalog } = detail;
   const atLimit = detail.limits.tools <= tools.length;
+
   const switchTool = (tool: McpTool) => {
     const enabled = !tool.enabled;
+
     return action.run(() => apiPost("/mcp/servers/tools", { op: "tool.update", identifier, name: tool.name, enabled }),
       { confirm: mcp.toolSwitch(tool.name, enabled, enforcement.enabled), message: enabled ? "Tool switched on" : "Tool switched off", after: onChange });
   };
+
   const remove = (tool: McpTool) => action.run(confirm => apiPost("/mcp/servers/tools", { op: "tool.delete", identifier, name: tool.name, confirm }),
     { confirm: mcp.toolDelete(identifier, tool.name, enforcement.enabled), message: "Tool deleted", after: onChange });
+
   const toggleRules = () => {
     const enabled = !enforcement.enabled;
     const denied = served.notInCatalog;
     const blocked = catalog.off + catalog.unmapped + catalog.missingScope + catalog.unavailable;
+
     const impact = [blocked ? `${blocked} catalogued tools would be blocked.` : tools.length ? "Every catalogued tool is on and mapped to existing scopes." : "The catalog is empty. The gate would deny every tool.",
       denied.length ? `${denied.length} reported tool names would be denied: ${denied.slice(0, 8).join(", ")}${denied.length > 8 ? ", …" : ""}.`
         : "No uncatalogued tool names have been reported yet.",
       "Verify that the app uses the gate before relying on these rules."].join("\n");
+
     void action.run(confirm => apiPost("/mcp/servers/tools", { op: "enforcement.set", identifier, enabled, confirm }),
       { confirm: mcp.enforcement(identifier, enabled, impact), message: enabled ? "Tool rules turned on" : "Tool rules turned off", after: onChange });
   };
@@ -102,22 +112,29 @@ function ToolEditor({ detail, tool, suggestion, onClose, onChange }: {
   detail: McpDetail; tool?: McpTool; suggestion?: string; onClose: () => void; onChange: () => void;
 }) {
   const { identifier } = detail.server;
+
   const fields = useFields({ name: tool?.name ?? suggestion ?? "", title: tool?.title ?? "", description: tool?.description ?? "",
     effect: tool?.effect ?? "read", enabled: tool?.enabled ?? true });
+
   const [scopes, setScopes] = useState<PickedScope[]>(() => selectedScopes(tool?.scopes ?? [], detail.scopes));
   const action = useAction();
   const name = fields.values.name.trim();
   const title = fields.values.title.trim();
   const description = fields.values.description.trim();
   const { effect, enabled } = fields.values;
+
   const valid = (tool || isToolName(name) && !detail.tools.some(t => t.name === name)) && title.length <= detail.limits.toolTitle
     && description.length <= detail.limits.toolDescription && scopes.length <= detail.limits.toolScopes;
+
   const fieldsToSave = { title, description, effect, enabled, scopes: scopes.map(s => s.scope) };
+
   const changed = tool ? editedFields({ title: tool.title, description: tool.description, effect: tool.effect, enabled: tool.enabled, scopes: tool.scopes }, fieldsToSave)
     : fieldsToSave;
+
   const save = () => action.run(() => apiPost("/mcp/servers/tools", { op: tool ? "tool.update" : "tool.create", identifier,
     name, ...changed }),
     { message: tool ? "Tool updated" : "Tool created", after: () => { onChange(); onClose(); } });
+
   return <CatalogDialog title={tool ? "Edit tool" : "Add tool"} description={tool ? tool.name : "Use the exact tool name your application serves."}
     busy={action.outcome.kind === "busy"} valid={Boolean(valid) && Object.keys(changed).length > 0} onClose={onClose} onSubmit={() => void save()}>
     {!tool ? <TextField label="Tool name" placeholder="notes_list" {...fields.text("name")} description="Letters, digits, dot, dash and underscore." /> : null}

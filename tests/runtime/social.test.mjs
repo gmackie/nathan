@@ -478,38 +478,6 @@ test("rotating credentials between test start and finish voids the test; the new
   assert.ok((await providerState("discord")).tested_at > 0);
 });
 
-test("callback URLs are identical in the hosted installer page, Studio API and CLI", async () => {
-  assert.ok(studioCallbacks, "Studio test ran first");
-  const installer = await start({
-    scriptPath: bundle("installer"),
-    d1Databases: { INSTALLER_DB: "installer-db-" + crypto.randomUUID() },
-    serviceBindings: { ASSETS: () => new Response("asset") },
-    bindings: { PUBLIC_ORIGIN: "https://install.example.test", CF_OAUTH_CLIENT_ID: "cf", CF_OAUTH_CLIENT_SECRET: "cf-secret",
-      CF_OAUTH_SCOPES: "user-details.read", INSTALLER_ENCRYPTION_KEY: randomKey() }
-  });
-  instances.push(installer);
-  const idb = await installer.getD1Database("INSTALLER_DB");
-  for (const file of readdirSync("migrations/installer").filter(f => f.endsWith(".sql")).sort())
-    await migrate(idb, "migrations/installer/" + file);
-  // NATH-40: the installer's wizard is the SRI-pinned installer-wizard island (no inline registry
-  // script). It is served by this Worker, and it computes each redirect URI with the registry's own
-  // callbackUrl; render that component and read the URI it shows for every provider.
-  const html = await (await installer.dispatchFetch("https://install.example.test/")).text();
-  const manifest = JSON.parse(readFileSync("src/ui/generated/ui-manifest.json", "utf8"));
-  const island = manifest.islands["installer-wizard"];
-  assert.ok(html.includes("<script type=\"module\" src=\"" + island.src + "\" integrity=\"" + island.integrity + "\""), "installer loads the wizard island");
-  assert.ok(html.includes("data-nathan-island=\"installer-wizard\""), "installer renders the wizard");
-  const wizard = await operatePages();
-  // NATH-51 review B1: the installer offers every provider except the Nathan upstream.
-  assert.deepEqual(wizard.installerProviderIds(), FIRST_ADMIN_PROVIDER_IDS);
-  assert.ok(!FIRST_ADMIN_PROVIDER_IDS.includes("nathan"));
-  const fromInstaller = Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, wizard.wizardCallback(HOST, id)]));
-  const fromCli = Object.fromEntries(PROVIDER_IDS.map(id => [id, cliGuide(id, HOST).callback]));
-  assert.deepEqual(fromInstaller, Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, studioCallbacks[id]])));
-  assert.deepEqual(fromCli, studioCallbacks);
-  assert.equal(studioCallbacks.twitter, ORIGIN + "/api/auth/callback/twitter");
-});
-
 // Staging 2026-11-22: a successful sign-in landed on "/", which always redirected to /sign-in, which
 // never looked at the session, so the browser looped back to the sign-in page.
 test("a signed-in browser landing on / or /sign-in goes to its account page, not back to sign-in", async () => {
@@ -571,3 +539,40 @@ for (const mode of ["cors", "navigate"]) {
   test("social sign-in resumes the signed app authorization in " + mode + " mode", () => socialAuthorization(true, mode));
   test("the social callback preserves the app's consent requirement in " + mode + " mode", () => socialAuthorization(false, mode));
 }
+
+// Starting the installer Worker and bundling the wizard can outlast workerd's
+// idle connection timeout. Finish the sign-in requests before doing that work.
+test("callback URLs are identical in the hosted installer page, Studio API and CLI", async () => {
+  assert.ok(studioCallbacks, "Studio test ran first");
+
+  const installer = await start({
+    scriptPath: bundle("installer"),
+    d1Databases: { INSTALLER_DB: "installer-db-" + crypto.randomUUID() },
+    serviceBindings: { ASSETS: () => new Response("asset") },
+    bindings: { PUBLIC_ORIGIN: "https://install.example.test", CF_OAUTH_CLIENT_ID: "cf", CF_OAUTH_CLIENT_SECRET: "cf-secret",
+      CF_OAUTH_SCOPES: "user-details.read", INSTALLER_ENCRYPTION_KEY: randomKey() }
+  });
+
+  instances.push(installer);
+  const idb = await installer.getD1Database("INSTALLER_DB");
+
+  for (const file of readdirSync("migrations/installer").filter(f => f.endsWith(".sql")).sort())
+    await migrate(idb, "migrations/installer/" + file);
+  // NATH-40: the installer's wizard is the SRI-pinned installer-wizard island (no inline registry
+  // script). It is served by this Worker, and it computes each redirect URI with the registry's own
+  // callbackUrl; render that component and read the URI it shows for every provider.
+  const html = await (await installer.dispatchFetch("https://install.example.test/")).text();
+  const manifest = JSON.parse(readFileSync("src/ui/generated/ui-manifest.json", "utf8"));
+  const island = manifest.islands["installer-wizard"];
+  assert.ok(html.includes("<script type=\"module\" src=\"" + island.src + "\" integrity=\"" + island.integrity + "\""), "installer loads the wizard island");
+  assert.ok(html.includes("data-nathan-island=\"installer-wizard\""), "installer renders the wizard");
+  const wizard = await operatePages();
+  // NATH-51 review B1: the installer offers every provider except the Nathan upstream.
+  assert.deepEqual(wizard.installerProviderIds(), FIRST_ADMIN_PROVIDER_IDS);
+  assert.ok(!FIRST_ADMIN_PROVIDER_IDS.includes("nathan"));
+  const fromInstaller = Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, wizard.wizardCallback(HOST, id)]));
+  const fromCli = Object.fromEntries(PROVIDER_IDS.map(id => [id, cliGuide(id, HOST).callback]));
+  assert.deepEqual(fromInstaller, Object.fromEntries(FIRST_ADMIN_PROVIDER_IDS.map(id => [id, studioCallbacks[id]])));
+  assert.deepEqual(fromCli, studioCallbacks);
+  assert.equal(studioCallbacks.twitter, ORIGIN + "/api/auth/callback/twitter");
+});

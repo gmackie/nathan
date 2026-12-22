@@ -19,7 +19,8 @@
  */
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { verifyPrincipal, PRINCIPAL_HEADER } from "../shared/principal.mjs";
-import { isPermissionKey, isRoleKey } from "../shared/policy.mjs";
+import { isGroupId, isPermissionKey, isRoleKey } from "../shared/policy.mjs";
+import { isText } from "../shared/security.mjs";
 
 /**
  * @typedef {{ allowed: boolean, reason?: string, roles: string[], permissions: string[], email?: string|null }} AccessDecision
@@ -41,7 +42,8 @@ import { isPermissionKey, isRoleKey } from "../shared/policy.mjs";
  * @typedef {{
  *   authenticated: boolean, allowed: boolean, via: "gateway"|"token"|null,
  *   sub: string|null, email: string|null, app: string|null,
- *   roles: readonly string[], permissions: readonly string[],
+ *   roles: readonly string[], permissions: readonly string[], groups: readonly string[],
+ *   agent: Readonly<{ clientId: string, scope: string }>|null,
  *   hasRole(role: string): boolean, can(permission: string): boolean,
  *   forbidden(): Response, require(permission: string): Response|null, requireRole(role: string): Response|null
  * }} NathanUser
@@ -54,12 +56,19 @@ const keySets = new Map();
 /** @param {unknown} value */
 const stringList = (value, check) => Array.isArray(value) && value.every(check) ? Object.freeze([...value]) : Object.freeze([]);
 
-/** @param {{ authenticated: boolean, allowed: boolean, via: NathanUser["via"], sub?: string|null, email?: string|null, app?: string|null, roles?: unknown, permissions?: unknown }} state
+/** @param {{ authenticated: boolean, allowed: boolean, via: NathanUser["via"], sub?: string|null, email?: string|null, app?: string|null, roles?: unknown, permissions?: unknown,
+ *   groups?: unknown, client_id?: unknown, scope?: unknown }} state
  * @returns {Readonly<NathanUser>} */
 function makeUser(state) {
   const allowed = state.authenticated && state.allowed;
-  const roles = allowed ? stringList(state.roles, isRoleKey) : Object.freeze([]);
-  const permissions = allowed ? stringList(state.permissions, isPermissionKey) : Object.freeze([]);
+  // An agent may never do more than its consented scopes, even if a gateway signed more.
+  const scoped = state.via === "gateway" && isText(state.client_id) ? new Set(isText(state.scope) ? state.scope.split(" ") : []) : null;
+  const signed = allowed ? stringList(state.permissions, isPermissionKey) : Object.freeze([]);
+  const permissions = scoped ? Object.freeze(signed.filter(p => scoped.has(p))) : signed;
+  // An agent principal listing a permission outside its scope was not narrowed by its signer, so
+  // its roles cannot be trusted either: authorize agents with can()/require().
+  const consistent = !scoped || permissions.length === signed.length;
+  const roles = allowed && consistent ? stringList(state.roles, isRoleKey) : Object.freeze([]);
   const json = (status, body, headers = {}) => Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
   const forbidden = (detail = {}) => state.authenticated
     ? json(403, { error: "forbidden", ...detail })
@@ -69,6 +78,11 @@ function makeUser(state) {
     authenticated: state.authenticated, allowed, via: state.via,
     sub: state.sub ?? null, email: state.email ?? null, app: state.app ?? null,
     roles, permissions,
+    // Gateway mode only: the person's groups that hold a grant on this app, and the agent
+    // (OAuth client) acting for them on the gateway's MCP resource, or null for a person.
+    groups: allowed && state.via === "gateway" ? stringList(state.groups, isGroupId) : Object.freeze([]),
+    agent: allowed && state.via === "gateway" && isText(state.client_id)
+      ? Object.freeze({ clientId: state.client_id, scope: isText(state.scope) ? state.scope : "" }) : null,
     hasRole: role => roles.includes(role),
     can: permission => permissions.includes(permission),
     forbidden: () => forbidden(),

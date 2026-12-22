@@ -16,6 +16,7 @@ import type { StudioArea } from "./types.ts";
 
 const findApplications = async (query: string) => (await apiGet<ApplicationPage>("/applications", { q: query.slice(0, 200), limit: 8 })).applications
   .map(row => ({ id: row.id, title: displayName(row), detail: `${row.id} ${row.hostname}`, href: applicationHref(row.id) }));
+
 const findClients = async (query: string) => (await apiGet<ClientPage>("/clients", { q: query.slice(0, 200), limit: 8 })).clients
   .map(row => ({ id: row.id, title: displayName(row), detail: row.id, href: clientHref(row.id) }));
 

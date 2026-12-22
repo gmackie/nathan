@@ -1,3 +1,4 @@
+import type { JsonObject } from "../../../../shared/json";
 import { useState } from "react";
 import { previewWithoutGrant } from "../../../../shared/access-preview.mjs";
 import { Badge } from "@cloudflare/kumo/components/badge";
@@ -10,14 +11,20 @@ import { Code, DataTable, Facts, Loaded, Prose, RefreshButton, Row, Section, Sub
 import { groupHref, PersonState } from "./shared.tsx";
 
 type AccountView = Awaited<ReturnType<typeof accountView>>;
+
 type Session = AccountView["sessions"][number];
+
 type OidcApp = AccountView["connectedApps"]["oidc"][number];
+
 type McpConnection = AccountView["connectedApps"]["mcp"][number];
+
 type AppAccess = AccountView["access"]["applications"][number];
+
 type AccountSection = "status" | "sessions" | "oidc" | "mcp";
 
 export function PersonAccount({ id, onStateChange }: { id: string; onStateChange: () => void }) {
   const view = useLoad(() => apiGet<AccountView>("/users/account", { id }), [id]);
+
   return <>
     <Row><RefreshButton onClick={() => void view.reload()} label="Refresh account" /></Row>
     <Loaded state={view}>{data => <AccountDetails data={data} reload={() => void view.reload()} onStateChange={onStateChange} />}</Loaded>
@@ -29,12 +36,15 @@ function AccountDetails({ data, reload, onStateChange }: { data: AccountView; re
   const action = useAction();
   const [activeSection, setActiveSection] = useState<AccountSection>("status");
   const busy = action.outcome.kind === "busy";
-  const change = (section: AccountSection, path: string, body: Record<string, unknown>, confirm: Confirmation, message: string,
+
+  const change = (section: AccountSection, path: string, body: JsonObject, confirm: Confirmation, message: string,
     after: (result: { current?: boolean }) => void = reload) => {
     action.clear();
     setActiveSection(section);
+
     return action.run(phrase => apiPost<{ current?: boolean }>(path, { userId: user.id, ...body, confirm: phrase }), { confirm, message, after });
   };
+
   const refreshState = () => { reload(); onStateChange(); };
   const directoryOverride = block.unblockNeedsDirectoryOverride ? block.directory?.connection : undefined;
   const unblock = directoryOverride ? confirmations.unblockOverride(user.email, directoryOverride) : confirmations.unblock(user.email);
@@ -156,18 +166,20 @@ function SignInMethods({ methods, truncated }: { methods: AccountView["signInMet
   </Section>;
 }
 
-const ACCESS_REASONS: Readonly<Record<string, string>> = {
+const ACCESS_REASONS = new Map(Object.entries({
   granted: "Role grant", signed_in: "Available to signed-in users", no_grant: "No role grant",
   app_disabled: "Application disabled", user_blocked: "Account blocked", app_membership_revoked: "Application membership revoked"
-};
+}));
 
 function GrantSources({ app, userId }: { app: AppAccess; userId: string }) {
   const [selected, setSelected] = useState<number | null>(null);
   const result = selected === null ? null : previewWithoutGrant(userId, app, selected);
+
   return <ul className="nathan-studio-list">
     {app.via.map((grant: { type: string; id: string; role: string; name?: string | null }, i: number) => {
       const group = grant.type === "group";
       const source = group ? grant.name || grant.id : "direct grant";
+
       return <li key={JSON.stringify([grant.type, grant.id, grant.role])}>
         <Code>{grant.role}</Code>{" via "}{group ? <a className="nathan-studio-link" href={groupHref(grant.id)}>{source}</a> : source}
         {app.allowed && <Button size="sm" variant="ghost" aria-expanded={selected === i}
@@ -177,7 +189,7 @@ function GrantSources({ app, userId }: { app: AppAccess; userId: string }) {
         </Button>}
         {selected === i && !result && <div role="status">Preview unavailable. Refresh the account and try again.</div>}
         {selected === i && result && <div role="status">
-          <Prose>{result.allowed ? "Access would remain." : "Access would end."} {ACCESS_REASONS[result.reason]}</Prose>
+          <Prose>{result.allowed ? "Access would remain." : "Access would end."} {ACCESS_REASONS.get(result.reason)}</Prose>
           <Prose>Permissions lost · {result.lost.join(", ") || "None"}</Prose>
           <Prose>Roles retained · {result.roles.join(", ") || "None"}</Prose>
           <Prose>Permissions retained · {result.permissions.join(", ") || "None"}</Prose>
@@ -194,7 +206,7 @@ function EffectiveAccess({ applications, userId }: { applications: AppAccess[]; 
     <DataTable label="Effective application access" rows={applications} empty="No application access recorded for this account." columns={[
       { key: "id", label: "Application" },
       { key: "allowed", label: "Access", render: (app: AppAccess) => <Badge variant={app.allowed ? "success" : "neutral"}>{app.allowed ? "Allowed" : "Denied"}</Badge> },
-      { key: "reason", label: "Reason", render: (app: AppAccess) => ACCESS_REASONS[app.reason] ?? factLabel(app.reason) },
+      { key: "reason", label: "Reason", render: (app: AppAccess) => ACCESS_REASONS.get(app.reason) ?? factLabel(app.reason) },
       { key: "roles", label: "Roles" }, { key: "permissions", label: "Permissions" },
       { key: "via", label: "Grant sources", render: (app: AppAccess) => app.via.length
         ? <GrantSources key={JSON.stringify([userId, app])} app={app} userId={userId} /> : "—" }

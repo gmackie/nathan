@@ -1,3 +1,4 @@
+import { APPROVAL_SCOPE, guardMobileAuthorization, mobileResource } from "./agents/mobile-client";
 import { consentCheck, consentScopes, consentSubject } from "./consent-assurance";
 import { betterAuth } from "better-auth";
 import { passkeyRpName, instanceName } from "./passkey-config.mjs";
@@ -16,6 +17,7 @@ import { allowRequests } from "./request-limit";
 import { adminTotpFactor, recordAdminTotp, type TotpFactor } from "./admin-totp";
 import {mayAdminister, mayEnrollManagementFactor, MANAGEMENT_FACTOR_PATHS, upstreamCredentialRefused, firstFactorGate, factorRemovalRefused, FIRST_FACTOR_PATHS, type FirstFactorGate} from "./bootstrap";
 import {isAdminPrincipal, audit} from "./admin-service";
+import { isRecord, isText } from "../shared/security.mjs";
 import { managementAllowsTotp } from "./security-policy";
 import { mailManagementPassword, ownerPasswordSnapshot } from "./management-password";
 import { managementPasskeyEndpoint } from "./management-passkey";
@@ -29,6 +31,7 @@ import { allowsUpstreamAppEmail, APP_API_SCOPES, appApiResource, appClaimExtensi
 import { APP_CLAIM_NAME } from "../shared/app-claim.mjs";
 
 const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "nathan:read", "nathan:admin", "nathan:directory.read", "nathan:people.read", API_SCOPE, ...APP_API_SCOPES];
+
 import { SAML_ACS_ENDPOINT, ssoPluginOptions } from "./saml-policy.mjs";
 import { resumeSamlAuthorization } from "./saml-authorization";
 import { nathanDatabaseHooks } from "./database-hooks";
@@ -61,7 +64,11 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
     throw new Error("Nathan requires an HTTPS identity hostname");
   if (!env.BETTER_AUTH_SECRET || env.BETTER_AUTH_SECRET.length < 32)
     throw new Error("BETTER_AUTH_SECRET must have at least 32 characters");
-  const oauthScopes = roleMcpEnabled(env) ? [...OAUTH_SCOPES, MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE] : OAUTH_SCOPES;
+
+  const mobile = mobileResource(env);
+
+  const oauthScopes = [...OAUTH_SCOPES, ...(roleMcpEnabled(env) ? [MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE] : []),
+    ...(mobile ? [APPROVAL_SCOPE] : [])];
 
   // Legacy Worker-secret providers, built through the shared registry so they get the same
   // verified-email mapping as managed providers (NATH-9).
@@ -78,6 +85,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
   if (managementAllowsTotp(env)) {
     twoFactor.endpoints.verifyTOTP = managementTotpEndpoint(env, twoFactor.endpoints.verifyTOTP);
   }
+
   if (managementAllowsTotp(env) || (env.NATHAN_FLEET_OWNER_SETUP === "true" && !env[managementEmail])) {
     passkeys.endpoints.verifyPasskeyRegistration = managementPasskeyEndpoint(env, passkeys.endpoints.verifyPasskeyRegistration);
   }
@@ -130,23 +138,33 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           (["/sign-in/email", "/sign-up/email", "/send-verification-email"].includes(ctx.path) &&
             String(ctx.body?.email ?? "").trim().toLowerCase() !== operator)))
           throw new APIError("FORBIDDEN", { message: "Management sign-in requires the identity verified by Cloudflare Access." });
+
         if (ctx.path === "/oauth2/authorize") {
-          const settings = (ctx as { authorizeSettings?: { isAuthorize?: boolean } }).authorizeSettings ?? { isAuthorize: true };
-          const input = ctx.method === "POST" && settings.isAuthorize === true ? ctx.body : ctx.query;
-          if (typeof input?.client_id === "string" && await boundApp(env, input.client_id, "oidc") &&
-              typeof input.scope === "string" && !input.scope.split(/\s+/).includes("openid"))
+          // Better Auth reads a direct POST from the body and its internal re-dispatch from the query.
+          const settings = "authorizeSettings" in ctx ? ctx.authorizeSettings : undefined;
+          const direct = settings == null || (isRecord(settings) && "isAuthorize" in settings && settings.isAuthorize === true);
+          const input = (ctx.method === "POST" && direct ? ctx.body : ctx.query) ?? {};
+
+          await guardMobileAuthorization(env, input, direct);
+
+          if (isText(input?.client_id) && await boundApp(env, input.client_id, "oidc") &&
+              isText(input.scope) && !input.scope.split(/\s+/).includes("openid"))
             throw new APIError("BAD_REQUEST", { error: "invalid_scope", error_description: "This application requires the openid scope" });
         }
+
         await guardAuthorizationScopes(env, ctx, oauthScopes);
         // Shared Access mode: the admin MCP stays off the public issuer, like Studio.
         await guardAdminMcpAuthorization(env, ctx, oauthScopes);
+
         // Consent may have sat open past the verification window. Denial needs no step-up.
         if (ctx.path === "/oauth2/consent" && ctx.body?.accept === true) {
-          const query = typeof ctx.body.oauth_query === "string" ? ctx.body.oauth_query : (await getOAuthState())?.query;
+          const query = isText(ctx.body.oauth_query) ? ctx.body.oauth_query : (await getOAuthState())?.query;
           const params = new URLSearchParams(query);
           const scopes = consentScopes(params.get("scope") ?? "", params.getAll("resource"));
-          if (scopes.admin || scopes.group) {
+
+          if (scopes.admin || scopes.group || scopes.mobile) {
             const current = await getSessionFromCtx(ctx);
+
             if (!current || !query || !await verifyOAuthQueryParams(query, ctx.context.secret) ||
                 !await consentSubject(env, params, current.user.id) || await consentCheck(env, current, scopes))
               throw new APIError("FORBIDDEN", { code: "CONSENT_VERIFICATION_REQUIRED", message: "Verify your account before allowing access." });
@@ -214,6 +232,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
               "SELECT 1 FROM nathan_bootstrap_status b JOIN user u ON lower(u.email)=b.admin_email " +
               "WHERE b.id='primary' AND b.state='pending' AND u.id=?").bind(current.user.id).first()) throw enrollmentCodeRefusal();
             gate = await firstFactorGate(env, current.user.id, current.session.id);
+
             if (gate === "granted" && ctx.path.startsWith("/two-factor/") && env.NATHAN_FLEET_OWNER_SETUP === "true" &&
                 await env.DB.prepare("SELECT 1 FROM nathan_enrollment_codes WHERE user_id=? AND issued_by='fleet-owner'")
                   .bind(current.user.id).first()) throw enrollmentCodeRefusal();
@@ -258,7 +277,9 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
         if (ctx.path === SAML_ACS_ENDPOINT && ctx.context.newSession) {
           const next = await resumeSamlAuthorization(ctx.context.responseHeaders?.get("location"),
             browserOrigin(env), ctx.context.secret, ctx.context.newSession.session.createdAt);
+
           if (next) throw ctx.redirect(next);
+
           return;
         }
         if (ctx.path === "/two-factor/verify-totp") {
@@ -359,7 +380,7 @@ export function createAuth(env: AuthEnv, resolvedSocialProviders?: SocialCredent
           "sub", "iss", "aud", "exp", "iat", "sid", "scope", "azp",
           "name", "picture", "given_name", "family_name", "email", "email_verified", APP_CLAIM_NAME
         ] },
-        resources: [{
+        resources: [...(mobile ? [mobile] : []), {
           identifier: adminOnlyMcpResource(env),
           allowedScopes: ["nathan:read", "nathan:admin", "offline_access"],
           accessTokenTtl: 300

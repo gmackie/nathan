@@ -22,6 +22,7 @@
  *   count, and they grant nothing.
  * No I/O here; src/auth/mcp-oauth.ts and scripts/lib/mcp-sync.mjs read D1 and call these.
  */
+import { isText, isBoolean, isRecord } from "./security.mjs";
 import { isPermissionKey } from "./policy.mjs";
 import { isReservedScope } from "./mcp-scopes.mjs";
 import { auditStatement } from "./rbac-store.mjs";
@@ -32,21 +33,27 @@ export const MAX_TOOL_NAME = 128;
 export const MAX_TOOL_TITLE = 80;
 export const MAX_TOOL_DESCRIPTION = 500;
 export const MAX_TOOL_SCOPES = 20;
+
 /** Names kept per server of what the gate saw the application serve. */
 export const MAX_OBSERVED_TOOLS = 200;
+
 /** Names accepted from one report of the gate. */
 export const MAX_OBSERVED_REPORT = 100;
 export const TOOL_EFFECTS = Object.freeze(["read", "write", "destructive"]);
 export const TOOL_PROVIDERS = Object.freeze(["app"]);
+
 /** Reserved for Nathan's own member tools, and only permitted when Studio manages a mounted site. */
 export const RESERVED_TOOL_PROVIDERS = Object.freeze(["nathan"]);
 export const TOOL_SOURCES = Object.freeze(["studio", "manifest"]);
+
 /** The gate's check-in is stored at most this often per server, never per request. */
 export const MCP_GATE_CHECKIN_SECONDS = 600;
+
 /** A check-in older than this no longer counts as evidence that a gate is in front of the tools. */
 export const MCP_GATE_STALE_SECONDS = 7 * 24 * 3600;
 
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+
 /** The test parseRegistration applies to client names: control, format, private-use, unassigned and
  *  surrogate code points, line and paragraph separators, default-ignorables, and a leading combining mark. */
 const UNSAFE_TEXT = /[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|^\p{M}/u;
@@ -64,14 +71,14 @@ const MANIFEST_FIELDS = ["title", "description", "effect", "provider", "scopes",
  * @typedef {{ name: string, field: string, catalog?: unknown, manifest?: unknown, reason: string }} ToolDifference
  */
 
-const plain = value => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const plain = value => isRecord(value);
 const unique = values => new Set(values).size === values.length;
 const sorted = values => [...values].sort();
 const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 const asSet = value => value instanceof Set ? value : new Set(value);
 
 /** @param {unknown} value */
-export const isToolName = value => typeof value === "string" && TOOL_NAME.test(value);
+export const isToolName = value => isText(value) && TOOL_NAME.test(value);
 
 /**
  * Display text an administrator or a repository supplies: NFC, whitespace collapsed, bounded, and
@@ -80,11 +87,15 @@ export const isToolName = value => typeof value === "string" && TOOL_NAME.test(v
  */
 export function toolText(value, max, what) {
   if (value === undefined || value === null) return "";
-  if (typeof value !== "string" || value.length > max) throw Error("Invalid " + what + " (at most " + max + " characters)");
+
+  if (!isText(value) || value.length > max) throw Error("Invalid " + what + " (at most " + max + " characters)");
+
   // Tabs and line breaks are control characters too: a title or description is one line.
   if (UNSAFE_TEXT.test(value)) throw Error("Invalid " + what + " (invisible, control or direction-changing characters are not allowed)");
   const text = value.normalize("NFC").replace(/\s+/gu, " ").trim();
+
   if (text.length > max) throw Error("Invalid " + what + " (at most " + max + " characters)");
+
   return text;
 }
 
@@ -92,12 +103,16 @@ export function toolText(value, max, what) {
  * @param {unknown} value @param {string} name @param {Set<string>} known @param {Set<string>} keep @returns {string[]} */
 function requiredScopes(value, name, known, keep) {
   const scopes = value ?? [];
+
   if (!Array.isArray(scopes) || scopes.length > MAX_TOOL_SCOPES || !unique(scopes))
     throw Error("Invalid scopes for tool " + name + " (at most " + MAX_TOOL_SCOPES + ", each once)");
+
   for (const scope of scopes) {
     if (!isPermissionKey(scope) || isReservedScope(scope)) throw Error("Invalid scope for tool " + name);
+
     if (!known.has(scope) && !keep.has(scope)) throw Error("Unknown scope " + scope + ": add it to the server's scopes first");
   }
+
   return sorted(scopes);
 }
 
@@ -110,18 +125,26 @@ function requiredScopes(value, name, known, keep) {
  */
 export function validateTool(input, catalogScopes, { keep = [], site = false } = {}) {
   if (!plain(input)) throw Error("Invalid tool");
+
   for (const key of Object.keys(input)) if (!TOOL_FIELDS.includes(key)) throw Error("Invalid tool: unsupported field " + String(key).slice(0, 40));
+
   if (!isToolName(input.name)) throw Error("Invalid tool name: use 1-" + MAX_TOOL_NAME + " letters, digits, _ - or .");
   const member = site ? memberTool(input.name) : null;
   const effect = input.effect ?? member?.effect ?? "read";
+
   if (!TOOL_EFFECTS.includes(effect)) throw Error("Invalid effect: use read, write or destructive");
   const provider = input.provider ?? (member ? "nathan" : "app");
+
   if (provider === "nathan" && !member)
     throw Error("Invalid provider: nathan is reserved for Nathan's own identity tools on a mounted site");
+
   if (member && (provider !== "nathan" || effect !== member.effect))
     throw Error("Invalid tool: use the provider and effect of this Nathan member tool");
+
   if (provider !== "app" && provider !== "nathan") throw Error("Invalid provider: use app");
-  if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw Error("Invalid enabled flag for tool " + input.name);
+
+  if (input.enabled !== undefined && !isBoolean(input.enabled)) throw Error("Invalid enabled flag for tool " + input.name);
+
   return {
     name: input.name,
     title: toolText(input.title, MAX_TOOL_TITLE, "title"),
@@ -139,17 +162,20 @@ export function validateTool(input, catalogScopes, { keep = [], site = false } =
  */
 export function toolFromRow(row) {
   let scopes = [];
+
   try {
     const parsed = JSON.parse(row?.scopes ?? "[]");
-    if (Array.isArray(parsed) && parsed.length <= MAX_TOOL_SCOPES && parsed.every(s => typeof s === "string")) scopes = sorted(new Set(parsed));
+
+    if (Array.isArray(parsed) && parsed.length <= MAX_TOOL_SCOPES && parsed.every(s => isText(s))) scopes = sorted(new Set(parsed));
   } catch { scopes = []; }
+
   return {
     name: String(row?.name ?? ""), title: String(row?.title ?? ""), description: String(row?.description ?? ""),
     effect: TOOL_EFFECTS.includes(row?.effect) ? row.effect : "destructive",
     provider: row?.provider, scopes, enabled: row?.enabled === 1 || row?.enabled === true,
     source: row?.source === "manifest" ? "manifest" : "studio",
-    ...(row?.created_at !== undefined ? { createdAt: row.created_at } : {}),
-    ...(row?.updated_at !== undefined ? { updatedAt: row.updated_at } : {})
+    ...(row?.created_at !== undefined && { createdAt: row.created_at }),
+    ...(row?.updated_at !== undefined && { updatedAt: row.updated_at })
   };
 }
 
@@ -164,11 +190,14 @@ export function toolState(tool, catalogScopes) {
   const scopes = Array.isArray(tool?.scopes) ? tool.scopes : [];
   const missingScopes = scopes.filter(s => !known.has(s));
   const knownProvider = tool.provider === "app" || (tool.provider === "nathan" && Boolean(memberTool(tool.name)));
+
   const state = tool?.enabled !== true ? "off" : !scopes.length ? "unmapped" : missingScopes.length ? "missing_scope"
     : !knownProvider || !isToolName(tool.name) ? "unavailable" : "ok";
+
   // Callable needs every condition, not only the first one reported.
   const callable = tool?.enabled === true && scopes.length > 0 && !missingScopes.length &&
     knownProvider && isToolName(tool.name);
+
   return { state, callable, missingScopes };
 }
 
@@ -186,11 +215,14 @@ export function toolAccess(tools, catalogScopes, effectiveScopes) {
   const allowed = [];
   /** @type {Record<string, string[]>} */
   const needScopes = {};
+
   for (const tool of tools) {
     if (!toolState(tool, known).callable) continue;
+
     if (tool.scopes.every(s => held.has(s))) allowed.push(tool.name);
     else needScopes[tool.name] = [...tool.scopes];
   }
+
   return { allowed: allowed.sort(), needScopes };
 }
 
@@ -203,8 +235,9 @@ export function toolAccess(tools, catalogScopes, effectiveScopes) {
  * @param {{ enforcement: boolean, gateSeenAt: number|null|undefined, now: number }} input
  */
 export function enforcementState({ enforcement, gateSeenAt, now }) {
-  const seen = typeof gateSeenAt === "number" && Number.isFinite(gateSeenAt) ? gateSeenAt : null;
+  const seen = Number.isFinite(gateSeenAt) ? gateSeenAt : null;
   const gate = seen === null ? "never" : now - seen > MCP_GATE_STALE_SECONDS ? "stale" : "recent";
+
   return { enabled: enforcement, gate, gateSeenAt: seen, state: !enforcement ? "off" : gate === "recent" ? "enforced" : "unverified" };
 }
 
@@ -216,18 +249,21 @@ export function enforcementState({ enforcement, gateSeenAt, now }) {
  * @param {unknown} value @param {number} [max] @returns {string[]}
  */
 export function sanitizeObservedTools(value, max = MAX_OBSERVED_REPORT) {
-  const list = typeof value === "string" ? (value.length <= max * (MAX_TOOL_NAME + 1) ? value.split(" ") : []) : Array.isArray(value) ? value : [];
+  const list = isText(value) ? (value.length <= max * (MAX_TOOL_NAME + 1) ? value.split(" ") : []) : Array.isArray(value) ? value : [];
   const out = new Set();
+
   for (const name of list.slice(0, max * 4)) {
     if (out.size >= max) break;
+
     if (isToolName(name)) out.add(name);
   }
+
   return sorted(out);
 }
 
 /** The stored list (a JSON array). Unreadable storage reads as empty. @param {unknown} stored @returns {string[]} */
 export function parseObservedTools(stored) {
-  try { return sanitizeObservedTools(JSON.parse(typeof stored === "string" ? stored : "[]"), MAX_OBSERVED_TOOLS); }
+  try { return sanitizeObservedTools(JSON.parse(isText(stored) ? stored : "[]"), MAX_OBSERVED_TOOLS); }
   catch { return []; }
 }
 
@@ -239,10 +275,13 @@ export function parseObservedTools(stored) {
 export function mergeObservedTools(stored, reported) {
   const names = new Set(stored);
   let changed = false;
+
   for (const name of reported) {
     if (names.size >= MAX_OBSERVED_TOOLS) break;
+
     if (isToolName(name) && !names.has(name)) { names.add(name); changed = true; }
   }
+
   return { names: sorted(names), changed };
 }
 
@@ -268,19 +307,25 @@ const invalid = message => { throw Error("Invalid MCP tool manifest: " + message
 export function validateToolManifest(value) {
   if (!plain(value)) invalid("tools must map tool names to {title, description, effect, scopes, enabled}");
   const entries = Object.entries(/** @type {Record<string, any>} */ (value));
+
   if (entries.length > MAX_TOOLS) invalid("at most " + MAX_TOOLS + " tools");
+
   return entries.map(([name, raw]) => {
     if (!isToolName(name)) invalid("tool name " + JSON.stringify(String(name).slice(0, 40)) + " must be 1-" + MAX_TOOL_NAME + " letters, digits, _ - or .");
+
     if (!plain(raw)) invalid("tool " + name + " must be an object");
+
     for (const key of Object.keys(raw)) if (!MANIFEST_FIELDS.includes(key)) invalid("unsupported field " + String(key).slice(0, 40) + " on tool " + name);
     let tool;
+
     try {
       const scopes = raw.scopes ?? [];
       // Syntax only: every named scope counts as known here.
-      tool = validateTool({ name, ...raw }, Array.isArray(scopes) ? scopes.filter(s => typeof s === "string") : []);
+      tool = validateTool({ name, ...raw }, Array.isArray(scopes) ? scopes.filter(s => isText(s)) : []);
     } catch (error) { invalid(error instanceof Error ? error.message.replace(/^Invalid /, "invalid ") : "tool " + name); }
+
     return { name: tool.name, title: tool.title, description: tool.description, effect: tool.effect, scopes: tool.scopes,
-      ...(raw.enabled !== undefined ? { enabled: tool.enabled } : {}) };
+      ...(raw.enabled !== undefined && { enabled: tool.enabled }) };
   }).sort((a, b) => a.name < b.name ? -1 : 1);
 }
 
@@ -306,63 +351,89 @@ export function planToolSync(current, manifest, catalogScopes, { prune = false, 
   const ops = [];
   /** @type {ToolDifference[]} */
   const differences = [];
+
   for (const want of manifest) {
     for (const scope of want.scopes)
       if (!known.has(scope)) throw Error("Unknown scope " + scope + " required by tool " + want.name + ": add it to the server's scopes first");
     const tool = have.get(want.name);
+
     if (!tool) {
       ops.push({ op: "tool.create", name: want.name, title: want.title, description: want.description, effect: want.effect,
         scopes: want.scopes, enabled: want.enabled !== false });
       continue;
     }
+
     const extra = tool.scopes.filter(s => !want.scopes.includes(s));
     const missing = want.scopes.filter(s => !tool.scopes.includes(s));
+
     if (tool.source !== "manifest") {
       for (const field of /** @type {const} */ (["title", "description", "effect"]))
         if (tool[field] !== want[field]) differences.push({ name: tool.name, field, catalog: tool[field], manifest: want[field], reason: "managed in Identity Studio" });
+
       if (extra.length || missing.length) differences.push({ name: tool.name, field: "scopes", catalog: tool.scopes, manifest: want.scopes, reason: "managed in Identity Studio" });
+
       if (want.enabled !== undefined && want.enabled !== tool.enabled)
         differences.push({ name: tool.name, field: "enabled", catalog: tool.enabled, manifest: want.enabled, reason: "managed in Identity Studio" });
       continue;
     }
+
     const changes = [];
+
     for (const field of /** @type {const} */ (["title", "description", "effect"])) if (tool[field] !== want[field]) changes.push(field);
     let scopes = sorted(new Set([...tool.scopes, ...want.scopes]));
+
     for (const scope of missing) changes.push("scope+" + scope);
+
     if (extra.length) {
-      if (removeScopes) { scopes = [...want.scopes]; for (const scope of extra) changes.push("scope-" + scope); }
+      if (removeScopes) {
+        scopes = [...want.scopes];
+
+        for (const scope of extra) changes.push("scope-" + scope);
+      }
       else differences.push({ name: tool.name, field: "scopes", catalog: tool.scopes, manifest: want.scopes,
         reason: "the catalog requires " + extra.join(", ") + "; a required scope is removed only with --remove-scopes" });
     }
+
     if (scopes.length > MAX_TOOL_SCOPES)
       throw Error("Too many required scopes for tool " + tool.name + ": at most " + MAX_TOOL_SCOPES);
     let enabled = tool.enabled;
+
     if (want.enabled === false && tool.enabled)
       differences.push({ name: tool.name, field: "enabled", catalog: true, manifest: false, reason: "switched on in Identity Studio; the manifest's switch applies only when a tool is created" });
     else if (want.enabled !== false && !tool.enabled) {
       if (enable) { enabled = true; changes.push("on"); }
       else differences.push({ name: tool.name, field: "enabled", catalog: false, manifest: true, reason: "switched off; a tool is switched on only with --enable" });
     }
+
     if (changes.length) ops.push({ op: "tool.update", name: tool.name, title: want.title, description: want.description, effect: want.effect, scopes, enabled, changes });
   }
+
   const wanted = new Set(manifest.map(t => t.name));
+
   for (const tool of current) {
     if (wanted.has(tool.name)) continue;
+
     if (tool.source === "manifest" && prune) ops.push({ op: "tool.delete", name: tool.name });
     else differences.push({ name: tool.name, field: "presence", catalog: true, manifest: false,
       reason: tool.source === "manifest" ? "not in the manifest; deleted only with --prune" : "created in Identity Studio" });
   }
+
   const total = current.length + ops.filter(o => o.op === "tool.create").length - ops.filter(o => o.op === "tool.delete").length;
+
   if (total > MAX_TOOLS) throw Error("Too many tools: a server holds at most " + MAX_TOOLS);
+
   return { ops, differences };
 }
 
 /** Whether a plan loosens anything: needs the administrator's explicit confirmation. @param {ToolSyncOp[]} ops */
 export const syncRelaxes = ops => ops.some(o => o.op === "tool.update" && (o.changes ?? []).some(c => c === "on" || c.startsWith("scope-")));
+
 /** @param {ToolSyncOp[]} ops */
 export const syncPrunes = ops => ops.some(o => o.op === "tool.delete");
+
 /** Typed confirmations of an import. @param {string} identifier */
 export const toolPruneConfirmation = identifier => "CONFIRM PRUNE MCP TOOLS " + identifier;
+
 /** @param {string} identifier */
 export const toolRelaxConfirmation = identifier => "CONFIRM RELAX MCP TOOLS " + identifier;
 
@@ -389,6 +460,7 @@ export function toolSyncStatements(identifier, ops, current, actor) {
   const statements = [];
   const counts = { created: 0, updated: 0, deleted: 0 };
   const ordered = [...ops.filter(op => op.op === "tool.delete"), ...ops.filter(op => op.op !== "tool.delete")];
+
   for (const op of ordered) {
     if (op.op === "tool.create") {
       counts.created++;
@@ -414,7 +486,9 @@ export function toolSyncStatements(identifier, ops, current, actor) {
     } else throw Error("Unknown MCP tool sync operation");
     statements.push(requireToolChange());
   }
+
   statements.push(auditStatement(actor, "mcp_tools_sync",
     identifier + " created=" + counts.created + " updated=" + counts.updated + " deleted=" + counts.deleted, "succeeded"));
+
   return statements;
 }

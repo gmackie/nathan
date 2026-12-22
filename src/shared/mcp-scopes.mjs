@@ -15,6 +15,7 @@
  *   admin-only scopes only for current Nathan administrators).
  * No I/O here; src/auth/mcp-oauth.ts reads D1 and calls these, and tests call them directly.
  */
+import { isText } from "./security.mjs";
 import { isPermissionKey } from "./policy.mjs";
 
 /** Nathan MCP access tokens live 300 s (Gatekeeper's 900 s cap is the hard limit). */
@@ -91,15 +92,18 @@ const unique = values => new Set(values).size === values.length;
 /**
  * Validates the catalog metadata an administrator stores for an MCP resource.
  * @param {any} input @param {string[]} permissionKeys the app's permission keys now
- * @param {{ sensitiveScopes?: Iterable<string> }} [options]
+ * @param {{ sensitiveScopes?: Iterable<string>, reservedNames?: Iterable<string> }} [options] reservedNames: names the Full access marker and aliases may not take besides `permissionKeys`
  * @returns {ResourceConfig}
  */
-export function validateResourceConfig(input, permissionKeys, { sensitiveScopes = [] } = {}) {
+export function validateResourceConfig(input, permissionKeys, { sensitiveScopes = [], reservedNames = [] } = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("Invalid MCP resource configuration");
   const name = text(input.name, 100, "name");
   if (!name) throw Error("Invalid name: give the MCP server a name");
   const keys = new Set(permissionKeys.filter(isScopeName));
   const locked = new Set(sensitiveScopes);
+  // Names the Full access marker and aliases may never take: every permission of the application,
+  // also those left out of this catalog, so a stored grant can never come to mean one later.
+  const taken = new Set([...keys, ...reservedNames]);
   const rawScopes = input.scopes ?? {};
   if (typeof rawScopes !== "object" || Array.isArray(rawScopes) || Object.keys(rawScopes).length > MAX_ENTRIES) throw Error("Invalid scope metadata");
   /** @type {Map<string, ScopeInfo>} */
@@ -113,11 +117,16 @@ export function validateResourceConfig(input, permissionKeys, { sensitiveScopes 
     if (!Array.isArray(requires) || requires.length > 20 || !unique(requires)) throw Error("Invalid requires for " + scope);
     for (const r of requires) {
       if (r === scope) throw Error("Invalid requires for " + scope + ": a scope cannot require itself");
+
       if (!keys.has(r)) throw Error("Unknown required scope " + r);
     }
+
     const group = raw.group === undefined ? "general" : raw.group;
+
     if (typeof group !== "string" || !GROUP.test(group)) throw Error("Invalid group for " + scope);
+
     if (raw.sensitive !== undefined && typeof raw.sensitive !== "boolean") throw Error("Invalid sensitive flag for " + scope);
+
     if (locked.has(scope) && raw.sensitive === false) throw Error("Invalid scope " + scope + ": it must remain sensitive");
     if (raw.adminOnly !== undefined && typeof raw.adminOnly !== "boolean") throw Error("Invalid adminOnly flag for " + scope);
     metadata.set(scope, {
@@ -125,13 +134,14 @@ export function validateResourceConfig(input, permissionKeys, { sensitiveScopes 
       group, requires: [...requires], sensitive: locked.has(scope) || raw.sensitive === true || adminOnly, adminOnly
     });
   }
+
   const sensitive = scope => locked.has(scope) || metadata.get(scope)?.sensitive === true;
   for (const info of metadata.values())
     for (const r of info.requires) if (sensitive(r)) throw Error("Invalid requires for " + info.scope + ": " + r + " is sensitive and never implied");
 
   let full = null;
   if (input.full !== undefined && input.full !== null && input.full !== "") {
-    if (!isScopeName(input.full) || keys.has(input.full) || locked.has(input.full))
+    if (!isScopeName(input.full) || taken.has(input.full) || locked.has(input.full))
       throw Error("Invalid Full access marker: use a new scope name such as notes:full");
     full = input.full;
   }
@@ -140,7 +150,7 @@ export function validateResourceConfig(input, permissionKeys, { sensitiveScopes 
   /** @type {Record<string,string[]>} */
   const aliases = {};
   for (const [alias, members] of Object.entries(rawAliases)) {
-    if (!isScopeName(alias) || keys.has(alias) || locked.has(alias) || alias === full)
+    if (!isScopeName(alias) || taken.has(alias) || locked.has(alias) || alias === full)
       throw Error("Invalid alias " + alias + ": use a name that is not a permission or the Full access marker");
     if (!Array.isArray(members) || !members.length || members.length > MAX_ENTRIES || !unique(members)) throw Error("Invalid alias " + alias);
     for (const m of members) {
@@ -168,10 +178,12 @@ export function buildCatalog({ full = null, aliases = {}, permissions, metadata 
       sensitive: locked.has(p.key) || m?.sensitive === true || m?.adminOnly === true, adminOnly: m?.adminOnly === true
     };
   }).sort((a, b) => a.scope < b.scope ? -1 : 1);
+
   const byScope = new Map(entries.map(e => [e.scope, e]));
   const safe = scope => byScope.has(scope) && !byScope.get(scope)?.sensitive;
   const aliasMap = new Map(Object.entries(aliases ?? {}).filter(([a]) => !locked.has(a)).map(([a, members]) => [a, (members ?? []).filter(safe)]));
-  return { full: typeof full === "string" && full && !locked.has(full) ? full : null, aliases: aliasMap, entries, byScope };
+
+  return { full: isText(full) && full && !locked.has(full) ? full : null, aliases: aliasMap, entries, byScope };
 }
 
 /** Adds implied scopes transitively; sensitive scopes are never implied. @param {Catalog} catalog @param {Iterable<string>} scopes */
@@ -354,6 +366,7 @@ export function mcpServerAddress(identifier, issuerOrigin) {
   const path = url.pathname.replace(/\/$/, "");
   const conventional = path === "/mcp" || path.endsWith("/mcp");
   const wellKnown = url.origin + "/.well-known/oauth-protected-resource";
+
   return {
     endpoint: identifier,
     origin: url.origin,

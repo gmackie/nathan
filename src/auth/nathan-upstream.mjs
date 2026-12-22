@@ -272,8 +272,10 @@ export function nathanUpstreamPlugin(config, hooks = {}) {
         if (!claims) { await hooks.onRefused?.(userinfo ? "userinfo_subject_mismatch" : "userinfo_unavailable"); return null; }
         const result = upstreamProfile(claims, { issuer, clientId, trusted });
         if (!result.ok) { await hooks.onRefused?.(result.reason); return null; }
+
         if (hooks.allowsEmail && !await hooks.allowsEmail(result.profile.email)) {
           await hooks.onRefused?.("app_admin_local_sign_in");
+
           return null;
         }
         await hooks.onVerified?.(result.profile.email);

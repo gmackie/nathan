@@ -92,7 +92,7 @@ export function renderWranglerConfig(plan, { databaseId, parentWorker, fleetOwne
       NATHAN_ADMIN_STEPUP_REQUIRED: "true",
       NATHAN_ADMIN_STEPUP_METHOD: "passkey-or-totp",
       NATHAN_MCP_WRITE_ENABLED: enableMcpWrites === true ? "true" : "false",
-      ...(fleetOwnerSetup === true ? { NATHAN_FLEET_OWNER_SETUP: "true" } : {}),
+      ...(fleetOwnerSetup === true && { NATHAN_FLEET_OWNER_SETUP: "true" }),
       ENABLE_PASSWORD: "false",
       ENABLE_EMAIL_OTP: "false",
       ENTERPRISE_SSO: "false"

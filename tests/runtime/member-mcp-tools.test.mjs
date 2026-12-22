@@ -10,6 +10,7 @@
  * This file builds its own bundle (fixtures/build-member-tools.mjs); the identity Worker's bundle
  * comes from `npm run test:runtime`, as for every runtime test.
  */
+import { isText } from "../../src/shared/security.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -23,49 +24,72 @@ const SECRET = randomKey() + randomKey();
 const OPEN_APPROVAL = { NATHAN_OPEN_APPROVAL_ENABLED: "true", NATHAN_OPEN_APPROVAL_GROUPS: JSON.stringify(["oa-page", "oa-tool", "oa-rule-page", "oa-rule-tool"]) };
 let mf, db, tools, admin;
 const sessions = {};
+
 after(() => mf?.dispose());
 
 const sql = (statement, ...params) => db.prepare(statement).bind(...params).run();
 const rows = async (statement, ...params) => (await db.prepare(statement).bind(...params).all()).results;
 const post = async (path, body) => (await tools.fetch("https://tools.invalid" + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
+
 /** One tool call. `caller` is a user id, or `{ userId, sessionId }`. */
-const call = (caller, name, args) => post("/call", { caller: typeof caller === "string" ? { userId: caller } : caller, name, args });
-const ok = async promise => { const result = await promise; assert.equal(result.ok, true, JSON.stringify(result)); return result.data; };
+const call = (caller, name, args) => post("/call", { caller: isText(caller) ? { userId: caller } : caller, name, args });
+
+const ok = async promise => {
+  const result = await promise; assert.equal(result.ok, true, JSON.stringify(result));
+
+  return result.data;
+};
+
 const refused = async (promise, code, message) => {
   const result = await promise;
   assert.deepEqual([result.ok, result.code], [false, code], JSON.stringify(result));
+
   if (message !== undefined) assert.equal(result.message, message);
   assert.equal("data" in result, false);
 };
+
 /** The real page APIs on the built identity Worker, as the person's browser calls them. */
 const page = (id, path, body) => mf.dispatchFetch(ORIGIN + path, body === undefined ? { headers: { Cookie: sessions[id].cookie } } : {
   method: "POST", body: JSON.stringify(body), headers: { Cookie: sessions[id].cookie, Origin: ORIGIN, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin" } });
-const pageJson = async (id, path, body) => { const response = await page(id, path, body); return { status: response.status, ...(await response.json()) }; };
+
+const pageJson = async (id, path, body) => {
+  const response = await page(id, path, body);
+
+  return { status: response.status, ...(await response.json()) };
+};
+
 const passkey = id => sql("INSERT INTO nathan_admin_assurance(session_id,user_id,method,verified_at) VALUES (?,?,'passkey',unixepoch()) " +
   "ON CONFLICT(session_id) DO UPDATE SET verified_at=unixepoch()", sessions[id].id, id);
+
 const members = async group => (await rows("SELECT user_id FROM nathan_group_members WHERE group_id=? ORDER BY user_id", group)).map(r => r.user_id);
 const overrides = async group => (await rows("SELECT user_id, effect FROM nathan_group_overrides WHERE group_id=? ORDER BY user_id", group)).map(r => [r.user_id, r.effect]);
 const groupState = async group => (await rows("SELECT state, frozen_reason AS reason FROM nathan_groups WHERE id=?", group))[0];
+
 /** The group service's audit rows about one group by one person, without the group's own id. */
 const serviceAudit = async (group, actor) => (await rows("SELECT action, target, outcome FROM nathan_security_audit WHERE actor=? AND action LIKE 'group_%' AND (target=? OR target LIKE ?) ORDER BY rowid",
   actor, group, group + ":%")).map(r => [r.action, r.target.replace(group, "<group>"), r.outcome]);
+
 const seed = async (actor, op) => { const result = await post("/seed/group", { actor, op }); assert.ok(result.group || result.owner, JSON.stringify(result)); };
 const ADD = (group, email, extra = {}) => ({ group, email, confirm: "CONFIRM ADD MEMBER " + group + " " + email, ...extra });
 const REMOVE = (group, email, extra = {}) => ({ group, email, confirm: "CONFIRM REMOVE MEMBER " + group + " " + email, ...extra });
+
 const settings = async values => {
   const response = await studioPost({ fetch: (input, init) => mf.dispatchFetch(input, init) }, ORIGIN, "/studio/api/v1/people/settings", { enabled: true, population: "directory",
     visible: ["pronouns", "location", "timezone", "bio", "skills"], birthdays: true, anniversaries: true, newHireDays: 30, ...values, confirm: "CONFIRM PEOPLE SETTINGS" }, admin.cookie);
+
   assert.equal(response.status, 200, await response.clone().text());
 };
 
 before(async () => {
   const built = spawnSync(process.execPath, ["tests/runtime/fixtures/build-member-tools.mjs"], { stdio: "pipe", encoding: "utf8" });
   assert.equal(built.status, 0, "building the member tools fixture failed:\n" + built.stdout + built.stderr);
+
   const bindings = {
     NATHAN_ISSUER: ORIGIN, NATHAN_ADMIN_EMAILS: "admin@example.test", NATHAN_SECURITY_PROFILE: "business", NATHAN_BOOTSTRAP_REQUIRED: "true",
     NATHAN_INSTALL_ACTIVE: "true", NATHAN_MCP_WRITE_ENABLED: "false", NATHAN_REALM_APEX: "", ENABLE_PASSWORD: "false", ENTERPRISE_SSO: "false",
     NATHAN_ADMIN_STEPUP_REQUIRED: "true", BETTER_AUTH_SECRET: SECRET, NATHAN_CONFIG_KEY: randomKey(), ...OPEN_APPROVAL
   };
+
   // Two Workers, one database: the identity Worker as built, and the tools.
   mf = await start({ workers: [
     { name: "auth", modules: authFixtureModules(), ...COMPAT, d1Databases: { DB: "member-tools-db" },
@@ -74,6 +98,7 @@ before(async () => {
       bindings: { NATHAN_ISSUER: ORIGIN, NATHAN_ADMIN_EMAILS: "admin@example.test", ...OPEN_APPROVAL } }
   ] });
   db = await mf.getD1Database("DB", "auth");
+
   for (const file of readdirSync("migrations").filter(f => f.endsWith(".sql")).sort()) await migrate(db, "migrations/" + file);
   tools = await mf.getWorker("tools");
   admin = await enrollAdmin(db, SECRET);
@@ -81,8 +106,10 @@ before(async () => {
 
   // ceo ← vp ← eng1, eng2, eng3; outsider has no HR data; ten agents alternate between two cost centers.
   const now = new Date().toISOString();
+
   const user = id => db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,?,?,\'user\')')
     .bind(id, id[0].toUpperCase() + id.slice(1), id + "@example.test", now, now);
+
   const hr = (id, attributes) => replaceSourceValues({ userId: id, sourceKind: "studio", sourceId: "studio", attributes, actor: "test" }).map(s => db.prepare(s.sql).bind(...s.params));
   const agents = Array.from({ length: 10 }, (_, i) => "s" + i);
   await db.batch(["ceo", "vp", "eng1", "eng2", "eng3", "outsider", "leaver", ...agents].map(user));
@@ -91,16 +118,20 @@ before(async () => {
     ...hr("vp", { title: "VP Engineering", department: "Engineering", manager: "ceo", costCenter: "4100", employeeNumber: "E-0042" }),
     ...["eng1", "eng2", "eng3", "leaver"].flatMap(id => hr(id, { title: "Engineer", department: "Engineering", manager: "vp", costCenter: "4100", employeeNumber: "E-" + id }))
   ]);
+
   for (const [i, id] of agents.entries()) await db.batch(hr(id, { title: "Agent", department: "Support", manager: "ceo", costCenter: i % 2 ? "5100" : "5200" }));
   await sql("INSERT INTO nathan_people_profiles(user_id,phone,location,bio,skills_json) VALUES ('eng1','+1 555 0100','Berlin','Builds things','[\"TypeScript\"]')");
+
   for (const id of ["ceo", "vp", "eng1", "eng2", "eng3", "outsider", "leaver"]) sessions[id] = await insertSession(db, SECRET, id);
 
   // Pairs of identical groups, created by the real service: vp is primary owner, eng1 secondary, eng2 a member.
   for (const group of ["team-page", "team-tool", "frozen-page", "frozen-tool", "oa-page", "oa-tool", "ceo-only"]) {
     await seed("admin-1", { op: "group.create", id: group, name: "Group " + group, description: "Fixture", kind: "static", owner: group === "ceo-only" ? "ceo@example.test" : "vp@example.test" });
+
     if (group !== "ceo-only") await seed("admin-1", { op: "owner.set", group, email: "eng1@example.test", role: "secondary" });
     await seed("admin-1", { op: "member.add", group, email: "eng2@example.test" });
   }
+
   for (const group of ["rule-page", "rule-tool", "oa-rule-page", "oa-rule-tool"])
     await seed("admin-1", { op: "group.create", id: group, name: "Group " + group, kind: "rule", owner: "vp@example.test", rule: { match: { attribute: "costCenter", op: "eq", value: "5100" } } });
   await sql("UPDATE nathan_groups SET state='frozen', frozen_reason='attestation', frozen_at=unixepoch() WHERE id IN ('frozen-page','frozen-tool')");
@@ -109,6 +140,7 @@ before(async () => {
 test("the fixture Worker serves the definitions the module exports", async () => {
   const served = await (await tools.fetch("https://tools.invalid/tools")).json();
   assert.deepEqual(served, JSON.parse(JSON.stringify(MEMBER_TOOLS)));
+
   // The identity Worker itself gained no route for them.
   for (const path of ["/member-mcp", "/mcp/member", "/call", "/tools"]) assert.notEqual((await mf.dispatchFetch(ORIGIN + path, { method: "POST", body: "{}" })).status, 200, path);
 });
@@ -118,26 +150,34 @@ test("people reads show a member what /people shows them, and never a hidden fie
   const onPage = await pageJson("eng2", "/people/api/search?q=engineer");
   assert.deepEqual(found.people.map(p => p.id), onPage.data.people.map(p => p.id));
   assert.deepEqual(found.people.map(p => p.id).sort(), ["eng1", "eng2", "eng3", "leaver", "vp"]);
+
   for (const [i, card] of onPage.data.people.entries()) { const { photo, ...shown } = card; assert.deepEqual(found.people[i], shown); }
+
   const profile = await ok(call("eng2", "nathan_directory_person", { id: "eng1" }));
   const profilePage = (await pageJson("eng2", "/people/api/person?id=eng1")).data;
   assert.deepEqual([profilePage.email, profilePage.phone], [null, null], "the page hides them by default");
   assert.deepEqual([profile.person.location, profile.bio, profile.skills, profile.chain.map(c => c.id)], ["Berlin", "Builds things", ["TypeScript"], ["vp", "ceo"]]);
+
   const outputs = [found, profile, await ok(call("eng2", "nathan_directory_person", { id: "vp" })),
     await ok(call("eng2", "nathan_directory_org_chart", {})), await ok(call("eng2", "nathan_directory_org_chart", { id: "vp", limit: 2 }))];
+
   for (const output of outputs) {
     const text = JSON.stringify(output);
+
     for (const hidden of ["@example.test", "+1 555 0100", "4100", "E-0042", "E-eng1", "\"email\"", "\"phone\"", "\"costCenter\"", "\"employeeNumber\"", "\"photo\""])
       assert.ok(!text.includes(hidden), hidden + " must not appear");
   }
+
   assert.deepEqual([outputs[4].people.length, outputs[4].total, outputs[4].hasMore, outputs[4].focus.id], [2, 4, true, "vp"]);
   assert.equal((await ok(call("eng2", "nathan_directory_search", { q: "eng1@example" }))).total, 0, "a hidden field is not searchable");
 
   // An administrator changes what members see, in Studio; the next call follows it.
   await settings({ visible: ["email"] });
+
   try {
     const shown = await ok(call("eng2", "nathan_directory_person", { id: "eng1" }));
     assert.equal(shown.email, "eng1@example.test");
+
     for (const key of ["phone", "bio", "skills"]) assert.equal(key in shown, false, key);
     assert.equal("location" in shown.person, false);
     await refused(call("eng2", "nathan_directory_search", { location: "Berlin" }), "invalid_arguments");
@@ -151,6 +191,7 @@ test("directory off, a caller outside it, and an administrator: the tools give n
   assert.equal((await pageJson("outsider", "/people/api/search")).error.code, "not_member");
   // The administrator is not in the directory. The page lets a current administrator look; the tools do not.
   assert.equal((await pageJson("admin-1", "/people/api/search")).status, 200);
+
   for (const [name, args] of [["nathan_directory_search", {}], ["nathan_directory_person", { id: "vp" }], ["nathan_directory_org_chart", {}]])
     await refused(call({ userId: "admin-1", sessionId: admin.id }, name, args), "not_member");
   // Nor any group they do not own, with a fresh passkey verification on a live administrator session.
@@ -160,8 +201,10 @@ test("directory off, a caller outside it, and an administrator: the tools give n
   assert.deepEqual(await members("team-tool"), ["eng2"]);
 
   await settings({ enabled: false });
+
   try {
     assert.equal((await pageJson("eng2", "/people/api/search")).error.code, "people_disabled");
+
     for (const caller of ["eng2", "vp", "admin-1", "outsider"]) for (const [name, args] of [["nathan_directory_search", {}], ["nathan_directory_person", { id: "vp" }], ["nathan_directory_org_chart", {}]])
       await refused(call(caller, name, args), "people_disabled", "The people directory is turned off for this organization, so the people tools are unavailable");
     // eng2 belongs to the seven static groups; group reads do not depend on the directory.
@@ -182,6 +225,7 @@ test("group reads: an owner's view matches /groups, a member sees only their own
   const { ruleText, ...group } = owner.group;
   assert.equal(ruleText, "cost center is 5100");
   assert.ok(!JSON.stringify({ ...owner, group }).includes("5100"), "only the rule's own words carry it");
+
   for (const key of ["title", "department", "costCenter", "level"]) assert.equal(key in owner.members.items[0], false, key);
 
   const asMember = await ok(call("eng2", "nathan_my_group", { group: "team-tool" }));
@@ -189,6 +233,7 @@ test("group reads: an owner's view matches /groups, a member sees only their own
   assert.deepEqual(asMember.group, { id: "team-tool", name: "Group team-tool", description: "Fixture", kind: "static" });
   assert.ok(!JSON.stringify(asMember).includes("@"));
   assert.equal((await pageJson("eng2", "/groups/api/detail?id=team-tool")).status, 404, "the page shows a non-owner nothing");
+
   for (const group of ["ceo-only", "rule-tool", "missing"]) await refused(call("eng3", "nathan_my_group", { group }), "not_found", "Unknown group");
   await refused(call("vp", "nathan_my_group", { group: "ceo-only" }), "not_found", "Unknown group");
 });
@@ -218,6 +263,7 @@ test("the passkey requirement is the page's: no recent verification, no change",
   await passkey("eng1");
   assert.equal((await post("/passkey", { userId: "eng1" })).verified, true);
   assert.equal((await post("/passkey", { userId: "eng1", sessionId: confirmed.id })).verified, true);
+
   for (const sessionId of [token.id, dead.id]) assert.equal((await post("/passkey", { userId: "eng1", sessionId })).verified, false);
   assert.equal((await pageJson("eng1", "/groups/api/apply", { op: "member.add", group: "team-page", email: "eng3@example.test" })).status, 200);
   await refused(call({ userId: "eng1", sessionId: dead.id }, "nathan_my_group_add_member", ADD("team-tool", "eng3@example.test")), "account_unavailable");
@@ -243,11 +289,13 @@ test("a member who is not an owner cannot add or remove, and an owner cannot tou
   await refused(call("eng2", "nathan_my_group_add_member", ADD("rule-tool", "leaver@example.test")), "not_found", "Unknown group");
   assert.deepEqual(await serviceAudit("team-tool", "eng2"), [["group_member_add", "<group>", "rejected"], ["group_member_remove", "<group>", "rejected"]]);
   assert.deepEqual((await serviceAudit("team-page", "eng2")), [["group_member_add", "<group>", "rejected"]]);
+
   // vp and eng1 own team-*; neither owns ceo-only.
   for (const owner of ["vp", "eng1"]) {
     await refused(call(owner, "nathan_my_group_add_member", ADD("ceo-only", "eng3@example.test")), "not_found", "Unknown group");
     await refused(call(owner, "nathan_my_group_remove_member", REMOVE("ceo-only", "eng2@example.test")), "not_found", "Unknown group");
   }
+
   // The service's own rules reach the caller in its words.
   await refused(call("eng1", "nathan_my_group_add_member", ADD("team-tool", "eng1@example.test")), "forbidden", "Ask another owner or an administrator to add you");
   assert.deepEqual([await members("team-tool"), await members("ceo-only"), await members("rule-tool")], [["eng2", "eng3"], ["eng2"], ["s1", "s3", "s5", "s7", "s9"]]);
@@ -255,13 +303,17 @@ test("a member who is not an owner cannot add or remove, and an owner cannot tou
 
 test("frozen groups and groups that require Open Approval behave as on the owner page", async () => {
   for (const id of ["eng1", "vp"]) await passkey(id);
+
   const same = async (id, body, name, args) => {
     const onPage = await pageJson(id, "/groups/api/apply", body);
     const viaTool = await call({ userId: id, sessionId: sessions[id].id }, name, args);
     assert.equal(viaTool.ok, onPage.ok, JSON.stringify([onPage, viaTool]));
+
     if (!onPage.ok) assert.equal(viaTool.message, onPage.error.message);
+
     return viaTool;
   };
+
   // A static group frozen for a missed attestation takes no additions; removals still work.
   let result = await same("eng1", { op: "member.add", group: "frozen-page", email: "eng3@example.test" }, "nathan_my_group_add_member", ADD("frozen-tool", "eng3@example.test"));
   assert.deepEqual([result.code, result.message], ["operation_rejected", "The group is frozen; its primary owner must review it first"]);
@@ -278,21 +330,26 @@ test("frozen groups and groups that require Open Approval behave as on the owner
 
   // A directory change moves every 5200 agent to 5100: each rule group freezes with five additions held.
   await sql("UPDATE nathan_user_profiles SET cost_center='5100' WHERE cost_center='5200'");
+
   for (const group of ["rule-page", "rule-tool", "oa-rule-page", "oa-rule-tool"]) assert.equal((await post("/seed/evaluate", { group })).frozen, true, group);
+
   for (const [onPageGroup, toolGroup, review] of [["rule-page", "rule-tool", "on the /groups page"], ["oa-rule-page", "oa-rule-tool", "through Open Approval"]]) {
     result = await same("vp", { op: "override.set", group: onPageGroup, email: "outsider@example.test", effect: "include" }, "nathan_my_group_add_member", ADD(toolGroup, "outsider@example.test"));
     assert.deepEqual([result.data.via, result.data.changed, result.data.held], ["override", true, true]);
     assert.ok(result.data.message.includes(review), result.data.message);
     result = await same("vp", { op: "override.set", group: onPageGroup, email: "s1@example.test", effect: "exclude" }, "nathan_my_group_remove_member", REMOVE(toolGroup, "s1@example.test"));
     assert.equal(result.data.held, true);
+
     for (const group of [onPageGroup, toolGroup]) {
       assert.deepEqual(await groupState(group), { state: "frozen", reason: "change" }, group);
       assert.deepEqual(await members(group), ["s1", "s3", "s5", "s7", "s9"], "nothing was applied to " + group);
       assert.deepEqual(await overrides(group), [["outsider", "include"], ["s1", "exclude"]]);
     }
+
     assert.deepEqual(await serviceAudit(toolGroup, "vp"), await serviceAudit(onPageGroup, "vp"));
     assert.deepEqual((await ok(call("vp", "nathan_my_group", { group: toolGroup }))).held, { adds: 6, removes: 1 });
   }
+
   // The held change can only be approved in a browser; for oa-* only through Open Approval.
   const unfreeze = await pageJson("vp", "/groups/api/apply", { op: "unfreeze", group: "oa-rule-page", confirm: "CONFIRM UNFREEZE oa-rule-page", fingerprint: "x" });
   assert.equal(unfreeze.error.message, "Open Approval is required for this group. Apply its approved request through the Open Approval workflow.");
@@ -301,6 +358,7 @@ test("frozen groups and groups that require Open Approval behave as on the owner
 
 test("a blocked or deprovisioned caller gets nothing; arguments are validated first", async () => {
   await passkey("vp");
+
   for (const [name, args] of [["nathan_my_groups", { limit: 0 }], ["nathan_my_group", { group: "Team" }], ["nathan_my_group", { group: "team-tool", admin: true }],
     ["nathan_directory_search", { q: "a\u0000b" }], ["nathan_directory_search", { offset: 4801 }], ["nathan_directory_person", {}],
     ["nathan_my_group_add_member", { group: "team-tool", email: "eng3@example.test" }], ["nathan_my_group_add_member", { ...ADD("team-tool", "leaver@example.test"), actor: "admin-1" }],
@@ -315,20 +373,25 @@ test("a blocked or deprovisioned caller gets nothing; arguments are validated fi
   const caller = { userId: "leaver", sessionId: sessions.leaver.id };
   assert.equal((await ok(call(caller, "nathan_my_groups", {}))).total, 2);
   assert.equal((await ok(call(caller, "nathan_directory_search", { q: "leaver" }))).total, 1);
+
   const everything = [["nathan_directory_search", {}], ["nathan_directory_person", { id: "leaver" }], ["nathan_directory_org_chart", {}], ["nathan_my_groups", {}],
     ["nathan_my_group", { group: "ceo-only" }], ["nathan_my_group_add_member", ADD("ceo-only", "eng3@example.test")], ["nathan_my_group_remove_member", REMOVE("ceo-only", "eng2@example.test")]];
+
   assert.deepEqual(everything.map(e => e[0]), MEMBER_TOOLS.map(tool => tool.name));
   // Deprovisioned by the directory (SCIM), not yet blocked.
   await sql("INSERT INTO nathan_scim_connections(id,domain,created_by) VALUES ('okta','example.test','test')");
   await sql("INSERT INTO nathan_scim_users(connection_id,scim_id,external_id,user_id,user_name,link_state,active) VALUES ('okta','00000000-0000-0000-0000-000000000001','x1','leaver','leaver','deprovisioned',0)");
+
   for (const [name, args] of everything) for (const who of [caller, "leaver"])
     await refused(call(who, name, args), "account_unavailable", "This account cannot use Nathan's member tools");
   // Blocked.
   await sql("DELETE FROM nathan_scim_users WHERE user_id='leaver'");
   assert.equal((await ok(call("leaver", "nathan_my_groups", {}))).total, 2);
   await sql('UPDATE "user" SET "banned"=1 WHERE "id"=\'leaver\'');
+
   for (const [name, args] of everything) for (const who of [caller, "leaver"])
     await refused(call(who, name, args), "account_unavailable", "This account cannot use Nathan's member tools");
+
   for (const who of ["nobody", "", null, 7]) await refused(call({ userId: who }, "nathan_my_groups", {}), "account_unavailable");
   assert.deepEqual(await members("ceo-only"), ["eng2"]);
   assert.equal((await rows("SELECT count(*) AS n FROM nathan_security_audit WHERE actor='leaver'"))[0].n, 0, "a refused account reaches no service and writes no audit row");

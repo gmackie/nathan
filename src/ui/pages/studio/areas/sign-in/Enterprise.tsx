@@ -13,6 +13,7 @@ import { signInCrumbs, signInHref } from "./links.ts";
 const PROTOCOLS = { oidc: "OpenID Connect (OIDC)", saml: "SAML 2.0" } as const;
 const PRESETS = { okta: "Okta", entra: "Microsoft Entra ID", google: "Google Workspace", generic: "Other SAML 2.0 IdP" } as const;
 const PROVISIONING = { "invitation-only": "Existing Nathan users in the verified domain", "just-in-time": "Create users in the verified domain at sign-in" } as const;
+
 type ProvisioningMode = keyof typeof PROVISIONING;
 
 interface SsoProvider {
@@ -68,16 +69,19 @@ async function loadEnterprise() {
     apiGet<{ providers: SsoProvider[] }>("/sso"),
     apiGet<{ enterpriseSso: boolean; connections: SAMLConnection[] }>("/saml")
   ]);
+
   const rows = new Map<string, EnterpriseConnection>(sso.providers.map(p => [p.id, {
     id: p.id, protocol: p.saml ? "saml" : "oidc", domain: p.domain, domainVerified: Boolean(p.domainVerified),
     issuer: p.issuer, organizationId: p.organizationId
   }]));
+
   for (const connection of managed.connections) {
     rows.set(connection.providerId, {
       id: connection.providerId, protocol: "saml", domain: connection.domain, domainVerified: connection.domainVerified,
       issuer: connection.idp.entityID, organizationId: rows.get(connection.providerId)?.organizationId ?? null, saml: connection
     });
   }
+
   return { available: managed.enterpriseSso, connections: [...rows.values()].sort((a, b) => a.id.localeCompare(b.id)) };
 }
 
@@ -92,6 +96,7 @@ export function Enterprise({ origin }: { origin: string }) {
   const list = useLoad(loadEnterprise);
   const [adding, setAdding] = useState(false);
   const add = <Button variant="primary" disabled={!list.data?.available} onClick={() => setAdding(true)}>Add connection</Button>;
+
   return <Panel title="Enterprise connections">
     {list.data?.available === false ? <Notice title="Enterprise SSO is off" tone="alert">
       Set <Code>ENTERPRISE_SSO=true</Code> on the identity Worker to use these connections.
@@ -106,11 +111,16 @@ export function Enterprise({ origin }: { origin: string }) {
         { key: "domainVerified", label: "Verification", render: c => <Badge variant={domainStatus(c.domainVerified).variant}>{domainStatus(c.domainVerified).label}</Badge> },
         { key: "enabled", label: "SAML status", render: c => c.saml ? <Badge variant={connectionStatus(c.saml.enabled).variant}>{connectionStatus(c.saml.enabled).label}</Badge> : "—" }
       ]} empty={{ title: "No enterprise connections", description: "Add an OIDC or SAML connection to use a corporate identity provider." }} />
-    {adding ? <AddConnection origin={origin} done={id => { setAdding(false); if (id) location.hash = signInHref("oidc", id, "domains"); }} /> : null}
+    {adding ? <AddConnection origin={origin} done={id => {
+      setAdding(false);
+
+      if (id) location.hash = signInHref("oidc", id, "domains");
+    }} /> : null}
   </Panel>;
 }
 
 interface DNSChallenge { txtHost: string; txtValue?: string }
+
 interface RegisteredConnection { providerId: string; callback?: string; verification?: DNSChallenge; sp?: SAMLSetup }
 
 function Challenge({ challenge }: { challenge: DNSChallenge }) {
@@ -128,8 +138,12 @@ function ServiceProviderValues({ sp }: { sp: SAMLSetup }) {
 }
 
 function AddConnection({ origin, done }: { origin: string; done: (id?: string) => void }) {
-  const f = useFields({ protocol: "oidc" as keyof typeof PROTOCOLS, id: "", domain: "", issuer: "", clientId: "", clientSecret: "",
-    preset: "okta" as keyof typeof PRESETS, provisioning: "invitation-only" as ProvisioningMode, metadataUrl: "", metadataXml: "" });
+  const f = useFields<{
+    protocol: keyof typeof PROTOCOLS; id: string; domain: string; issuer: string; clientId: string; clientSecret: string;
+    preset: keyof typeof PRESETS; provisioning: ProvisioningMode; metadataUrl: string; metadataXml: string;
+  }>({ protocol: "oidc", id: "", domain: "", issuer: "", clientId: "", clientSecret: "",
+    preset: "okta", provisioning: "invitation-only", metadataUrl: "", metadataXml: "" });
+
   const preview = useAction();
   const v = f.values;
   const id = v.id.trim();
@@ -140,6 +154,7 @@ function AddConnection({ origin, done }: { origin: string; done: (id?: string) =
   const sp = { entityId: metadataUrl, metadataUrl, acsUrl: `${origin}/api/auth/sso/saml2/sp/acs/${encodeURIComponent(id)}` };
   const metadata = () => ({ metadataUrl: v.metadataUrl.trim() || undefined, metadataXml: v.metadataXml.trim() || undefined });
   const [created, setCreated] = useState<string>();
+
   return <Wizard open title="Add enterprise connection" submitLabel={isSaml ? "Create disabled connection" : "Register provider"}
     resultTitle={isSaml ? "SAML connection created (disabled)" : "OIDC provider registered"} doneLabel="Open domain verification"
     onClose={saved => done(saved ? created : undefined)} steps={[
@@ -173,10 +188,13 @@ function AddConnection({ origin, done }: { origin: string; done: (id?: string) =
       ...(isSaml ? [{ id: "review", title: "Review connection", render: () => <Prose>{saml.create(id, domain).question}</Prose> }] : [])
     ]} onSubmit={async () => {
       f.set("clientSecret", "");
+
       const result = isSaml
         ? await apiPost<RegisteredConnection>("/saml/connections", { providerId: id, domain, attributePreset: v.preset, provisioning: v.provisioning, ...metadata() })
         : await apiPost<RegisteredConnection>("/sso/oidc", { providerId: id, domain, issuer: v.issuer.trim(), clientId: v.clientId.trim(), clientSecret: v.clientSecret });
+
       setCreated(result.providerId);
+
       return result;
     }} result={result => <>
       {result.sp ? <ServiceProviderValues sp={result.sp} /> : null}
@@ -192,6 +210,7 @@ export function EnterpriseRecord({ id, tab, origin }: { id: string; tab: string 
   const c = list.data?.connections.find(row => row.id === id);
   const after = () => { void list.reload(); };
   const managed = c?.saml;
+
   const tabs: RecordTab[] = c ? [
     { id: "setup", label: "Setup", render: () => <Section title="Identity provider setup">
       <CopyField label={c.protocol === "saml" ? "IdP entity ID" : "OIDC issuer"} value={c.issuer} />
@@ -201,11 +220,14 @@ export function EnterpriseRecord({ id, tab, origin }: { id: string; tab: string 
     </Section> },
     { id: "domains", label: "Domains", render: () => <DomainVerification connection={c} after={after} /> }
   ] : [];
+
   if (managed) {
     tabs.push({ id: "certificates", label: "Certificates", render: () => <Certificates connection={managed} after={after} /> },
       { id: "provisioning", label: "Provisioning", render: () => <Provisioning connection={managed} after={after} /> });
   }
+
   if (c) tabs.push({ id: "activity", label: "Activity", render: () => <RecordActivity id={id} kind="connection" /> });
+
   return <RecordPage route={{ area: "sign-in", page: "oidc", id }} tab={tab} breadcrumbs={signInCrumbs("oidc", "Enterprise connections")}
     title={id} description={c ? `${c.protocol.toUpperCase()} · ${c.domain}` : undefined} tabs={tabs}
     status={c ? [domainStatus(c.domainVerified), ...(managed ? [connectionStatus(managed.enabled)] : [])] : undefined}
@@ -228,6 +250,7 @@ export function EnterpriseRecord({ id, tab, origin }: { id: string; tab: string 
 function DomainVerification({ connection, after }: { connection: EnterpriseConnection; after: () => void }) {
   const action = useAction();
   const body = { providerId: connection.id };
+
   return <Section title={connection.domain}>
     <Prose>Publish the DNS TXT challenge to prove ownership of this email domain before users can sign in.</Prose>
     <Row>
@@ -243,6 +266,7 @@ function DomainVerification({ connection, after }: { connection: EnterpriseConne
 function Certificates({ connection, after }: { connection: SAMLConnection; after: () => void }) {
   const action = useAction();
   const [certificate, setCertificate] = useState("");
+
   return <Section title="Signing certificates">
     <Prose>Trust a replacement certificate before changing the signing key at the identity provider.</Prose>
     <ResourceList label="Signing certificates" rows={connection.certificates} rowKey={r => r.sha256}
@@ -270,6 +294,7 @@ function Provisioning({ connection, after }: { connection: SAMLConnection; after
   const action = useAction();
   const [mode, setMode] = useState(connection.provisioning);
   const id = connection.providerId;
+
   return <Section title="Account provisioning">
     <Form onSubmit={() => void action.run(confirm => apiPost("/saml/provisioning", { providerId: id, provisioning: mode, confirm }),
       { confirm: saml.provisioning(id, mode), message: "Provisioning mode updated", after })}>

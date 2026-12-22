@@ -3,7 +3,7 @@ import { retireUnverifiedAccess } from "./session-revocation";
 import { managementEmail, type AuthEnv } from "./env";
 import { admissionUserCreateGuard, admissionUserCreated } from "./admission";
 import { scimSessionGuard } from "./scim/session-guard";
-import { claimInvitationStatement } from "./admission-policy.mjs";
+import { claimInvitationStatement, tenantAdmissionBacked } from "./admission-policy.mjs";
 import { emailTarget, emailSessionAllowed, type EmailFlow } from "./email-sign-in-policy";
 import { ownerPasswordUnchanged, type OwnerPasswordSnapshot } from "./management-password";
 import { reviewSubject } from "./review-login";
@@ -38,7 +38,8 @@ async function promoteEmailSubject(env: AuthEnv, flow: EmailFlow) {
   const invited = flow.invitation_id !== null;
   const eligibility = invited
     ? "EXISTS(SELECT 1 FROM nathan_admission_pending p WHERE p.email=user.email AND (p.user_id=user.id OR p.user_id IS NULL)) " +
-      "AND EXISTS(SELECT 1 FROM nathan_invitations i WHERE i.id=? AND i.email=user.email AND i.uses=0 AND i.revoked_at IS NULL AND i.expires_at>unixepoch())"
+      "AND EXISTS(SELECT 1 FROM nathan_invitations i WHERE i.id=? AND i.email=user.email AND i.uses=0 AND i.revoked_at IS NULL AND i.expires_at>unixepoch() AND " +
+      tenantAdmissionBacked("i") + ")"
     : "(EXISTS(SELECT 1 FROM nathan_scim_users WHERE user_id=user.id AND link_state='linked' AND link_method='jit' AND active=1 AND deleted=0) " +
       "OR EXISTS(SELECT 1 FROM nathan_active_app_provisions WHERE user_id=user.id))";
   const verifySubject = env.DB.prepare('UPDATE "user" SET emailVerified=1' + (invited ? ",name='',image=NULL" : "") +

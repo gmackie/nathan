@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   HANDOFF_TTL_SECONDS, importSealKey, openSealed, validClientId, validHandoffId,
 } from '../../src/mcp/client-registration.mjs';
@@ -11,16 +12,19 @@ const requireValid = ok => { if (!ok) throw Error('Unexpected directory response
 export async function deliverDirectoryClient({
   issuer, name, tools, call, deliver, reserved = new Set(), fetchImpl = globalThis.fetch,
 }) {
-  if (typeof issuer !== "string" || !URL.canParse(issuer)) throw Error("Invalid directory delivery configuration");
+  if (!z.string().safeParse(issuer).success || !URL.canParse(issuer)) throw Error("Invalid directory delivery configuration");
   const { origin, protocol } = new URL(issuer);
-  if (protocol !== 'https:' || issuer !== origin + '/api/auth' || typeof name !== 'string' ||
+
+  if (protocol !== 'https:' || issuer !== origin + '/api/auth' || !z.string().safeParse(name).success ||
       !name || name.trim() !== name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name) ||
       !Array.isArray(tools) || !tools.includes(tool) || !(reserved instanceof Set) ||
-      [call, deliver, fetchImpl].some(fn => typeof fn !== 'function')) throw Error('Invalid directory delivery configuration');
+      [call, deliver, fetchImpl].some(fn => !z.function().safeParse(fn).success)) throw Error('Invalid directory delivery configuration');
+
   try {
     const {clientId, clientSecret} = await receive({origin, issuer, name, call, reserved, fetchImpl});
     const ack = await deliver({clientId, clientSecret});
     requireValid(ack?.delivered === true && ack.clientId === clientId);
+
     return {clientId, delivered: true};
   } catch {
     // Provider and storage errors can contain secrets. Never include them in the result.
@@ -31,6 +35,7 @@ export async function deliverDirectoryClient({
 async function receive({origin, issuer, call, fetchImpl, name, reserved}) {
   const {privateKey, publicKey} = await crypto.subtle.generateKey(
     {name: 'ECDH', namedCurve: 'P-256'}, false, ['deriveBits']);
+
   const {kty, crv, x, y} = await crypto.subtle.exportKey('jwk', publicKey);
   const sealTo = {kty, crv, x, y};
   const {thumbprint} = await importSealKey(sealTo);
@@ -50,15 +55,17 @@ async function receive({origin, issuer, call, fetchImpl, name, reserved}) {
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({handoff: handoff.id}),
     signal: AbortSignal.timeout(8000),
   });
+
   requireValid(response.status === 200 && !response.redirected);
   const envelope = await response.json();
   requireValid(envelope.keyThumbprint === thumbprint && envelope.clientId === clientId &&
-    typeof envelope.sealed === 'string' && envelope.sealed.length < 16384);
+    z.string().max(16383).safeParse(envelope.sealed).success);
   const payload = await openSealed(privateKey, envelope.sealed, thumbprint);
   requireValid(payload.v === 1 && payload.issuer === issuer && payload.registration === 'directory' &&
     payload.client_id === clientId && payload.handoff === handoff.id &&
     Number.isSafeInteger(payload.iat) && payload.iat >= started - 30 && payload.iat <= now() + 30 &&
     payload.exp === handoff.expiresAt && payload.exp === payload.iat + HANDOFF_TTL_SECONDS &&
-    payload.exp > now() && typeof payload.client_secret === 'string' && /^[!-~]{1,1024}$/.test(payload.client_secret));
+    payload.exp > now() && z.string().regex(/^[!-~]{1,1024}$/).safeParse(payload.client_secret).success);
+
   return {clientId, clientSecret: payload.client_secret};
 }

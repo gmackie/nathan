@@ -1,4 +1,4 @@
-import { managementEmail, type AuthEnv } from "../env";
+import { managementEmail, type AuthEnv } from "../env.ts";
 
 export type GroupStatement = { sql: string; params: unknown[] };
 export type GroupAssertion = { sql: string; params: unknown[] };

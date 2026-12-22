@@ -17,7 +17,10 @@
  * operator's instance appearance, with the appearance stored on the OIDC client that the signed
  * authorization names layered over it.
  */
+import { isRecord } from "../shared/security.mjs";
+import type { JsonValue } from "../shared/json";
 import type { ConsentCheck } from "./consent-assurance";
+
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -41,8 +44,9 @@ export interface HostedPageOptions {
   appearance?: ResolvedAppearance;
 }
 
-function json(value: string | null | undefined): unknown {
+function json(value: string | null | undefined): JsonValue | undefined {
   if (!value) return undefined;
+
   try { return JSON.parse(value); } catch { return undefined; }
 }
 
@@ -64,21 +68,29 @@ function json(value: string | null | undefined): unknown {
 export async function hostedAppearance(env: AuthEnv, search: string): Promise<ResolvedAppearance | undefined> {
   const instance = json(env.NATHAN_APPEARANCE);
   let app: unknown;
+
   try {
     const query = signedOAuthQuery(search);
     const clientId = query && await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET) ? new URLSearchParams(query).get("client_id") : null;
+
     if (clientId && /^[A-Za-z0-9._-]{1,200}$/.test(clientId)) {
       const row = await env.DB.prepare(
         'SELECT c."metadata" AS metadata FROM "oauthClient" c WHERE c."clientId"=?1 AND COALESCE(c."disabled",0)=0 ' +
         'AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."clientId"=c."clientId" AND x."resourceId" IN (?2,?3)) LIMIT 1'
       ).bind(clientId, ...nathanMcpResources(env)).first<{ metadata: string | null }>();
+
       const metadata = json(row?.metadata);
-      if (metadata && typeof metadata === "object") app = (metadata as Record<string, unknown>).appearance;
+
+      if (isRecord(metadata) && "appearance" in metadata) app = metadata.appearance;
     }
   } catch { app = undefined; }
+
   if (instance === undefined && app === undefined) return undefined;
+
   try { return resolveAppearance(instance, app); } catch { /* fall back to the instance layer */ }
+
   if (instance === undefined) return undefined;
+
   try { return resolveAppearance(instance); } catch { return undefined; }
 }
 
@@ -221,14 +233,14 @@ export function signInPage(providers: string[], passwordEnabled: boolean, enterp
 }
 
 /** Plain-language text for the standard OIDC scopes; other scopes are shown by name only. */
-const OIDC_SCOPES: Readonly<Record<string, string>> = {
+const OIDC_SCOPES = new Map(Object.entries({
   openid: "Confirm who you are with your Nathan account",
   profile: "Your name and profile details",
   email: "Your email address and whether it is verified",
   offline_access: "Keep access while you are away (refresh tokens)",
   "nathan:member": "Read the employee directory and your groups",
   "nathan:groups.manage": "Change membership in groups you own after verifying your passkey"
-};
+}));
 
 export function consentPage(verified: boolean, clientName: string, scope: string,
   opts: HostedPageOptions & { check?: ConsentCheck | null; account?: string; adminAgent?: { redirectUri: string } } = {}): Response {
@@ -257,7 +269,7 @@ export function consentPage(verified: boolean, clientName: string, scope: string
             {scopes.map(s => (
               <li key={s} className="nathan-text">
                 <code className="nathan-code">{s}</code>
-                {Object.hasOwn(OIDC_SCOPES, s) ? " – " + OIDC_SCOPES[s] : null}
+                {OIDC_SCOPES.has(s) ? " – " + OIDC_SCOPES.get(s) : null}
               </li>
             ))}
           </ul>

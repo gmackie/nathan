@@ -119,7 +119,7 @@ export function consentPage(v: ConsentView, status = 200, opts: McpPageOptions =
 }
 
 export type ConnectionView = {
-  grantId: string; clientName: string; clientId: string; resourceName: string; resource: string; createdAt: number; expiresAt: number;
+  grantId: string; catalogDigest: string; grantDigest: string; clientName: string; clientId: string; resourceName: string; resource: string; createdAt: number; expiresAt: number;
   entries: Entry[]; byScope: Map<string, Entry>; full: string | null; offered: Set<string>; checked: Set<string>; effective: string[];
 };
 
@@ -144,6 +144,8 @@ export function connectionsPage(email: string, csrf: string, connections: Connec
           <form className="nathan-form" method="post" action="/connections">
             <input type="hidden" name="csrf" value={csrf} />
             <input type="hidden" name="grant" value={c.grantId} />
+            <input type="hidden" name="catalog" value={c.catalogDigest} />
+            <input type="hidden" name="granted" value={c.grantDigest} />
             <ScopeBoxes entries={c.entries} offered={c.offered} checked={c.checked} full={c.full} byScope={c.byScope} />
             <div className="nathan-actions">
               <Button type="submit" name="action" value="save" variant="primary">Save permissions</Button>

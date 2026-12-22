@@ -17,7 +17,9 @@ interface McpClient {
   expiresAt: number;
   redirectUris: string[];
 }
+
 export interface ClientFilter { clientId: string; clientName: string }
+
 interface McpConnection {
   id: string;
   userId: string;
@@ -34,11 +36,14 @@ function useRegistryPage<T extends PageInfo>(path: string, identifier: string | 
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const page = useLoad(() => apiGet<T>(path, { identifier, client, q: query.slice(0, 100), offset, limit: PAGE_SIZE }), [identifier, client, query, offset]);
+
   const reload = async () => {
     const updated = await page.reload();
+
     if (updated && offset > 0 && offset >= updated.total) setOffset(Math.floor(Math.max(0, updated.total - 1) / PAGE_SIZE) * PAGE_SIZE);
     onChange?.();
   };
+
   return { page, reload, query, onQueryChange: (q: string) => { setQuery(q); setOffset(0); },
     paging: { offset, limit: PAGE_SIZE, total: page.data?.total, onPage: setOffset } };
 }
@@ -47,10 +52,13 @@ export function Clients({ identifier, onChange, onConnections }: { identifier?: 
   const { page, reload, query, onQueryChange, paging } = useRegistryPage<PageInfo & { clients: McpClient[] }>("/mcp/servers/clients", identifier, undefined, onChange);
   const action = useAction();
   const busy = action.outcome.kind === "busy";
+
   const remove = (row: McpClient) => action.run(confirm => apiPost("/mcp/servers/clients", { op: "client.remove", clientId: row.clientId, confirm }),
     { confirm: mcp.clientRemove(row.clientId), message: "Client registration removed", after: reload });
+
   const revoke = (server: string, row: McpClient) => action.run(confirm => apiPost("/mcp/servers/clients", { op: "client.revoke", identifier: server, clientId: row.clientId, confirm }),
     { confirm: mcp.clientRevoke(server, row.clientId), message: "Client connections revoked on this server", after: reload });
+
   return <Section title={identifier ? "Connected clients" : "Registered clients"} description="Client names are self-reported. Check the client ID and redirect URLs to identify a registration.">
     <ResourceList label="MCP clients" rows={page.data?.clients} error={page.error} rowKey={r => r.clientId} rowLabel={r => r.clientName || r.clientId}
       query={query} onQueryChange={onQueryChange} searchPlaceholder="Client name or ID" paging={paging}
@@ -75,8 +83,10 @@ export function Clients({ identifier, onChange, onConnections }: { identifier?: 
 export function Connections({ identifier, client, clearClient, onChange }: { identifier: string; client: ClientFilter | null; clearClient: () => void; onChange: () => void }) {
   const { page, reload, query, onQueryChange, paging } = useRegistryPage<PageInfo & { connections: McpConnection[] }>("/mcp/servers/connections", identifier, client?.clientId, onChange);
   const action = useAction();
+
   const revoke = (row: McpConnection) => action.run(confirm => apiPost("/mcp", { op: "grant.revoke", grantId: row.id, confirm }),
     { confirm: mcp.revoke(row.id), message: "Connection revoked", after: reload });
+
   return <Section title="Connections">
     {client ? <Row><Prose>Showing connections from <strong>{client.clientName || client.clientId}</strong>.</Prose>
       <Button variant="secondary" size="sm" onClick={clearClient}>Show all connections</Button></Row> : null}

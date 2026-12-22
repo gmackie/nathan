@@ -107,8 +107,8 @@ export async function createDirectoryClient(auth: any, env: AuthEnv, headers: He
         client_credentials_scopes: [DIRECTORY_SCOPE],
         resources: [directoryResource(env)],
         // Only the admin MCP handler supplies this server-side reservation. Migration 0056
-        // holds the new credential disabled until its encrypted handoff is committed.
-        ...(reservation ? { metadata: { nathan_client_registration: reservation } } : {}),
+        // disables it at insertion. Migration 0071 also requires a plan for activation.
+        ...(reservation && { metadata: { nathan_client_registration: reservation } }),
         skip_consent: false
       }
     });

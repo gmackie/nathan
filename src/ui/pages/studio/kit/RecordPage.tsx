@@ -63,8 +63,9 @@ export function currentTab(tabs: readonly RecordTab[], tab: string | null | unde
 
 export function RecordPage({ route, tab, breadcrumbs, title, description, status, actions, tabs, children }: RecordPageProps) {
   const selected = tabs?.length ? currentTab(tabs, tab) : undefined;
-  const statuses = !status ? [] : Array.isArray(status) ? status as readonly RecordStatus[] : [status as RecordStatus];
+  const statuses: readonly RecordStatus[] = !status ? [] : "label" in status ? [status] : status;
   const href = (id: string) => routeHref({ ...route, tab: id });
+
   return (
     <section className="nathan-studio-panel nathan-studio-record" aria-labelledby="studio-panel-title">
       <header className="nathan-studio-record-header">

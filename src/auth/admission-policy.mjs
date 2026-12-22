@@ -17,6 +17,10 @@
  * Plain JS on any D1-shaped `db`, so the same code is unit-tested in Node and bundled into the Worker.
  */
 
+import { tenantAdmissionBacked } from "../shared/app-claim.mjs";
+
+export { tenantAdmissionBacked };
+
 export const ADMISSION_MODES = Object.freeze(["invitation-only", "self-service"]);
 export const DEFAULT_ADMISSION_MODE = "invitation-only";
 export const INVITATION_DAYS = Object.freeze({ default: 7, max: 30 });
@@ -69,7 +73,24 @@ export async function isBootstrapAdmission(db, env, email, emailVerified) {
   return String(env?.NATHAN_ADMIN_EMAILS || "").split(",").map(normalizeEmail).includes(email);
 }
 
-const OPEN = "uses=0 AND revoked_at IS NULL AND expires_at>unixepoch()";
+/** Only a pinned installation supplies sign-up context. Shared issuer enrollment
+ * remains issuer-scoped and each application enforces its own policy at access. */
+export const appSignUpEligible = "NOT EXISTS(SELECT 1 FROM nathan_app_admission p WHERE p.app_id=? AND NOT coalesce((" +
+  "p.mode='open' OR (p.mode='approved-domains' AND ? IN (SELECT value FROM json_each(p.domains))) OR " +
+  "(p.mode='invite' AND EXISTS(SELECT 1 FROM nathan_app_invitations i WHERE i.app_id=p.app_id AND i.email=? " +
+  "AND i.revoked_at IS NULL AND i.expires_at>unixepoch() AND i.user_id IS NULL))),0))";
+
+/** @param {any} db @param {any} env @param {string} address */
+export async function signUpEligible(db, env, address) {
+  if (!env?.NATHAN_APP_ID) return true;
+
+  const row = await db.prepare("SELECT 1 AS ok WHERE " + appSignUpEligible)
+    .bind(env.NATHAN_APP_ID, address.split("@")[1], address).first();
+
+  return row?.ok === 1;
+}
+
+const OPEN = "uses=0 AND revoked_at IS NULL AND expires_at>unixepoch() AND " + tenantAdmissionBacked("nathan_invitations");
 const AUDIT = "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) ";
 /** The open invitation for an address, or null. */
 export async function openInvitation(db, email) {
@@ -106,6 +127,9 @@ export function claimInvitationStatement(id, method, userId) {
 export async function decideAdmission(db, env, { email, emailVerified, method, invitationId = null, requirePasswordInvitation = false }) {
   const address = normalizeEmail(email);
   if (!address) return { admitted: false, via: null };
+
+  if (!requirePasswordInvitation && env?.NATHAN_APP_ID && !await isBootstrapAdmission(db, env, address, emailVerified)
+    && !await signUpEligible(db, env, address)) return { admitted: false, via: null };
   if (method === "email-otp") {
     // Migration 0019 consumes this exact invitation atomically with the Better Auth user INSERT.
     const invitation = emailVerified === true && invitationId && await openInvitation(db, address);
@@ -152,6 +176,7 @@ export async function admitOnVerification(db, env, { userId, email, method }) {
   if (!address) return { pending: true, admitted: false };
   let decision;
   if (await isBootstrapAdmission(db, env, address, true)) decision = { pending: true, admitted: true, via: "bootstrap" };
+  else if (!await signUpEligible(db, env, address)) return { pending: true, admitted: false };
   else if (await admissionMode(db) === "self-service") decision = { pending: true, admitted: true, via: "self-service" };
   else {
     // The invitation records the method that proved the address (an email code), else the sign-up's.
@@ -176,7 +201,8 @@ export async function supersedeUnprovenAccount(db, email, provider = "unknown") 
     'WHERE p.email=? AND lower(u."email")=? AND u."emailVerified"=0 ' +
     'AND NOT EXISTS (SELECT 1 FROM "session" s WHERE s."userId"=u."id") AND NOT EXISTS (SELECT 1 FROM "passkey" k WHERE k."userId"=u."id") ' +
     "AND NOT EXISTS (SELECT 1 FROM nathan_app_provisions source WHERE source.user_id=u.id) " +
-    "AND EXISTS (SELECT 1 FROM nathan_invitations i WHERE i.email=p.email AND i.uses=0 AND i.revoked_at IS NULL AND i.expires_at>unixepoch()) LIMIT 1) RETURNING id"
+    "AND EXISTS (SELECT 1 FROM nathan_invitations i WHERE i.email=p.email AND i.uses=0 AND i.revoked_at IS NULL AND i.expires_at>unixepoch() AND " +
+    tenantAdmissionBacked("i") + ") LIMIT 1) RETURNING id"
   ).bind(address, address).first();
   if (!deleted) return null;
   const via = /^[a-z][a-z0-9-]{0,62}$/.test(String(provider)) ? provider : "unknown";

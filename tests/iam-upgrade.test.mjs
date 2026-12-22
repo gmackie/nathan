@@ -10,20 +10,25 @@ test("0055 → 0062 preserves client state and grants only existing MCP links th
   const files = readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) <= 62).sort();
   const prefix = files.filter(f => Number(f.slice(0, 4)) <= 55);
   const apply = file => db.exec(readFileSync("migrations/" + file, "utf8"));
+
   try {
     db.exec("PRAGMA foreign_keys=ON");
+
     if (process.env.NATHAN_TEST_SCHEMA_FIXTURE) {
       const { ledger, schema } = JSON.parse(readFileSync(process.env.NATHAN_TEST_SCHEMA_FIXTURE, "utf8"));
       assert.deepEqual(ledger.map(r => r.name), prefix);
+
       for (const row of schema) db.exec(row.sql);
     } else prefix.forEach(apply);
     const mcp = "https://issuer.example.test/mcp";
     const scopes = JSON.stringify(["nathan:read", "nathan:admin", "offline_access"]);
     db.prepare('INSERT INTO oauthResource(id,identifier,name,allowedScopes) VALUES (?,?,?,?)').run("resource", mcp, "MCP", scopes);
+
     for (const [id, disabled] of [["existing", 0], ["pending", 1]]) {
       db.prepare('INSERT INTO oauthClient(id,clientId,disabled,redirectUris,requirePKCE) VALUES (?,?,?,?,1)')
         .run(id, id, disabled, JSON.stringify(["https://app.example.test/" + id]));
     }
+
     db.prepare("INSERT INTO oauthClientResource(id,clientId,resourceId) VALUES ('link','existing',?)").run(mcp);
     const clients = () => db.prepare("SELECT * FROM oauthClient ORDER BY id").all();
     const before = clients();

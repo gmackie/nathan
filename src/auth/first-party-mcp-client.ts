@@ -40,15 +40,20 @@ export const FIRST_PARTY_MARKER = JSON.stringify({ nathan_first_party: "mcp" });
 
 /** On unless the deployment sets NATHAN_MCP_FIRST_PARTY_CLIENT=false. Disabling the client in Studio also sticks. */
 export function firstPartyMcpClientEnabled(env: AuthEnv) {
-  return env.NATHAN_MCP_FIRST_PARTY_CLIENT !== "false";
+  return env.NATHAN_MCP_FIRST_PARTY_CLIENT !== "false" && env.NATHAN_MCP_REQUIRE_AGENT_PLANS !== "true";
 }
 
 export function nathanMcpClientShape(env: AuthEnv) {
   const origin = new URL(env.NATHAN_ISSUER).origin;
+
   return {
-    redirectUris: [origin + AGENT_CALLBACK_PATH, "http://localhost/callback", "http://127.0.0.1/callback"],
+    redirectUris: firstPartyRedirects(origin),
     resource: siteMcpEnabled(env) ? adminOnlyMcpResource(env) : legacyMcpResource(env)
   };
+}
+
+function firstPartyRedirects(origin: string) {
+  return [origin + AGENT_CALLBACK_PATH, "http://localhost/callback", "http://127.0.0.1/callback"];
 }
 
 type Row = { redirectUris: string; scopes: string | null; tokenEndpointAuthMethod: string | null; clientSecret: string | null;
@@ -64,7 +69,7 @@ const EMPTY = ["jwks", "jwksUri", "postLogoutRedirectUris", "backchannelLogoutUr
  */
 export async function ensureNathanMcpClient(env: AuthEnv, auth?: any): Promise<"created" | "reconciled" | "linked" | "unchanged" | "foreign"> {
   if (auth) await auth.$context;
-  const { redirectUris } = nathanMcpClientShape(env);
+  const redirectUris = firstPartyRedirects(new URL(env.NATHAN_ISSUER).origin);
   const scopes = roleMcpEnabled(env) ? [...SCOPES, MEMBER_MCP_SCOPE, GROUP_OWNER_MCP_SCOPE] : SCOPES;
   const want = { redirectUris: JSON.stringify(redirectUris), scopes: JSON.stringify(scopes), grantTypes: JSON.stringify(GRANTS) };
   const row = await env.DB.prepare(
@@ -72,21 +77,27 @@ export async function ensureNathanMcpClient(env: AuthEnv, auth?: any): Promise<"
     '(' + EMPTY.map(c => '"' + c + '" IS NOT NULL').join(" OR ") + ') AS extras ' +
     'FROM "oauthClient" WHERE "clientId"=? LIMIT 1'
   ).bind(NATHAN_MCP_CLIENT_ID).first<Row>();
+
   // A client an administrator created under this ID is theirs: never take it over.
   if (row && row.metadata !== FIRST_PARTY_MARKER) return "foreign";
   // The link needs the resource row, which Better Auth creates from src/auth/instance.ts.
   const managedResources = siteMcpEnabled(env) ? [adminOnlyMcpResource(env)] : nathanMcpResources(env);
+
   const missing = (await env.DB.prepare('SELECT "identifier" FROM "oauthResource" r WHERE "identifier" IN (' +
     managedResources.map(() => "?").join(",") + ') AND NOT EXISTS(SELECT 1 FROM "oauthClientResource" x WHERE x."resourceId"=r."identifier" AND x."clientId"=?)')
     .bind(...managedResources, NATHAN_MCP_CLIENT_ID).all<{identifier: string}>()).results ?? [];
+
   const shapeOk = Boolean(row && row.redirectUris === want.redirectUris && row.scopes === want.scopes && row.grantTypes === want.grantTypes &&
     row.tokenEndpointAuthMethod === "none" && row.clientSecret === null && row.requirePKCE === 1 && row.skipConsent !== 1 &&
     row.applicationType === "native" && row.name === NAME && !row.extras);
+
   const links = missing.map(r => ensureMcpClientLink(env, NATHAN_MCP_CLIENT_ID, r.identifier));
   const needsLink = links.length > 0;
+
   if (row && shapeOk && !needsLink) return "unchanged";
 
   const now = new Date().toISOString();
+
   const auditRow = (outcome: string) => env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
     .bind(crypto.randomUUID(), "system", "first_party_client", NATHAN_MCP_CLIENT_ID + " " + redirectUris.join(" "), outcome);
   if (!row) {

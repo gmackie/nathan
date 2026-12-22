@@ -1,37 +1,47 @@
+import { isRecord } from "../../../../../shared/security.mjs";
+import type { JsonObject } from "../../../../../shared/json";
 import { useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { apiPost } from "../../api.ts";
 import { AreaField, Code, ErrorBanner, Prose, ResourceList, Row, toast } from "../../kit.tsx";
 
-interface ManifestEntry { identifier: string; tools?: Record<string, unknown> }
+interface ManifestEntry { identifier: string; tools?: JsonObject }
+
 interface ImportPlan {
   ops: { op: "tool.create" | "tool.update" | "tool.delete"; name: string; scopes?: string[]; changes?: string[] }[];
   differences: { name: string; field: string; reason: string }[];
 }
 
-function toolsFromManifest(text: string, identifier: string): Record<string, unknown> {
-  const document: { mcp?: ManifestEntry[]; tools?: Record<string, unknown> } = JSON.parse(text);
-  if (!document || typeof document !== "object" || Array.isArray(document)) throw Error("Use a JSON manifest object.");
+function toolsFromManifest(text: string, identifier: string): JsonObject {
+  const document: { mcp?: ManifestEntry[]; tools?: JsonObject } = JSON.parse(text);
+
+  if (!isRecord(document)) throw Error("Use a JSON manifest object.");
   const matching = Array.isArray(document.mcp) ? document.mcp.filter(entry => entry?.identifier === identifier) : [];
+
   if (Array.isArray(document.mcp) && matching.length !== 1) throw Error("The manifest must contain exactly one MCP entry for this server’s endpoint.");
   const tools = Array.isArray(document.mcp) ? matching[0].tools : document.tools;
-  if (!tools || typeof tools !== "object" || Array.isArray(tools)) throw Error("The manifest needs a tools object keyed by tool name.");
+
+  if (!isRecord(tools)) throw Error("The manifest needs a tools object keyed by tool name.");
+
   return tools;
 }
 
 export function ToolImport({ identifier, onClose, onChange }: { identifier: string; onClose: () => void; onChange: () => void }) {
   const [text, setText] = useState("");
-  const [preview, setPreview] = useState<{ plan: ImportPlan; tools: Record<string, unknown> } | null>(null);
+  const [preview, setPreview] = useState<{ plan: ImportPlan; tools: JsonObject } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+
   const run = async (apply: boolean) => {
     if (busy || !text.trim() || apply && !preview?.plan.ops.length) return;
     setBusy(true);
     setError(null);
+
     try {
       const tools = apply && preview ? preview.tools : toolsFromManifest(text, identifier);
       const result = await apiPost<ImportPlan & { applied?: number }>("/mcp/servers/tools", { op: "sync", identifier, tools, dryRun: !apply });
+
       if (apply) {
         toast.success(result.applied ? `${result.applied} changes applied` : "No tool changes to apply");
         onChange();

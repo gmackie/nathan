@@ -65,10 +65,12 @@ export function ProviderSettings({ p, reload }: { p: any; reload: () => void }) 
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider: p.id, callbackURL: t.callbackURL }) });
       const d = await r.json().catch(() => ({})) as any;
       const url = d.url || d.data?.url;
+
       if (!r.ok || !url) throw Error("The provider did not return a sign-in URL");
       location.assign(url);
     } catch (e) { setTestError(e instanceof Error ? e : Error("Test sign-in failed")); }
   };
+
   const notices = [p.error, ...(p.notices || [])].filter(Boolean);
   const consoleUrl = typeof p.consoleUrl === "string" && /^https:\/\//.test(p.consoleUrl) ? p.consoleUrl : null;
   return (

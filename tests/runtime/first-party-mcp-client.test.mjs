@@ -132,6 +132,7 @@ test("other redirects, a missing verifier and a non-admin user get nothing", asy
     const blocked = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
       headers: { Cookie: plain.cookie, Origin: ORIGIN, "Content-Type": "application/json" },
       body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(new URL(location,ORIGIN).search) }) });
+
     assert.equal(blocked.status,403);
   } else {
     assert.ok(!/[?&]code=/.test(location), "no code for a non-administrator");
@@ -200,9 +201,11 @@ test("a stale administrator can verify on the signed grant and return to the ori
   const hop = await authorizeHop(flow.url, stale.cookie);
   const grant = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
   const page = async cookie => (await fetchIt(grant.href, { headers: { Cookie: cookie } })).text();
+
   const submit = (cookie, accept) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(grant.search) }) });
+
   const html = await page(stale.cookie);
   assert.match(html, /data-passkey-step-up/);
   assert.match(html, /data-consent="deny"/);
@@ -242,10 +245,12 @@ test("a second eligible administrator cannot take over another account's signed 
   await run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk-peer',?,'peer',?,0,'singleDevice',0)", key.publicKey, key.credentialId);
   await run("INSERT INTO twoFactor(id,secret,backupCodes,userId,verified) VALUES ('tf-peer','x','x','peer',1)");
   const stale = await insertSession(db, SECRET, "admin-1");
+
   const start = async cookie => {
     const response = await authorizeHop(authorizeUrl({ redirectUri: "http://127.0.0.1:43219/callback" }).url, cookie);
     const location = new URL(response.headers.get("Location") ?? (await response.json()).url, ORIGIN);
     assert.equal(location.pathname, "/consent");
+
     return {
       view: session => fetchIt(location.href, { headers: { Cookie: session.cookie } }),
       submit: (session, accept = true) => fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
@@ -253,6 +258,7 @@ test("a second eligible administrator cannot take over another account's signed 
         body: JSON.stringify({ accept, oauth_query: signedOAuthQuery(location.search) }) })
     };
   };
+
   const grant = await start(stale.cookie);
   assert.match(await (await grant.view(stale)).text(), /data-passkey-step-up/);
   const peer = await passkeySignIn(mf, ORIGIN, key, "peer");

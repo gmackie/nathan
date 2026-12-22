@@ -9,15 +9,18 @@ const root = document.querySelector<HTMLElement>("[data-nathan-oauth-consent]");
 if (root) {
   const status = root.querySelector<HTMLElement>("[data-consent-error]");
   const owner = root.querySelector<HTMLButtonElement>("button[data-owner-action]");
+
   if (owner?.dataset?.ownerAction) {
     owner.disabled = false;
     owner.classList.remove("cursor-not-allowed", "opacity-50");
     owner.addEventListener("click", async () => {
       owner.disabled = true;
+
       try {
         if (owner.dataset.ownerAction === "claim") {
           const claim = await fetch("/security/fleet/claim", { method: "POST", redirect: "error", credentials: "same-origin",
             headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: location.search.slice(1) }) });
+
           if (!claim.ok) throw Error();
         } else if (owner.dataset.ownerAction === "register") {
           await addPasskey("", "Owner passkey");
@@ -26,6 +29,7 @@ if (root) {
         location.reload();
       } catch {
         owner.disabled = false;
+
         if (status) {
           (status.querySelector<HTMLElement>("[data-text]") ?? status).textContent =
             "Owner setup did not finish. Retry or restart from the fleet MCP server. No access was granted.";
@@ -40,9 +44,12 @@ if (root) {
         method: "POST", headers: { "content-type": "application/json" }, credentials: "same-origin",
         body: JSON.stringify({ accept, oauth_query: new URLSearchParams(location.search).toString() })
       });
-      const d = await r.json() as { url?: string; code?: string };
+
+      const d: { url?: string; code?: string } = await r.json();
+
       if (r.status === 403 && d.code === "CONSENT_VERIFICATION_REQUIRED") {
         location.reload();
+
         return;
       }
       if (!r.ok) throw Error("Consent failed");

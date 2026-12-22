@@ -7,6 +7,8 @@
  * Import from "../kit.tsx", never from this file: kit.tsx re-exports this module and the shared
  * components beside it (ResourceList, RecordPage, RowMenu, Wizard, the pickers and the rest).
  */
+import type { JsonValue } from "../../../../shared/json";
+import { isText, isBoolean, isRecord } from "../../../../shared/security.mjs";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
@@ -85,6 +87,7 @@ export function Code({ children }: { children?: ReactNode }) {
  */
 export function JsonView({ value, label }: { value: unknown; label?: string }) {
   if (value === undefined) return null;
+
   return <pre className="nathan-studio-json" aria-label={label}>{JSON.stringify(value, null, 2)}</pre>;
 }
 
@@ -98,26 +101,38 @@ const ACRONYMS = new Set(["id", "uri", "url", "oidc", "saml", "scim", "mcp", "dn
 /** "client_id" and "clientId" as "Client ID". */
 export function factLabel(key: string): string {
   // "ids" and "uris" are plurals of an acronym: "IDs", "URIs".
-  const word = (w: string) => { const l = w.toLowerCase(); return ACRONYMS.has(l) ? l.toUpperCase() : l.endsWith("s") && ACRONYMS.has(l.slice(0, -1)) ? l.slice(0, -1).toUpperCase() + "s" : null; };
+  const word = (w: string) => {
+    const l = w.toLowerCase();
+
+    return ACRONYMS.has(l) ? l.toUpperCase() : l.endsWith("s") && ACRONYMS.has(l.slice(0, -1)) ? l.slice(0, -1).toUpperCase() + "s" : null;
+  };
+
   const words = key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[\s_.-]+/).filter(Boolean).map(w => word(w) ?? w.toLowerCase());
+
   if (!words.length) return key;
+
   if (word(words[0]) === null) words[0] = words[0][0].toUpperCase() + words[0].slice(1);
+
   return words.join(" ");
 }
 
-const scalar = (v: unknown): v is string | number | boolean => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+type DisplayValue = JsonValue | undefined | { [field: string]: DisplayValue };
+
+const scalar = (v: DisplayValue): v is string | number | boolean => isText(v) || Number.isFinite(v) || isBoolean(v);
 
 /** Flattens a value into labelled facts: nested objects join their labels, lists number their items. Bounded. */
-export function toFacts(value: unknown, label = "", depth = 0, out: Fact[] = []): Fact[] {
+export function toFacts(value: DisplayValue, label = "", depth = 0, out: Fact[] = []): Fact[] {
   if (out.length >= 200 || depth > 6 || value === null || value === undefined || value === "") return out;
+
   if (scalar(value)) {
-    out.push({ label: label || "Value", value: typeof value === "boolean" ? (value ? "Yes" : "No") : String(value) });
+    out.push({ label: label || "Value", value: isBoolean(value) ? (value ? "Yes" : "No") : String(value) });
   } else if (Array.isArray(value)) {
     if (value.every(scalar)) { if (value.length) out.push({ label: label || "Values", value: value.map(String).join(", ") }); }
     else value.forEach((item, i) => toFacts(item, (label ? label + " " : "Item ") + (i + 1), depth + 1, out));
-  } else if (typeof value === "object") {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) toFacts(v, label ? label + " · " + factLabel(k) : factLabel(k), depth + 1, out);
+  } else if (isRecord(value)) {
+    for (const [k, v] of Object.entries(value)) toFacts(v, label ? label + " · " + factLabel(k) : factLabel(k), depth + 1, out);
   }
+
   return out;
 }
 
@@ -127,11 +142,14 @@ export function toFacts(value: unknown, label = "", depth = 0, out: Fact[] = [])
  *   <Facts label="Effective policy" value={policy} />
  *   <Facts label="New client" value={result} copy />     each value gets a copy button
  */
-export function Facts({ value, label, copy = false, empty }: { value: unknown; label: string; copy?: boolean; empty?: string }) {
+export function Facts({ value, label, copy = false, empty }: { value: DisplayValue; label: string; copy?: boolean; empty?: string }) {
   if (value === undefined) return null;
   const facts = toFacts(value);
+
   if (!facts.length) return empty ? <p className="nathan-text nathan-studio-muted">{empty}</p> : null;
+
   if (copy) return <div className="nathan-stack" role="group" aria-label={label}>{facts.map((f, i) => <CopyField key={i} label={f.label} value={f.value} />)}</div>;
+
   return (
     <dl className="nathan-studio-facts" aria-label={label}>
       {facts.map((f, i) => <div key={i}><dt>{f.label}</dt><dd>{f.value}</dd></div>)}
@@ -155,21 +173,25 @@ export function TextField(props: {
   description?: ReactNode; autoComplete?: string; id?: string; min?: number; max?: number; step?: number
 }) {
   const { label, value, onChange, type = "text", autoComplete = "off", ...rest } = props;
+
   return <Input label={label} type={type} value={value} autoComplete={autoComplete} spellCheck={false}
     onChange={e => onChange(e.target.value)} {...rest} />;
 }
 
 export function AreaField(props: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; rows?: number; description?: ReactNode }) {
   const { label, value, onChange, rows = 5, ...rest } = props;
+
   return <InputArea label={label} value={value} rows={rows} spellCheck={false} onValueChange={onChange} {...rest} />;
 }
 
 export function SelectField<T extends string>(props: { label: string; value: T; onChange: (v: T) => void; options: Record<T, string>; description?: ReactNode; id?: string }) {
   const { label, value, onChange, options, description, id } = props;
+  const isOption = (key: string): key is T => Object.hasOwn(options, key);
+
   return (
     <Select<T> label={label} value={value} id={id} description={description} items={options}
-      onValueChange={v => { if (v !== null) onChange(v as T); }}>
-      {(Object.keys(options) as T[]).map(k => <Select.Option key={k} value={k}>{options[k]}</Select.Option>)}
+      onValueChange={v => { if (v !== null && isOption(v)) onChange(v); }}>
+      {Object.keys(options).filter(isOption).map(k => <Select.Option key={k} value={k}>{options[k]}</Select.Option>)}
     </Select>
   );
 }
@@ -179,18 +201,25 @@ export function CheckField({ label, checked, onChange }: { label: ReactNode; che
 }
 
 /** Form state for a flat object of fields. */
-type Widen<T> = { [K in keyof T]: T[K] extends boolean ? boolean : T[K] };
+type KeysOfType<T, V> = { [K in keyof T]: T[K] extends V ? K : never }[keyof T];
+
+type FormValues<I> = { [K in keyof I]: I[K] extends boolean ? boolean : I[K] };
 
 export function useFields<I extends Record<string, string | boolean>>(initial: I) {
-  type T = Widen<I>;
+  type T = FormValues<I>;
+
+  // SAFETY: FormValues only widens true and false to boolean. Every key and all string unions are unchanged.
   const [values, setValues] = useState<T>(initial as T);
   const set = useCallback(<K extends keyof T>(key: K, value: T[K]) => setValues(v => ({ ...v, [key]: value })), []);
-  const text = (key: { [K in keyof T]: T[K] extends string ? K : never }[keyof T]) => ({
-    value: values[key] as string, onChange: (v: string) => set(key, v as T[typeof key])
+
+  const text = (key: KeysOfType<T, string>) => ({
+    value: String(values[key]), onChange: (value: string) => setValues(v => ({ ...v, [key]: value }))
   });
-  const check = (key: { [K in keyof T]: T[K] extends boolean ? K : never }[keyof T]) => ({
-    checked: values[key] as boolean, onChange: (v: boolean) => set(key, v as T[typeof key])
+
+  const check = (key: KeysOfType<T, boolean>) => ({
+    checked: values[key] === true, onChange: (value: boolean) => setValues(v => ({ ...v, [key]: value }))
   });
+
   return { values, set, text, check, setValues };
 }
 
@@ -198,11 +227,15 @@ export function useFields<I extends Record<string, string | boolean>>(initial: I
 
 export interface Column { key: string; label: string; render?: (row: any) => ReactNode }
 
-const cell = (value: unknown): ReactNode => {
+const cell = (value: DisplayValue): ReactNode => {
   if (value === null || value === undefined || value === "") return <span className="nathan-studio-muted">—</span>;
-  if (typeof value === "boolean") return value ? "Yes" : "No";
+
+  if (isBoolean(value)) return value ? "Yes" : "No";
+
   if (Array.isArray(value)) return value.join(", ");
-  if (typeof value === "object") return JSON.stringify(value);
+
+  if (isRecord(value)) return JSON.stringify(value);
+
   return String(value);
 };
 
@@ -210,7 +243,9 @@ export function DataTable({ columns, rows, empty, label, rowKey }: {
   columns: Column[]; rows: any[] | undefined; empty: string; label: string; rowKey?: (row: any, i: number) => string
 }) {
   if (!rows) return null;
+
   if (!rows.length) return <p className="nathan-text nathan-studio-muted">{empty}</p>;
+
   return (
     <div className="nathan-studio-table" role="region" aria-label={label} tabIndex={0}>
       <Table>
@@ -230,9 +265,10 @@ export function DataTable({ columns, rows, empty, label, rowKey }: {
 }
 
 /** Unix seconds or an ISO/SQL timestamp as "YYYY-MM-DD HH:MM UTC". */
-export function when(value: unknown): string {
+export function when(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === "") return "—";
-  const date = typeof value === "number" ? new Date(value < 1e12 ? value * 1000 : value) : new Date(String(value).replace(" ", "T") + (/Z|[+-]\d\d:?\d\d$/.test(String(value)) ? "" : "Z"));
+  const date = !isText(value) ? new Date(value < 1e12 ? value * 1000 : value) : new Date(String(value).replace(" ", "T") + (/Z|[+-]\d\d:?\d\d$/.test(String(value)) ? "" : "Z"));
+
   return Number.isNaN(date.getTime()) ? String(value) : date.toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
@@ -253,17 +289,23 @@ export const StepUpRecovery = createContext<(() => ReactNode) | null>(null);
 
 function recovery(error: ApiError | Error): ReactNode {
   if (!(error instanceof ApiError)) return null;
+
   if (error.code === "step_up_required") return <LinkButton href="/security?setup=admin" variant="secondary" size="sm">Verify your authenticator</LinkButton>;
+
   if (error.code === "enrollment_incomplete") return <LinkButton href="/security?setup=admin" variant="secondary" size="sm">Finish admin setup</LinkButton>;
+
   if (error.code === "unauthenticated") return <LinkButton href="/sign-in" variant="secondary" size="sm">Sign in</LinkButton>;
+
   return null;
 }
 
 export function ErrorBanner({ error }: { error: ApiError | Error }) {
   const stepUp = useContext(StepUpRecovery);
   const action = stepUp && error instanceof ApiError && error.code === "step_up_required" ? stepUp() : recovery(error);
+
   const issues = error instanceof ApiError && error.issues?.length
     ? error.issues.map(i => (i.path ? i.path + ": " : "") + i.message).join("; ") : undefined;
+
   return <Banner variant="error" icon={icon(XCircle)} title={error.message} description={issues} action={action} />;
 }
 
@@ -274,6 +316,7 @@ export function ErrorBanner({ error }: { error: ApiError | Error }) {
 export function SecretOnce({ value, onDone }: { value: unknown; onDone: () => void }) {
   // NATH-51: an administrator enrollment code is for a person, not a secrets manager.
   const enrollment = isEnrollmentCode(value);
+
   return (
     <div className="nathan-stack" data-nathan-secret="">
       <Banner variant="alert" icon={icon(Key)} title="Shown once"
@@ -287,26 +330,37 @@ export function SecretOnce({ value, onDone }: { value: unknown; onDone: () => vo
 
 export const ENROLLMENT_CODE_HANDOFF = "Give this one-time enrollment code to the new administrator in person, or through a trusted channel " +
   "the parent Nathan doesn't control. Don't store it. It expires in 30 minutes, works once, and Nathan never shows it again.";
-function isEnrollmentCode(value: unknown) {
-  return Boolean(value && typeof value === "object" && typeof (value as { enrollmentCode?: unknown }).enrollmentCode === "string");
+
+function isEnrollmentCode(value: unknown): value is { enrollmentCode: string } {
+  return isRecord(value) && "enrollmentCode" in value && isText(value.enrollmentCode);
 }
 
 const SECRET_KEYS = /^(client_secret|clientSecret|secret|bearerToken|bearer_token|token|enrollmentCode)$/;
 
 /** True when an API result carries a one-time secret anywhere (client secrets, SCIM bearer tokens). */
-export function carriesSecret(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== "object" || depth > 4) return false;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SECRET_KEYS.test(k) && typeof v === "string" && v) return true;
-    if (carriesSecret(v, depth + 1)) return true;
+export function carriesSecret<T extends object>(value: T): boolean {
+  return (isRecord(value) || Array.isArray(value)) && secretInFields(Object.entries(value), 0);
+}
+
+function secretInFields(fields: [string, DisplayValue][], depth: number): boolean {
+  if (depth > 4) return false;
+
+  for (const [k, v] of fields) {
+    if (SECRET_KEYS.test(k) && isText(v) && v) return true;
+
+    if ((isRecord(v) || Array.isArray(v)) && secretInFields(Object.entries(v), depth + 1)) return true;
   }
+
   return false;
 }
 
 export function OutcomeView({ outcome, onClear }: { outcome: Outcome; onClear?: () => void }) {
   if (outcome.kind === "idle") return null;
+
   if (outcome.kind === "busy") return <p className="nathan-text nathan-studio-muted" role="status">Working…</p>;
+
   if (outcome.kind === "error") return <div role="alert"><ErrorBanner error={outcome.error} /></div>;
+
   // A result is never printed as JSON: a secret gets its one-time view, anything else worth
   // reading is rendered by the caller (`details`), and the rest is the message alone.
   return (
@@ -325,25 +379,30 @@ export function Notice({ title, children, tone = "default", action }: { title: s
 
 /** Resolves to the confirm value to send ("" when the confirmation has no phrase), or null if cancelled. */
 type Ask = (c: Confirmation) => Promise<string | null>;
+
 const ConfirmContext = createContext<Ask>(async () => null);
 
 export function ConfirmProvider({ children }: { children?: ReactNode }) {
   const [pending, setPending] = useState<Confirmation | null>(null);
   const [typed, setTyped] = useState("");
   const resolver = useRef<((v: string | null) => void) | null>(null);
+
   const finish = (value: string | null) => {
     resolver.current?.(value);
     resolver.current = null;
     setPending(null);
     setTyped("");
   };
+
   const ask = useCallback<Ask>(c => new Promise(resolve => {
     resolver.current?.(null);
     resolver.current = resolve;
     setTyped("");
     setPending(c);
   }), []);
+
   const c = pending;
+
   return (
     <ConfirmContext.Provider value={ask}>
       {children}
@@ -393,6 +452,7 @@ export function useAction() {
   const ask = useConfirm();
   const toasts = useToastHost();
   const [outcome, setOutcome] = useState<Outcome>({ kind: "idle" });
+
   const run = useCallback(async <T,>(
     call: (confirm: string) => Promise<T>,
     opts: {
@@ -403,19 +463,28 @@ export function useAction() {
     } = {}
   ) => {
     let phrase = "";
+
     if (opts.confirm) {
       const answer = await ask(opts.confirm);
+
       if (answer === null) return;
       phrase = answer;
     }
+
     setOutcome({ kind: "busy" });
+
     try {
       const result = await call(phrase);
-      const message = typeof opts.message === "function" ? opts.message(result) : opts.message ?? "Saved";
+      const message = opts.message instanceof Function ? opts.message(result) : opts.message ?? "Saved";
+
       // Any result carrying a secret is shown once, whatever the caller said.
-      const secret = (typeof opts.secret === "function" ? opts.secret(result) : Boolean(opts.secret)) || carriesSecret(result);
+      const secret = (opts.secret instanceof Function ? opts.secret(result) : Boolean(opts.secret)) ||
+        (isRecord(result) || Array.isArray(result)) && carriesSecret(result);
+
       const details = secret ? undefined : opts.details?.(result);
+
       if (toasts) toast.success(message);
+
       // Under a toast host only what must stay on the page stays: the secret, or the details.
       if (toasts && !secret && !details) setOutcome({ kind: "idle" });
       else setOutcome({ kind: "ok", message, data: secret ? result : undefined, secret, details, quiet: toasts });
@@ -424,7 +493,9 @@ export function useAction() {
       setOutcome({ kind: "error", error: error instanceof Error ? error : new Error("Request failed") });
     }
   }, [ask, toasts]);
+
   const clear = useCallback(() => setOutcome({ kind: "idle" }), []);
+
   return { outcome, run, clear, view: <OutcomeView outcome={outcome} onClear={clear} /> };
 }
 
@@ -434,30 +505,39 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[] = [], enabled
   const latest = useRef(load);
   latest.current = load;
   const seq = useRef(0);
+
   const reload = useCallback(async () => {
     const n = ++seq.current;
     setState(s => ({ ...s, loading: true }));
+
     try {
       const data = await latest.current();
+
       if (n === seq.current) setState({ data, loading: false });
+
       return data;
     } catch (error) {
       if (n === seq.current) setState({ error: error instanceof Error ? error : new Error("Request failed"), loading: false });
+
       return undefined;
     }
   }, []);
+
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (enabled) void reload(); }, [enabled, reload, ...deps]);
   // A read refused for a stale verification loads again once the administrator has verified in place.
   const stale = state.error instanceof ApiError && state.error.code === "step_up_required";
   useEffect(() => stale ? onSteppedUp(() => { void reload(); }) : undefined, [stale, reload]);
+
   return { ...state, reload, setData: (data: T) => setState({ data, loading: false }) };
 }
 
 /** Loading, error or the children for a useLoad() result. */
 export function Loaded<T>({ state, children }: { state: { data?: T; error?: ApiError | Error; loading: boolean }; children: (data: T) => ReactNode }) {
   if (state.error) return <ErrorBanner error={state.error} />;
+
   if (state.data === undefined) return state.loading ? <p className="nathan-text nathan-studio-muted" role="status">Loading…</p> : null;
+
   return <>{children(state.data)}</>;
 }
 

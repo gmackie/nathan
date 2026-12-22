@@ -14,11 +14,14 @@ import { appId } from "./schemas";
 
 const text = (max: number) => z.string().max(max);
 const confirm = text(600);
+
 /** OAuth client ids (oauthClient.clientId). */
 export const clientId = z.string().regex(/^[A-Za-z0-9._-]{1,200}$/, "Letters, digits, dot, dash and underscore, at most 200 characters");
 const redirectUri = z.string().min(1).max(2048);
+
 /** 1 to 5 exact redirect URIs. The service applies the rules of the client's kind. */
 export const redirectUriList = z.array(redirectUri).min(1).max(5);
+
 const pageFields = {
   offset: z.string().regex(/^\d{1,6}$/).optional(),
   limit: z.string().regex(/^\d{1,3}$/).refine(value => Number(value) >= 1 && Number(value) <= 100, "Limit must be between 1 and 100").optional()
@@ -36,6 +39,7 @@ export const clientListQuery = z.looseObject({
   app: appId.optional(),
   ...pageFields
 });
+
 export const CLIENT_LIST_PARAMETERS = ["q", "link", "app", "offset", "limit"] as const;
 export const clientQuery = z.looseObject({ id: clientId });
 
@@ -57,18 +61,23 @@ export const clientCreateInputV2 = z.looseObject({
   { path: ["redirectUris"], message: "Give redirectUri or redirectUris, not both" });
 
 export const clientRenameInput = z.looseObject({ clientId, name: z.string().min(1).max(100) });
+
 /** confirm: `CONFIRM REDIRECTS <clientId>`. */
 export const clientRedirectsInput = z.looseObject({ clientId, redirectUris: redirectUriList, confirm });
+
 export const clientLogoutInput = z.looseObject({
   clientId,
   endSession: z.boolean(),
   /** 0 to 5 exact URIs; an empty list clears them. */
   postLogoutRedirectUris: z.array(redirectUri).max(5)
 });
+
 /** confirm: `CONFIRM ROTATE <clientId>`. The response holds the new secret once. */
 export const clientRotateInput = z.looseObject({ clientId, confirm });
+
 /** confirm: `CONFIRM DELETE <clientId>`. */
 export const clientDeleteInput = z.looseObject({ clientId, confirm });
+
 /**
  * `appearance` is the object src/ui/appearance.ts validates (variables, layout, wordmark, logo) or
  * null to clear it. Only its outline is checked here; resolveAppearance is strict and refuses any
@@ -83,10 +92,12 @@ export const clientAppearanceInput = z.looseObject({
     logo: text(64).optional()
   })])
 });
+
 export const clientApplicationInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("link"), clientId, app: appId }),
   z.looseObject({ op: z.literal("unlink"), clientId, app: appId })
 ]);
+
 /** A public PKCE client of Nathan's own admin MCP server. It is created disabled. */
 export const adminMcpClientInput = z.looseObject({ name: z.string().min(1).max(100), redirectUris: redirectUriList });
 
@@ -94,11 +105,16 @@ export const adminMcpClientInput = z.looseObject({ name: z.string().min(1).max(1
 
 export const applicationListQuery = z.looseObject({ q: text(200).optional(), ...pageFields });
 export const applicationQuery = z.looseObject({ id: appId });
+
 /** `name: null` clears the display name; the application's id is then shown. */
 export const applicationNameInput = z.looseObject({ id: appId, name: z.union([z.string().min(1).max(100), z.null()]) });
 
 export type ClientCreateInputV2 = z.infer<typeof clientCreateInputV2>;
+
 export type ClientRedirectsInput = z.infer<typeof clientRedirectsInput>;
+
 export type ClientLogoutInput = z.infer<typeof clientLogoutInput>;
+
 export type ClientApplicationInput = z.infer<typeof clientApplicationInput>;
+
 export type AdminMcpClientInput = z.infer<typeof adminMcpClientInput>;

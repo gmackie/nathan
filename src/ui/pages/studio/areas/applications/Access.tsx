@@ -1,3 +1,5 @@
+import { isRecord } from "../../../../../shared/security.mjs";
+import type { JsonObject } from "../../../../../shared/json";
 import { useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { AppTenants } from "../../panels/AppTenants.tsx";
@@ -10,18 +12,26 @@ import {
 
 const MODES = { approved: "Approved users and groups only", any_signed_in: "Any signed-in user" } as const;
 const PRINCIPALS = { user: "Person", group: "Group" } as const;
+
 type AccessMode = keyof typeof MODES;
+
 interface Permission { key: string; description: string; source: string }
+
 interface Role extends Permission { permissions: string[]; scope?: "tenant" | "app" }
+
 interface Grant { id: string; role: string; principalType: "user" | "group"; principalId: string; label: string | null; createdAt: number }
+
 interface AccessView { app: { accessMode: AccessMode; enabled: boolean }; permissions: Permission[]; roles: Role[]; grants: Grant[] }
-type Apply = (body: Record<string, unknown>, confirm?: Confirmation) => Promise<void>;
+
+type Apply = (body: JsonObject, confirm?: Confirmation) => Promise<void>;
 
 export function ApplicationAccess({ id, onChange }: { id: string; onChange?: () => void }) {
   const state = useLoad(() => apiGet<AccessView>("/rbac", { app: id }), [id]);
   const action = useAction();
-  const apply: Apply = (body, confirm) => action.run(phrase => apiPost("/rbac", { app: id, ...body, ...(confirm?.phrase ? { confirm: phrase } : {}) }),
+
+  const apply: Apply = (body, confirm) => action.run(phrase => apiPost("/rbac", { app: id, ...body, ...(confirm?.phrase && { confirm: phrase }) }),
     { confirm, after: () => { void state.reload(); onChange?.(); } });
+
   return <Loaded state={state}>{data => <>
     <ModeSettings key={data.app.accessMode} id={id} current={data.app.accessMode} apply={apply} />
     <Grants id={id} data={data} apply={apply} />
@@ -34,6 +44,7 @@ export function ApplicationAccess({ id, onChange }: { id: string; onChange?: () 
 
 function ModeSettings({ id, current, apply }: { id: string; current: AccessMode; apply: Apply }) {
   const [mode, setMode] = useState(current);
+
   return <Section title="Who can sign in">
     <Form onSubmit={() => void apply({ op: "access_mode", accessMode: mode }, mode === "any_signed_in" ? confirmations.anySignedIn(id) : undefined)}>
       <SelectField label="Access mode" value={mode} onChange={setMode} options={MODES} />
@@ -49,10 +60,12 @@ function Grants({ id, data, apply }: { id: string; data: AccessView; apply: Appl
   const [group, setGroup] = useState<PickedGroup | null>(null);
   const [role, setRole] = useState<PickedRole | null>(null);
   const who = kind === "user" ? person?.email : group?.id;
+
   const grant = () => {
     if (role && who) void apply({ op: "grant.create", role: role.key, principalType: kind,
       ...(kind === "user" ? { email: who } : { group: who }) }, confirmations.grant(id, role.key, who));
   };
+
   return <Section title="Who has access">
     {data.app.accessMode === "any_signed_in" ? <Prose>Any signed-in user can sign in after this policy is enabled. Grants assign extra roles.</Prose> : null}
     <ResourceList label="Role grants" rows={data.grants} rowKey={r => r.id} rowLabel={r => r.label ?? r.principalId}
@@ -78,6 +91,7 @@ function RolesAndPermissions({ id, data, apply }: { id: string; data: AccessView
   const [permission, editPermission] = useState<Permission | "new" | null>(null);
   const [role, editRole] = useState<Role | "new" | null>(null);
   const [matrix, showMatrix] = useState(false);
+
   return <>
     <Section title="Roles">
       <ResourceList label="Roles" rows={data.roles} rowKey={r => r.key} filter={(r, q) => `${r.key} ${r.description}`.toLowerCase().includes(q)}
@@ -108,6 +122,7 @@ function RoleForm({ role, permissions, close, apply }: { role: Role | "new"; per
   const [key, setKey] = useState(role === "new" ? "" : role.key);
   const [description, setDescription] = useState(role === "new" ? "" : role.description);
   const [selected, setSelected] = useState(role === "new" ? [] : role.permissions);
+
   return <Form onSubmit={() => { void apply({ op: "role.upsert", key: key.trim(), description, permissions: selected }); }}>
     {role === "new" ? <TextField label="Role key" value={key} onChange={setKey} /> : <CopyField label="Role key" value={key} />}
     <TextField label="Role description" value={description} onChange={setDescription} />
@@ -120,6 +135,7 @@ function RoleForm({ role, permissions, close, apply }: { role: Role | "new"; per
 function PermissionForm({ permission, close, apply }: { permission: Permission | "new"; close: () => void; apply: Apply }) {
   const [key, setKey] = useState(permission === "new" ? "" : permission.key);
   const [description, setDescription] = useState(permission === "new" ? "" : permission.description);
+
   return <Form onSubmit={() => { void apply({ op: "permission.upsert", key: key.trim(), description }); }}>
     {permission === "new" ? <TextField label="Permission key" value={key} onChange={setKey} placeholder="invoices:read" /> : <CopyField label="Permission key" value={key} />}
     <TextField label="Permission description" value={description} onChange={setDescription} />
@@ -131,22 +147,32 @@ function RoleManifest({ id, data, after }: { id: string; data: AccessView; after
   const [manifest, setManifest] = useState("");
   const [prune, setPrune] = useState(false);
   const action = useAction();
+
   const exportText = JSON.stringify({ accessMode: data.app.accessMode,
     permissions: Object.fromEntries(data.permissions.map(p => [p.key, p.description])),
-    roles: Object.fromEntries(data.roles.map(r => [r.key, { description: r.description, permissions: r.permissions, ...(r.scope ? { scope: r.scope } : {}) }])) }, null, 2);
+    roles: Object.fromEntries(data.roles.map(r => [r.key, { description: r.description, permissions: r.permissions, ...(r.scope && { scope: r.scope }) }])) }, null, 2);
+
   const sync = (dryRun: boolean) => {
     let parsed: { accessMode?: unknown; claim?: unknown };
+
     try {
       parsed = JSON.parse(manifest);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
-    } catch { void action.run(async () => { throw Error("Enter a JSON object for the RBAC manifest."); }); return; }
+
+      if (!isRecord(parsed)) throw Error();
+    } catch {
+      void action.run(async () => { throw Error("Enter a JSON object for the RBAC manifest."); });
+
+      return;
+    }
+
     const c = confirmations.sync(id, prune, parsed.accessMode === "any_signed_in");
-    void action.run(() => apiPost("/rbac", { op: "sync", app: id, manifest: parsed, prune, dryRun, ...(dryRun ? {} : { confirm: c.phrase, confirmPrune: c.confirmPrune,
-      ...(parsed.claim ? { confirmClaim: "CONFIRM KANBANGER " + id } : {}) }) }),
+    void action.run(() => apiPost("/rbac", { op: "sync", app: id, manifest: parsed, prune, dryRun, ...(!dryRun && { confirm: c.phrase, confirmPrune: c.confirmPrune,
+      ...(Boolean(parsed.claim) && { confirmClaim: "CONFIRM KANBANGER " + id }) }) }),
       dryRun ? { message: "Changes previewed", details: value => <Facts label="Planned changes" value={value} /> }
         : { confirm: { ...c, phrase: undefined,
           question: parsed.claim ? c.question + " This also applies the Kanbanger workspace and invitation policy in the manifest." : c.question }, message: "Roles applied", after });
   };
+
   return <Section title="Roles as code">
     <details className="nathan-stack"><summary>View as code</summary>
       <CopyField label="Current RBAC manifest" value={exportText} />
@@ -163,10 +189,12 @@ function RoleManifest({ id, data, after }: { id: string; data: AccessView; after
 export function DirectoryClient() {
   const action = useAction();
   const [name, setName] = useState("");
+
   return <Section title="Gatekeeper directory access">
     <Prose>Register a machine client that can read roles, groups and grants with <Code>nathan:directory.read</Code>.</Prose>
     <Form onSubmit={() => {
       const value = name.trim();
+
       if (value) void action.run(confirm => apiPost("/directory/clients", { name: value, confirm }),
         { confirm: confirmations.directoryClient(value), message: "Directory client registered" });
     }}>

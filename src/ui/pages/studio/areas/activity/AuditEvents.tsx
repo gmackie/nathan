@@ -6,6 +6,7 @@ import { apiGet } from "../../api.ts";
 import { Code, DataTable, Loaded, Row, Section, factLabel, useLoad, when } from "../../kit.tsx";
 
 type EventRow = AuditEvent & { actorEmail: string | null };
+
 type EventPage = { events: EventRow[]; nextCursor: string | null };
 
 const outcomeVariant = (outcome: string) => /^(succeeded|applied)(_|$)/.test(outcome) ? "success"
@@ -22,8 +23,10 @@ export function AuditEvents({ path, query, record = false }: {
   const view = useLoad(async () => ({ cursor, page: await apiGet<EventPage>(path, { ...query, cursor }) }), [cursor]);
   const page = view.data?.cursor === cursor ? view.data.page : undefined;
   const loading = view.loading || (!view.error && !page);
+
   const empty = record ? "No activity has been recorded for this record."
     : Object.values(query).some(Boolean) ? "No events match these filters." : "No audit events yet.";
+
   const refresh = () => { if (cursor) setCursors([null]); else void view.reload(); };
 
   return <Section title={record ? "Activity" : "Events"}>

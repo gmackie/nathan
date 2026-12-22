@@ -114,6 +114,23 @@ export async function insertSession(db, secret, userId) {
     .bind(id, new Date(Date.now() + 3600_000).toISOString(), token, now, now, userId).run();
   return { id, cookie: await signedSessionCookie(secret, token) };
 }
+
+/** The hour Better Auth's banUser is given as banExpiresIn, so that a loaded runner can't lapse the ban early. */
+export const BAN_HOUR = 3600;
+
+/**
+ * Lapses the expiring ban Better Auth's banUser stored, as if its hour had passed: moves "banExpires"
+ * (an ISO timestamp, as Better Auth writes it to D1) a second into the past. Waiting out a short ban
+ * instead made "still banned" assertions race the clock on loaded runners.
+ */
+export async function lapseBan(db, userId) {
+  const { expires } = await db.prepare('SELECT "banExpires" AS expires FROM "user" WHERE "id"=?').bind(userId).first();
+
+  if (!(Date.parse(expires) > Date.now() + 60_000)) throw Error("expected an unexpired ban from banUser, not " + expires);
+
+  await db.prepare('UPDATE "user" SET "banExpires"=? WHERE "id"=?').bind(new Date(Date.now() - 1000).toISOString(), userId).run();
+}
+
 /** Creates the bootstrap administrator (passkey + TOTP enrolled, session stepped up); returns its session. */
 export async function enrollAdmin(db, secret, { id = "admin-1", email = "admin@example.test" } = {}) {
   const now = new Date().toISOString();
@@ -179,13 +196,16 @@ export async function dpopProof(method, url) {
  * code + PKCE, public client). With `dpop`, the token request carries a DPoP proof, so Nathan
  * binds the token to that key (`cnf.jkt`).
  */
-export async function nathanUserToken(fetcher, { issuer, cookie, clientId, redirectUri, scope = "openid nathan:read", resource, dpop = false }) {
+
+export async function nathanUserToken(fetcher, { issuer, cookie, clientId, redirectUri, scope = "openid nathan:read", resource, dpop = false, prompt }) {
   const { createHash } = await import("node:crypto");
   const verifier = randomKey() + randomKey();
   const query = new URLSearchParams({
     response_type: "code", client_id: clientId, redirect_uri: redirectUri, scope, state: randomKey(),
     code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource
   });
+
+  if (prompt) query.set("prompt", prompt);
   let authorize = await fetcher.fetch(issuer + "/oauth2/authorize?" + query, { redirect: "manual", headers: { Cookie: cookie } });
   let location = authorize.headers.get("Location") ?? (authorize.status === 200 ? (await authorize.json()).url : null);
   // NATH-68: clients linked to the admin MCP resource always get prompt=consent and the consent screen.

@@ -13,6 +13,7 @@ import { ClipboardText } from "@cloudflare/kumo/components/clipboard-text";
 
 export function CopyField({ label, value, description }: { label: string; value: string; description?: ReactNode }) {
   const id = useId();
+
   return (
     <div className="nathan-studio-copy" role="group" aria-labelledby={id}>
       <span id={id} className="nathan-studio-copy-label">{label}</span>

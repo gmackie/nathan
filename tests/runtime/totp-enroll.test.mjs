@@ -143,11 +143,14 @@ test("an already signed-in administrator can verify an existing app without rota
   const session = await insertSession(database, SECRET, subject);
   const clients = () => worker.dispatchFetch(ORIGIN + "/studio/api/v1/clients", { headers: { Cookie: session.cookie } });
   assert.equal((await clients()).status, 403);
+
   const params = new URLSearchParams({ response_type: "code", client_id: "nathan-mcp", prompt: "consent",
     redirect_uri: "http://127.0.0.1:40012/callback", scope: "openid nathan:read", resource: ORIGIN + "/mcp", state: randomKey(),
     code_challenge_method: "S256", code_challenge: createHash("sha256").update(randomKey()).digest("base64url") });
+
   const hop = await worker.dispatchFetch(ORIGIN + "/api/auth/oauth2/authorize?" + params,
     { redirect: "manual", headers: { Cookie: session.cookie } });
+
   const grant = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
   const consent = async () => (await worker.dispatchFetch(grant, { headers: { Cookie: session.cookie } })).text();
   const initial = await consent();

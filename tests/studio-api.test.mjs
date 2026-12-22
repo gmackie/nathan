@@ -682,8 +682,10 @@ test("Studio machine and agent clients can start disabled without changing the d
   betterAuthLikeCreate(t);
   const audience = "https://operations.example.test/api";
   t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+
   const create = (name, kind, startDisabled) => call(t, "/tokens", { method: "POST", session: "admin",
     body: { op: "machine.create", audience, name, kind, startDisabled, confirm: "CONFIRM MACHINE CLIENT " + name } });
+
   for (const kind of ["machine", "agent"]) {
     const result = await create(kind + " jobs", kind, true);
     assert.equal(result.status, 200, JSON.stringify(result.json));
@@ -696,6 +698,7 @@ test("Studio machine and agent clients can start disabled without changing the d
       { requested_by: ADMIN.id, redirect_uri: "[]" });
     assert.doesNotMatch(JSON.stringify(t.auditRows()), new RegExp(client_secret));
   }
+
   const older = await create("Existing API behavior", "machine", undefined);
   assert.equal(older.status, 200, JSON.stringify(older.json));
   assert.notEqual(t.db.prepare('SELECT disabled FROM "oauthClient" WHERE "clientId"=?').get(older.json.data.client_id).disabled, 1);
@@ -709,8 +712,10 @@ test("a failed machine start-disabled check removes the client and withholds its
   betterAuthLikeCreate(t, { stripMetadata: true });
   const audience = "https://operations.example.test/api";
   t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+
   const result = await call(t, "/tokens", { method: "POST", session: "admin",
     body: { op: "machine.create", audience, name: "Jobs", startDisabled: true, confirm: "CONFIRM MACHINE CLIENT Jobs" } });
+
   assert.equal(result.status, 409);
   assert.doesNotMatch(JSON.stringify(result.json), /secret-client-1/);
   assert.equal(t.db.prepare('SELECT count(*) AS n FROM "oauthClient"').get().n, 0);
@@ -727,10 +732,13 @@ test("a machine registration interrupted after insert is reclaimed by its reserv
     await create(args);
     throw Error("Registration interrupted before returning credentials");
   };
+
   const audience = "https://operations.example.test/api";
   t.run("INSERT INTO nathan_token_audiences(identifier,created_by) VALUES (?,?)", audience, ADMIN.id);
+
   const result = await call(t, "/tokens", { method: "POST", session: "admin",
     body: { op: "machine.create", name: "Jobs", audience, startDisabled: true, confirm: "CONFIRM MACHINE CLIENT Jobs" } });
+
   assert.equal(result.status, 409);
   assert.equal(t.db.prepare('SELECT count(*) AS n FROM "oauthClient"').get().n, 0);
   assert.equal(t.db.prepare("SELECT count(*) AS n FROM nathan_client_registrations").get().n, 0);

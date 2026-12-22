@@ -15,9 +15,10 @@ import {
 } from "./schemas-account";
 
 /** The service's own message for a refusal it raised (never submitted values), else a generic one. */
-const refusal = (error: unknown) => error instanceof AccountRefusal
+const refusal: NonNullable<StudioRoute["refusal"]> = error => error instanceof AccountRefusal
   ? error.notFound ? studioError(404, "not_found", error.message) : rejected(error.message)
   : rejected("Account change rejected");
+
 /** Tries the logout notifications a revocation queued once, and reports how many arrived. */
 async function withLogouts<T extends { logoutNotifications: number }>(env: Parameters<typeof sendQueuedLogouts>[0], result: T, sessionId: string | null = null) {
   return { ...result, logoutDelivered: await sendQueuedLogouts(env, result.logoutNotifications, sessionId) };

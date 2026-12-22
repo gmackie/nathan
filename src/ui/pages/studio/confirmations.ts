@@ -17,8 +17,13 @@
  *   confirmations.admins.revoke(id)
  */
 export type { Confirmation } from "./confirmations/types.ts";
+
 export * from "./confirmations/people.ts";
+
 export * from "./confirmations/applications.ts";
+
 export * from "./confirmations/mcp.ts";
+
 export * from "./confirmations/sign-in.ts";
+
 export * from "./confirmations/settings.ts";

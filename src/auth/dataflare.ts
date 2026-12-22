@@ -2,12 +2,18 @@ import type { AuthEnv } from "./env";
 import { ADMIN_MCP_PATH, MCP_PATH } from "./mcp-endpoints.ts";
 
 const endpoint = "https://observe.gmac.io/otlp/v1/traces";
+
 function routeGroup(path: string) {
   if (path === "/healthz" || path === "/__nathan/healthz") return "health";
+
   if (path === MCP_PATH || path === ADMIN_MCP_PATH) return "admin-mcp";
+
   if (path === "/studio" || path.startsWith("/studio/")) return "studio";
+
   if (path === "/sign-in" || path.startsWith("/sign-in/")) return "sign-in";
+
   if (path.startsWith("/api/auth/")) return "auth";
+
   return "other";
 }
 
@@ -41,14 +47,18 @@ export async function observeNathanRequest(
   request: Request, env: AuthEnv, ctx: ExecutionContext, handle: typeof import("./worker").handleNathanRequest
 ) {
   const { NATHAN_DATAFLARE_PROJECT: project, NATHAN_DATAFLARE_SERVER_KEY: key } = env;
+
   if (!project || !key) return handle(request, env, ctx);
   const url = new URL(request.url);
+
   if (url.origin !== env.NATHAN_ISSUER) return handle(request, env, ctx);
   const started = Date.now();
   let status = 500;
+
   try {
     const response = await handle(request, env, ctx);
     status = response.status;
+
     return response;
   } finally {
     try {

@@ -8,6 +8,7 @@ export async function t3Grant({ issuer, clientId, consent, route = fetch, scopes
   const base = join(process.env.T3_SERVER_DIR, "src");
   const require = createRequire(join(base, "index.js"));
   const load = (id) => import(require.resolve(id));
+
   const [Effect, Layer, Option, Stream, Queue, NodeServices, Remote, Pool, Secrets, Settings] = await Promise.all(
     [
       "effect/Effect",
@@ -22,7 +23,9 @@ export async function t3Grant({ issuer, clientId, consent, route = fetch, scopes
       "./serverSettings.ts"
     ].map(load)
   );
+
   const records = new Map();
+
   const store = Layer.succeed(Secrets.ServerSecretStore, {
     get: (key) => Effect.sync(() => Option.fromNullishOr(records.get(key))),
     set: (key, bytes) =>
@@ -34,12 +37,15 @@ export async function t3Grant({ issuer, clientId, consent, route = fetch, scopes
         records.delete(key);
       })
   });
+
   const origin = new URL(issuer).origin,
     resource = origin + "/admin/mcp";
+
   const server = {
     name: "fixture",
     transport: { type: "http", url: resource, headers: [], auth: { type: "oauth", scopes, clientId } }
   };
+
   const auth = Layer.effect(Remote.McpRemoteAuth, Remote.make({ fetch: route, renewInBackground: false })).pipe(
     Layer.provide(store),
     Layer.provide(
@@ -54,10 +60,12 @@ export async function t3Grant({ issuer, clientId, consent, route = fetch, scopes
     ),
     Layer.provide(NodeServices.layer)
   );
+
   const services = Pool.layer.pipe(Layer.provideMerge(auth));
   const previous = globalThis.fetch;
   // The pool's HTTP transport uses global fetch. Redirect only to the isolated Worker.
   globalThis.fetch = route;
+
   try {
     await Effect.runPromise(
       Effect.scoped(
@@ -75,6 +83,7 @@ export async function t3Grant({ issuer, clientId, consent, route = fetch, scopes
           assert.equal(url.searchParams.get("resource"), resource);
           assert.equal(url.searchParams.get("code_challenge_method"), "S256");
           assert.equal(url.searchParams.get("scope"), scopes.join(" "));
+
           if (!consent) return;
           const result = yield* Effect.promise(() => consent(url.href, clientId));
           yield* remote.complete(result.searchParams);

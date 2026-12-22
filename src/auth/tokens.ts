@@ -13,11 +13,15 @@
  * Identity Studio operations here (POST /studio/api/tokens) are admin-only (checked by the caller),
  * same-origin, size-limited and audited.
  */
+import { isText, isBoolean } from "../shared/security.mjs";
 import { mayUseAdminSurface, type AuthEnv } from "./env";
 import { APIError } from "better-auth/api";
+import { APPROVAL_SCOPE, approvalScopes, GMACKO_CLIENT_ID, gmackoClientReady, mobileAudience } from "./agents/mobile-client";
 import type { SchemaClient } from "@better-auth/oauth-provider";
 import { recordAppRefreshSession } from "./app-rp-session";
 import { audit } from "./admin-service";
+import { planBatch } from "./agents/commit.ts";
+import type { JsonObject } from "./agents/json";
 import { APP_API_SCOPES, boundApp, boundUserClaim } from "./app-claims";
 import { removalStatements } from "./client-lifecycle";
 import { resolveAccess } from "./rbac";
@@ -83,12 +87,22 @@ export async function accessTokenClaims(env: AuthEnv, input: ClaimInput): Promis
   const clientKind = kindRows[0]?.principal_kind;
   const kind = principalKind({ hasUser: userId !== null, clientKind });
   const claims: Record<string, unknown> = { principal_kind: kind };
+
+  const mobile = input.client.clientId === GMACKO_CLIENT_ID || input.scopes?.includes(APPROVAL_SCOPE) ||
+    resources.some(resource => resource.endsWith("/agents/mobile") && resource === mobileAudience(env));
+
+  if (mobile && (input.client.clientId !== GMACKO_CLIENT_ID || input.grantType !== "authorization_code" ||
+      !userId || !sessionId || kind !== "user" || !approvalScopes(input.scopes) ||
+      resources.length !== 1 || resources[0] !== mobileAudience(env) || !await gmackoClientReady(env)))
+    throw tokenError("invalid_grant", "Invalid mobile approval grant");
+
   if (!userId) return claims;
 
   if (input.scopes?.some(scope => APP_API_SCOPES.includes(scope)))
     throw tokenError("invalid_scope", "Application API scopes require client credentials");
   // Opaque-token introspection invokes this hook without the grant session. UserInfo's
   // own extension receives the verified token's sid and checks the binding there.
+
   if (input.grantType) await boundUserClaim(env, input.client.clientId, userId, sessionId ?? undefined);
   const now = Date.now();
   if (userBanned(userRows[0], now)) throw tokenError("invalid_grant", "The user is banned");
@@ -98,6 +112,10 @@ export async function accessTokenClaims(env: AuthEnv, input: ClaimInput): Promis
   // A grant from an App Review code session is for its one native client, and only while that
   // review login is unrevoked, unexpired and still has the code that created the session. Authorization-code and refresh grants both stop here.
   const reviewRow = sessionRows[0];
+
+  if (mobile && (!session || reviewRow?.email_method === "review_code"))
+    throw tokenError("invalid_grant", "A live sign-in session is required for mobile approvals");
+
   if (reviewRow?.email_method === "review_code" && reviewRow.email_session_id === sessionId &&
       (reviewRow.review_client_id !== input.client.clientId || reviewRow.review_active !== 1))
     throw tokenError("invalid_grant", "This App Review sign-in is not valid for this application");
@@ -168,7 +186,7 @@ export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, provide
   const path = ctx?.path;
   if (!["/oauth2/authorize", "/oauth2/consent", "/oauth2/continue", "/oauth2/update-consent", "/oauth2/token"].includes(path)) return;
   const source = (ctx.method === "POST" ? ctx.body : ctx.query) ?? {};
-  const resources = [source.resource].flat().filter((value: unknown) => typeof value === "string");
+  const resources = [source.resource].flat().filter(isText);
   let requested = scopeList(source.scope);
   if (path === "/oauth2/update-consent") {
     const scopes = source.update?.scopes;
@@ -203,8 +221,10 @@ export async function guardAdminMcpAuthorization(env: AuthEnv, ctx: any, provide
       }
     }
   }
+
   const restrictedResource = resources.includes(adminOnlyMcpResource(env)) ||
     (!roleMcpEnabled(env) && resources.includes(legacyMcpResource(env)));
+
   if (!(requested ?? []).some(scope => ADMIN_MCP_SCOPES.includes(scope)) && !restrictedResource) return;
   throw new APIError("BAD_REQUEST", { error: "invalid_scope",
     error_description: "Nathan's admin MCP is disabled on a shared issuer with Cloudflare Access" });
@@ -260,9 +280,11 @@ export async function guardRefreshReplay(env: AuthEnv, ctx: any): Promise<void> 
     "OR EXISTS(SELECT 1 FROM nathan_client_apps b WHERE b.client_id=oauthRefreshToken.clientId AND b.kind='oidc')) LIMIT 1")
     .bind(stored).first<{ clientId: string; userId: string; sessionId: string | null; resources: string | null; scopes: string; rotationReplayExpiresAt: unknown }>();
   if (!row) return;
+
   if (await boundApp(env, row.clientId, "oidc")) {
     await boundUserClaim(env, row.clientId, row.userId, row.sessionId ?? undefined);
     // Cached replay would return the previous ID token's workspace roles and passkey state.
+
     if (row.rotationReplayExpiresAt !== null && !(storedTime(row.rotationReplayExpiresAt) < Date.now()))
       throw tokenError("invalid_grant", "Start a new sign-in for this application");
   }
@@ -402,7 +424,7 @@ async function audited<T>(env: AuthEnv, actor: string, action: string, target: s
   }
 }
 
-export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Headers, body: any, actor: string): Promise<Record<string, unknown>> {
+export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Headers, body: any, actor: string, mcpMachine = false): Promise<JsonObject> {
   const op = body?.op;
   if (!TOKEN_OPERATIONS.includes(op)) throw Error("Unknown token operation");
   const origin = new URL(env.NATHAN_ISSUER).origin;
@@ -441,12 +463,17 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
     return audited(env, actor, "token_audience_remove", identifier + " unlinked=" + links, async () => {
       // Disable rather than delete: Better Auth refuses new tokens for it; issued tokens expire within 900 s.
       await auth.api.adminUpdateOAuthResource({ headers, params: { identifier }, body: { disabled: true } });
-      // Drop every client link with it, so registering the identifier again starts with no clients.
-      const [unlinked] = await env.DB.batch([
+
+      // Drop the links so re-registering starts with no clients. Count only
+      // direct deletions because D1 metadata also includes revision triggers.
+
+      const [, unlinked] = await env.DB.batch<{ n: number }>([
         env.DB.prepare('DELETE FROM "oauthClientResource" WHERE "resourceId"=?').bind(identifier),
+        env.DB.prepare("SELECT changes() AS n"),
         env.DB.prepare("DELETE FROM nathan_token_audiences WHERE identifier=?").bind(identifier)
       ]);
-      return { identifier, removed: true, unlinkedClients: unlinked.meta?.changes ?? links };
+
+      return { identifier, removed: true, unlinkedClients: unlinked.results[0].n };
     });
   }
 
@@ -494,20 +521,28 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
 
   // machine.create: a confidential client-credentials client for one registered audience.
   const name = typeof body.name === "string" ? body.name.trim() : "";
+
   if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name)) throw Error("Invalid client name");
+
   if (body.confirm !== "CONFIRM MACHINE CLIENT " + name) throw Error("Explicit confirmation required");
   const kind = body.kind === undefined || body.kind === "machine" ? "machine" : body.kind === "agent" ? "agent" : null;
+
   if (!kind) throw Error("Invalid principal kind: machine or agent");
-  if (body.startDisabled !== undefined && typeof body.startDisabled !== "boolean") throw Error("Invalid start-disabled setting");
+
+  if (body.startDisabled !== undefined && !isBoolean(body.startDisabled)) throw Error("Invalid start-disabled setting");
   const audience = await registeredAudience(env, body.audience);
-  const registration = body.startDisabled === true ? crypto.randomUUID() : undefined;
+  const registration = mcpMachine ? "mcp-machine:" + crypto.randomUUID() : body.startDisabled === true ? crypto.randomUUID() : undefined;
   let clientId: string | undefined;
+
   try {
     return await audited(env, actor, "machine_client_create", name + " " + kind + " " + audience, async () => {
       // Better Auth fills in an empty redirect list for client credentials. Migration 0056
       // recognizes that list in the reservation and disables the client in the insert itself.
-      if (registration) await env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
-        .bind(registration, actor, "[]").run();
+      if (registration) await planBatch(env, [
+        env.DB.prepare("INSERT INTO nathan_client_registrations(registration_id,requested_by,redirect_uri) VALUES (?,?,?)")
+          .bind(registration, actor, "[]")
+      ]);
+
       const client = await auth.api.adminCreateOAuthClient({
         headers,
         body: {
@@ -517,25 +552,30 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
           client_credentials_scopes: [API_SCOPE],
           resources: [audience],
           skip_consent: false,
-          ...(registration ? { metadata: { nathan_client_registration: registration } } : {})
+          ...(registration && { metadata: { nathan_client_registration: registration } })
         }
       });
-      if (typeof client?.client_id !== "string") throw Error("Client creation failed");
-      clientId = client.client_id as string;
+
+      if (!isText(client?.client_id)) throw Error("Client creation failed");
+      clientId = client.client_id;
+
       if (registration) {
         const linked = await env.DB.prepare("UPDATE nathan_client_registrations SET client_id=? WHERE registration_id=? AND client_id IS NULL " +
           'AND EXISTS (SELECT 1 FROM "oauthClient" WHERE "clientId"=? AND "disabled"=1 AND "userId"=?) RETURNING client_id')
           .bind(clientId, registration, clientId, actor).first<{ client_id: string }>();
-        if (linked?.client_id !== clientId || typeof client.client_secret !== "string" || !client.client_secret)
+
+        if (linked?.client_id !== clientId || !isText(client.client_secret) || !client.client_secret)
           throw Error("Client credentials could not be safely delivered");
       }
+
       if (kind === "agent")
         await env.DB.batch([
           env.DB.prepare("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)").bind(clientId, actor),
           env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
             .bind(crypto.randomUUID(), actor, "client_principal_kind", clientId + " kind=agent", "succeeded")
         ]);
-      return { ...client, principalKind: kind, ...(registration ? { disabled: true } : {}),
+
+      return { ...client, principalKind: kind, ...(registration && { disabled: true }),
         tokenRequest: { grant_type: "client_credentials", scope: API_SCOPE, resource: audience },
         note: "Store the client secret now; it is not shown again." + (registration ? " Enable the client in Identity Studio after configuring it." : "") };
     });
@@ -546,10 +586,12 @@ export async function applyTokenOperation(auth: any, env: AuthEnv, headers: Head
       const createdId = clientId ?? (await env.DB.prepare('SELECT "clientId" FROM "oauthClient" WHERE "userId"=? ' +
         'AND CASE WHEN json_valid("metadata") THEN json_extract("metadata",\'$.nathan_client_registration\') END=? LIMIT 1')
         .bind(actor, registration).first<{ clientId: string }>().catch(() => null))?.clientId;
+
       if (createdId) await env.DB.batch(removalStatements(env, createdId)).catch(() =>
         env.DB.prepare('UPDATE "oauthClient" SET "disabled"=1 WHERE "clientId"=?').bind(createdId).run().catch(() => {}));
       await env.DB.prepare("DELETE FROM nathan_client_registrations WHERE registration_id=? AND client_id IS NULL").bind(registration).run().catch(() => {});
     }
+
     throw error;
   }
 }

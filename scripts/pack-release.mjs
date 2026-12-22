@@ -16,6 +16,7 @@ const out=join(root,"installer/public/release");
 const compiled=join(root,".nathan/build-auth");
 const config=JSON.parse(stripJsonc(await readFile("wrangler.auth.jsonc","utf8")));
 const version=JSON.parse(await readFile("package.json","utf8")).version;
+
 // The sealed installer asset must meet the per-module byte limit.
 const run=spawnSync("npm",["run","build:auth","--","--minify"],
   {stdio:"inherit"});
@@ -36,7 +37,9 @@ if(!modules.length)throw Error("Wrangler produced no Worker module");
 if(modules.some(m=>m.name.includes("..")||m.name.startsWith("/")))throw Error("Unsafe module path");
 const main=modules.find(m=>/^(index|worker)\.(js|mjs)$/.test(m.name))||modules.find(m=>m.name.endsWith(".js"));
 if(!main)throw Error("Could not identify Worker entrypoint");
+
 const migrations=await identityMigrationNames(join(root,"migrations"));
+
 if(modules.length+migrations.length>MAX_RELEASE_FILES)throw Error("Release exceeds "+MAX_RELEASE_FILES+" files");
 await rm(out,{recursive:true,force:true});
 await mkdir(join(out,"modules"),{recursive:true});
@@ -52,6 +55,7 @@ for(const mod of modules){
   pieces.push({type:"module",path:"modules/"+mod.name,name:mod.name,sha256:digest(bytes),size:bytes.byteLength,
     contentType:extname(mod.name)===".wasm"?"application/wasm":"application/javascript+module"});
 }
+
 for(const name of migrations){
   const bytes=await readFile(join(root,"migrations",name));
   if(bytes.byteLength>1_000_000)throw Error("Migration too large");

@@ -167,13 +167,16 @@ test("an invited owner completes setup and manages people using only an authenti
     const users = await visit("/studio/api/users?q=design");
     assert.deepEqual((await users.json()).users.map(u => u.email), ["staff@example.test"]);
     const selected = { id: "staff", email: "staff@example.test", confirm: "CONFIRM GRANT ADMIN staff@example.test" };
+
     const directoryPerson = async (q) => {
       const response = await visit("/studio/api/v1/directory/people?" + new URLSearchParams({ q }));
       assert.equal(response.status, 200);
       const { data } = await response.json();
       assert.equal(data.people.length, 1);
+
       return data.people[0];
     };
+
     const staff = await directoryPerson("design");
     assert.equal(staff.emailVerified, true);
     assert.equal(staff.administrator, false);

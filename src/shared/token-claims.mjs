@@ -135,11 +135,12 @@ export function validateAudience(value, issuerOrigin) {
   try { url = new URL(value); } catch { throw Error("Invalid audience: use an exact https URL"); }
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || value.includes("#") || value.includes("?"))
     throw Error("Invalid audience: https only, without credentials, query or fragment");
+
   if (url.href !== value && url.href !== value + "/")
     throw Error("Invalid audience: use the canonical form " + url.href);
-  // Every resource src/auth/instance.ts configures for Better Auth is Nathan's own: /mcp, /admin/mcp, /directory and
-  // /people (the published People API), plus the /api/auth endpoints.
-  if (url.origin === issuerOrigin && (["/mcp", "/admin/mcp", "/directory", "/people"].includes(url.pathname.replace(/\/$/, "")) || url.pathname.startsWith("/api/auth")))
+
+  // Reserve all built-in Better Auth resources, including tenant entitlements and mobile approvals.
+  if (url.origin === issuerOrigin && (["/mcp", "/admin/mcp", "/directory", "/people", "/entitlements", "/agents/mobile"].includes(url.pathname.replace(/\/$/, "")) || url.pathname.startsWith("/api/auth")))
     throw Error("Invalid audience: reserved by Nathan");
   return value;
 }

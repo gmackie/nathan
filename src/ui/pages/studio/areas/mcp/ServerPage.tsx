@@ -16,6 +16,7 @@ const breadcrumbs = [{ label: "Remote MCP servers", href: mcpServerHref(ALL_MCP_
 export function ServerPage({ id, tab }: { id: string; tab: string | null }) {
   const server = useLoad(() => apiGet<McpDetail>("/mcp/servers/detail", { identifier: id }), [id]);
   const refresh = () => { void server.reload(); };
+
   return server.data ? <ServerRecord detail={server.data} tab={tab} onChange={refresh} />
     : <Panel title="MCP server"><Loaded state={server}>{() => null}</Loaded>
       {server.error ? <><RefreshButton label="Retry" onClick={refresh} />
@@ -28,11 +29,14 @@ export function ServerRecord({ detail, tab, onChange }: { detail: McpDetail; tab
   const [client, setClient] = useState<ClientFilter | null>(null);
   const action = useAction();
   const busy = action.outcome.kind === "busy";
+
   const changeStatus = () => {
     const enabled = !server.enabled;
+
     return action.run(confirm => apiPost("/mcp", { op: "resource.status", identifier, enabled, confirm }),
       { confirm: enabled ? mcp.enable(identifier) : mcp.disable(identifier), message: enabled ? "Server enabled" : "Server disabled", after: onChange });
   };
+
   const remove = () => action.run(confirm => apiPost("/mcp", { op: "resource.remove", identifier, confirm }),
     { confirm: mcp.remove(identifier), message: "MCP server removed", after: () => { location.hash = mcpServerHref(ALL_MCP_SERVERS); } });
 
@@ -61,6 +65,7 @@ export function ServerRecord({ detail, tab, onChange }: { detail: McpDetail; tab
 function Overview({ detail }: { detail: McpDetail }) {
   const { server, address, application } = detail;
   const appHref = routeHref({ area: "applications", page: "protected", id: server.app });
+
   return <>
     <Section title="Application and addresses">
       {application ? <LinkButton href={appHref} variant="secondary">Open {application.id}</LinkButton> : null}

@@ -17,7 +17,8 @@
  */
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,15 +26,35 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PREFIX = "__nathan/ui";
 const assetsRoot = join(root, ".nathan/ui-assets");
-const outDir = join(assetsRoot, PREFIX);
 const islandsDir = join(root, "src/ui/islands");
 const manifestPath = join(root, "src/ui/generated/ui-manifest.json");
 const FORBIDDEN = /node_modules\/(echarts|zrender|shiki|@shikijs)\//;
 
 const sri = bytes => "sha384-" + createHash("sha384").update(bytes).digest("base64");
 const shortHash = bytes => createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+const readOrNull = path => readFile(path, "utf8").catch(error => { if (error.code === "ENOENT") return null; throw error; });
+// Wrangler's custom build runs this script for every Worker, and the checks build those Workers in
+// parallel. Build into a private stage, and replace a generated file only when its bytes change, by
+// rename, so a concurrent bundler or test never reads a partial or missing file.
 
-await rm(assetsRoot, { recursive: true, force: true });
+const publish = async (path, text) => {
+  if (await readOrNull(path) === text) return;
+
+  const temporary = path + "." + process.pid + ".tmp";
+
+  await writeFile(temporary, text);
+  await rename(temporary, path);
+};
+
+await mkdir(join(root, ".nathan"), { recursive: true });
+
+const stage = await mkdtemp(join(root, ".nathan/ui-assets-"));
+
+// A failed build leaves the published assets as they were and removes its stage.
+process.on("exit", () => rmSync(stage, { recursive: true, force: true }));
+
+const outDir = join(stage, PREFIX);
+
 await mkdir(outDir, { recursive: true });
 
 // ---- CSS -------------------------------------------------------------------------------------
@@ -72,7 +93,8 @@ const appDocument = '<!doctype html><html lang="en" data-theme="nathan" data-mod
   app.outputFiles[0].text.replace(/<\/script/gi, "<\\/script") + '</script></body></html>';
 if (Buffer.byteLength(appDocument) > 1_000_000) throw Error("MCP App exceeds the bounded resource size");
 await mkdir(dirname(manifestPath), { recursive: true });
-await writeFile(join(dirname(manifestPath), "mcp-app.json"), JSON.stringify(appDocument) + "\n");
+
+await publish(join(dirname(manifestPath), "mcp-app.json"), JSON.stringify(appDocument) + "\n");
 
 // ---- Islands ---------------------------------------------------------------------------------
 const { ISLAND_IDS } = await import(pathToFileURL(join(root, "src/ui/island-ids.ts")).href);
@@ -142,8 +164,7 @@ const manifest = {
   css: await describe(cssFile),
   islands: Object.fromEntries(Object.entries(islands).sort(([a], [b]) => a.localeCompare(b)))
 };
-await mkdir(dirname(manifestPath), { recursive: true });
-await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
 const TYPES = { css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8" };
 const bundled = {};
 for (const name of (await readdir(outDir)).sort()) {
@@ -153,11 +174,25 @@ for (const name of (await readdir(outDir)).sort()) {
   if (!Buffer.from(text, "utf8").equals(bytes)) throw Error(name + " is not valid UTF-8");
   bundled["/" + PREFIX + "/" + name] = { type: TYPES[extname(name).slice(1)], body: text };
 }
-await writeFile(join(dirname(manifestPath), "ui-assets.json"), JSON.stringify(bundled) + "\n");
 
 const sizes = [];
 for (const name of (await readdir(outDir)).sort()) {
   const bytes = await readFile(join(outDir, name));
   sizes.push(name + " " + bytes.length + " B (" + gzipSync(bytes).length + " B gz)");
 }
+
+// ui-assets.json holds every asset's bytes, so an unchanged file means an unchanged asset tree.
+const assetsPath = join(dirname(manifestPath), "ui-assets.json");
+const assetsText = JSON.stringify(bundled) + "\n";
+const published = await readdir(join(assetsRoot, PREFIX)).catch(error => { if (error.code === "ENOENT") return []; throw error; });
+
+if (await readOrNull(assetsPath) === assetsText && published.length > 0) await rm(stage, { recursive: true, force: true });
+else {
+  await rm(assetsRoot, { recursive: true, force: true });
+  await rename(stage, assetsRoot);
+}
+
+await publish(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+await publish(assetsPath, assetsText);
 console.log("Nathan UI assets in " + relative(root, assetsRoot) + ":\n  " + sizes.join("\n  "));

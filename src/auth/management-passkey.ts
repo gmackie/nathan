@@ -50,6 +50,7 @@ export async function storeManagementPasskey(env: AuthEnv, sessionId: string, cr
 // A late response cannot outlive cancellation or enroll a second first factor.
 async function storeFleetPasskey(env: AuthEnv, sessionId: string, credential: VerifiedPasskey, digest: string): Promise<Passkey> {
   const id = crypto.randomUUID();
+
   const [,recorded] = await env.DB.batch([
     env.DB.prepare(`
       INSERT INTO passkey(id,userId,name,publicKey,credentialID,counter,deviceType,backedUp,transports,createdAt,aaguid)
@@ -68,7 +69,9 @@ async function storeFleetPasskey(env: AuthEnv, sessionId: string, credential: Ve
     env.DB.prepare(`INSERT INTO nathan_security_audit(id,actor,action,target,outcome)
       SELECT ?,?,'fleet_owner_passkey',?,'succeeded' WHERE changes()=1`).bind(crypto.randomUUID(),credential.userId,id)
   ]);
+
   if (recorded.meta.changes !== 1) throw enrollmentChanged();
+
   return { ...credential, id };
 }
 
@@ -79,18 +82,22 @@ export function managementPasskeyEndpoint(env: AuthEnv, provider: VerifyRegistra
     const current = await getSessionFromCtx(ctx);
     if (!current) throw enrollmentChanged();
     const fleet = !env[managementEmail] && env.NATHAN_FLEET_OWNER_SETUP === "true";
+
     const grant = fleet ? await env.DB.prepare(
       "SELECT code_digest FROM nathan_enrollment_codes WHERE user_id=? AND issued_by='fleet-owner'")
       .bind(current.user.id).first<{ code_digest: string }>() : null;
     const guard = <A extends DBTransactionAdapter>(base: A): A => ({
       ...base,
+      // SAFETY: Other models delegate unchanged. Passkey storage returns the pinned adapter record after checking ownership.
       create: (async input => {
         if (input.model !== "passkey") return base.create(input);
         // The pinned passkey verifier constructs this record from attestation.
         const credential = input.data as unknown as VerifiedPasskey;
         if (credential.userId !== current.user.id) throw enrollmentChanged();
+
         if (fleet) {
           if (grant) return storeFleetPasskey(env, current.session.id, credential, grant.code_digest);
+
           return base.create(input);
         }
         return storeManagementPasskey(env, current.session.id, credential);

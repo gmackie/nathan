@@ -25,6 +25,7 @@ export function ApplicationIndex({ single = false, access = false }: { single?: 
   useEffect(() => {
     if (single && only && !query && !adding && offset === 0) location.replace(applicationHref(only));
   }, [single, only, query, adding, offset]);
+
   return <Panel title={access ? "Roles and access" : "Applications"}>
     <ResourceList label="Applications" rows={list.data?.applications} error={list.error} rowKey={row => row.id}
       rowHref={row => applicationHref(row.id, access ? "access" : undefined)} query={query}
@@ -50,10 +51,11 @@ export function ApplicationIndex({ single = false, access = false }: { single?: 
 const FIRST_TAB = { "sign-in": "OIDC client", access: "Access policy", api: "API audience or machine client", mcp: "MCP server", saml: "SAML application" } as const;
 
 function AddApplication({ close }: { close: (app?: string, tab?: string) => void }) {
-  const f = useFields({ id: "", hostname: "", tab: "sign-in" as keyof typeof FIRST_TAB });
+  const f = useFields<{ id: string; hostname: string; tab: keyof typeof FIRST_TAB }>({ id: "", hostname: "", tab: "sign-in" });
   const [saved, setSaved] = useState<string>();
   const { id, hostname, tab } = f.values;
   const valid = /^[a-z][a-z0-9-]{0,62}$/.test(id.trim()) && /^[a-z0-9.-]+$/.test(hostname.trim());
+
   return <Wizard open title="Add application" submitLabel="Save application policy" resultTitle="Application policy saved" doneLabel="Set up integration"
     onClose={done => close(done ? saved : undefined, tab)} steps={[
       { id: "policy", title: "Application policy", valid, render: () => <>
@@ -67,6 +69,7 @@ function AddApplication({ close }: { close: (app?: string, tab?: string) => void
     ]} onSubmit={async () => {
       const result = await apiPost<{ id: string }>("/apps", { id: id.trim(), hostname: hostname.trim() });
       setSaved(result.id);
+
       return result;
     }} result={result => <>
       <CopyField label="Application ID" value={result.id} />
@@ -80,6 +83,7 @@ export function AppRecord({ id, tab, issuerOrigin }: { id: string; tab: string |
   const after = () => { void detail.reload(); };
   const data = detail.data;
   const app = data?.application;
+
   const tabs: RecordTab[] = data ? [
     { id: "sign-in", label: "Sign-in", render: () => <>
       <AppSettings key={`${data.application.name}/${data.application.hostname}`} app={data.application} after={after} />
@@ -99,6 +103,7 @@ export function AppRecord({ id, tab, issuerOrigin }: { id: string; tab: string |
     { id: "branding", label: "Branding", render: () => <AppBranding data={data} /> },
     { id: "activity", label: "Activity", render: () => <RecordActivity id={id} /> }
   ] : [];
+
   return <RecordPage route={{ area: "applications", page: "protected", id }} tab={tab} title={app ? displayName(app) : id} description={app?.hostname}
     status={app ? enabledStatus(app.enabled) : undefined} tabs={tabs} breadcrumbs={[{ label: "Applications", href: applicationHref(ALL_APPLICATIONS) }]}
     actions={app ? <RowMenu label={`Actions for ${displayName(app)}`} actions={[
@@ -116,6 +121,7 @@ function AppSettings({ app, after }: { app: Application; after: () => void }) {
   const f = useFields({ name: app.name ?? "", hostname: app.hostname });
   const name = f.values.name.trim();
   const hostname = f.values.hostname.trim();
+
   return <Section title="Application settings">
     <CopyField label="Application ID" value={app.id} />
     <Form onSubmit={() => void action.run(() => apiPost("/applications/name", { id: app.id, name: name || null }), { message: "Display name saved", after })}>
@@ -132,6 +138,7 @@ function AppSettings({ app, after }: { app: Application; after: () => void }) {
 
 function AppBranding({ data }: { data: ApplicationDetail }) {
   const clients = data.clients.filter(c => c.interactive && !c.adminMcp);
+
   return <Section title="Hosted sign-in branding">
     <Prose>Choose the OAuth client whose hosted sign-in and consent you want to customize.</Prose>
     {clients.length ? <ResourceList label="Clients with hosted sign-in" rows={clients} rowKey={row => row.id} rowHref={row => clientHref(row.id, "branding")}

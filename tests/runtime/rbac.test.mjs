@@ -175,6 +175,7 @@ test("a granted user reaches the upstream with a verified principal; inbound X-N
   assert.equal(body.email, "u-editor@example.test");
   assert.deepEqual(body.roles, ["editor"]);
   assert.deepEqual(body.permissions, ["invoices:read", "invoices:write"]);
+  assert.deepEqual(body.groups, [], "a direct grant names no group");
   assert.equal(body.canWrite, true);
   assert.equal(body.forwarded["x-nathan-subject"], "u-editor", "the gateway overwrote the inbound subject");
   assert.equal(body.forwarded["x-nathan-email"], "u-editor@example.test");
@@ -193,6 +194,8 @@ test("a group grant gives the group's role; require() answers 403 for a missing 
   const cookie = await login("u-member");
   const body = await (await viaGateway(cookie)).json();
   assert.deepEqual(body.roles, ["viewer"]);
+  assert.deepEqual(body.groups, ["finance"], "the principal names the group whose grant applies");
+  assert.equal(body.agent, null);
   const denied = await viaGateway(cookie, "/invoices/write");
   assert.equal(denied.status, 403);
   assert.deepEqual(await denied.json(), { error: "forbidden", permission: "invoices:write" });

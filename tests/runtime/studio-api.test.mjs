@@ -46,13 +46,22 @@ test("v1 refuses anonymous, non-admin and unstepped sessions with stable codes",
   assert.equal((await write.json()).error.code, "cross_origin");
 });
 
+// Miniflare requires each dispatchFetch body to be consumed immediately: an unread body can be
+// lost once its pooled connection is reused or idles out, and later reads fail with
+// "Body is unusable". Read each response before sending the next request.
+const read = async (path, cookie) => {
+  const response = await get(path, cookie);
+
+  return { status: response.status, body: await response.json() };
+};
+
 test("v1 reads return the legacy payloads inside the ok envelope", async () => {
   for (const path of ["/users", "/admins", "/security-policy", "/status", "/apps", "/clients"]) {
-    const legacy = await get("/studio/api" + path, admin.cookie);
-    const v1 = await get("/studio/api/v1" + path, admin.cookie);
+    const legacy = await read("/studio/api" + path, admin.cookie);
+    const v1 = await read("/studio/api/v1" + path, admin.cookie);
     assert.equal(legacy.status, 200, path);
     assert.equal(v1.status, 200, path);
-    assert.deepEqual(await v1.json(), { ok: true, data: await legacy.json() }, path);
+    assert.deepEqual(v1.body, { ok: true, data: legacy.body }, path);
   }
 });
 

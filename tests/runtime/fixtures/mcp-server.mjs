@@ -12,6 +12,7 @@
  * `X-Test-Sse: 1` makes the transport answer with an event stream instead of JSON. `/__test/calls`
  * (outside mcp.handle) reports how often the application's handler and each tool ran.
  */
+import { isText } from "../../../src/shared/security.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { nathanMcp } from "../../../src/sdk/mcp.mjs";
@@ -28,9 +29,12 @@ export default {
       cacheSeconds: Number(env.MCP_CACHE_SECONDS ?? "30")
     });
     const url = new URL(request.url);
+
     if (url.pathname === "/__test/calls") {
       const snapshot = { handled: calls.handled, executed: [...calls.executed] };
+
       if (url.searchParams.has("reset")) { calls.handled = 0; calls.executed.length = 0; }
+
       return Response.json(snapshot);
     }
     if (url.pathname === "/whoami") {
@@ -40,19 +44,28 @@ export default {
     if (url.pathname === "/notes/write") {
       return mcp.handle(request, user => user.require("notes:write") ?? new Response("written"));
     }
+
     if (url.pathname !== "/mcp" && !mcp.isMetadataRequest(request)) return new Response("not found", { status: 404 });
     const open = env.MCP_APP_CHECKS === "off";
+
     return mcp.handle(request, async user => {
       calls.handled++;
       const server = new McpServer({ name: "notes", version: "1.0.0" });
+
       const tool = (name, description, result) => server.registerTool(name, { description }, async () => {
         calls.executed.push(name);
-        return { content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result) }] };
+
+        return { content: [{ type: "text", text: isText(result) ? result : JSON.stringify(result) }] };
       });
+
       tool("whoami", "Who the token speaks for", { sub: user.sub, scopes: user.scopes });
+
       if (open || user.can("notes:read")) tool("notes_list", "List notes", NOTES);
+
       if (open || user.can("notes:write")) tool("notes_write", "Write a note", "written");
+
       if (open || user.can("notes:export")) tool("notes_export", "Export every note", NOTES);
+
       // Served by the careless application only, and never added to Nathan's catalog by the tests.
       if (open) tool("notes_purge", "Delete every note", "purged");
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: request.headers.get("X-Test-Sse") !== "1" });

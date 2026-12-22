@@ -13,6 +13,8 @@
  *
  * The existing GET /apps, POST /apps and POST /apps/status (./clients.ts) are unchanged.
  */
+import { isText } from "../../shared/security.mjs";
+import { queryBatch } from "../query-batch.ts";
 import type { AuthEnv } from "../env";
 import { searchApplications, setApplicationName, ApplicationRefusal } from "../admin-service";
 import { ClientRefusal, UnknownClient, searchClients, linkClientApplication, unlinkClientApplication } from "../client-lifecycle";
@@ -21,12 +23,22 @@ import { studioError } from "./http";
 import { applicationListQuery, applicationQuery, applicationNameInput, clientApplicationInput } from "./schemas-applications";
 
 export const APPLICATION_CHANGE_REFUSAL = "Application change rejected";
-const number = (value: unknown) => typeof value === "string" ? Number(value) : undefined;
-const rows = (result: D1Result | undefined) => (result?.results ?? []) as any[];
+const number = (value?: string) => isText(value) ? Number(value) : undefined;
+
+type ApplicationRows = [
+  { id: string; hostname: string; enabled: number; accessMode: string; name: string | null; createdAt: number; updatedAt: number },
+  { permissions: number; roles: number; userGrants: number; groupGrants: number },
+  { key: string; description: string; permissions: number; grants: number },
+  { identifier: string; accessTokenTtl: number | null; disabled: number },
+  { identifier: string; id: string; name: string; application: string | null },
+  { identifier: string; name: string; enabled: number; connections: number; clients: number },
+  { id: string; name: string; entityId: string; enabled: number; nameIdFormat: string; requirePasskey: number; updatedAt: number },
+  { n: number }
+];
 
 /** One application and everything that carries its id, or is explicitly linked to it. */
 export async function applicationDetail(env: AuthEnv, id: string) {
-  const [apps, access, roles, audiences, audienceClients, mcpServers, saml, unlinked] = await env.DB.batch([
+  const [apps, access, roles, audiences, audienceClients, mcpServers, saml, unlinked] = await queryBatch<ApplicationRows>(env.DB, [
     env.DB.prepare("SELECT id, display_name AS name, hostname, enabled, access_mode AS accessMode, created_at AS createdAt, updated_at AS updatedAt " +
       "FROM nathan_applications WHERE id=?1").bind(id),
     env.DB.prepare("SELECT (SELECT count(*) FROM nathan_rbac_permissions WHERE app_id=?1) AS permissions, " +
@@ -54,27 +66,30 @@ export async function applicationDetail(env: AuthEnv, id: string) {
       "updated_at AS updatedAt FROM nathan_saml_service_providers WHERE app_id=?1 ORDER BY id LIMIT 100").bind(id),
     env.DB.prepare('SELECT count(*) AS n FROM "oauthClient" c WHERE NOT EXISTS(SELECT 1 FROM nathan_application_clients x WHERE x.client_id=c."clientId")')
   ]);
-  const app = rows(apps)[0];
+
+  const app = apps.results[0];
+
   if (!app) throw new ApplicationRefusal("Unknown application");
-  const summary = rows(access)[0] ?? {};
-  const links = rows(audienceClients);
+  const summary = access.results[0] ?? {};
+  const links = audienceClients.results;
   // The application's clients are exactly its linked ones (CLIENT_PAGE_MAX at a time; `page` says if there are more).
   const linked = await searchClients(env, { app: id, limit: 100 });
+
   return {
     application: { ...app, enabled: app.enabled === 1 },
     clients: linked.clients, clientsPage: linked.page,
     access: {
       mode: app.accessMode, permissions: summary.permissions ?? 0, roles: summary.roles ?? 0,
-      grants: { users: summary.userGrants ?? 0, groups: summary.groupGrants ?? 0 }, roleList: rows(roles)
+      grants: { users: summary.userGrants ?? 0, groups: summary.groupGrants ?? 0 }, roleList: roles.results
     },
-    audiences: rows(audiences).map(a => ({
+    audiences: audiences.results.map(a => ({
       identifier: a.identifier, accessTokenTtl: a.accessTokenTtl ?? null, disabled: a.disabled === 1,
       clients: links.filter(l => l.identifier === a.identifier).map(({ id: clientId, name, application }) => ({ id: clientId, name, application: application ?? null }))
     })),
-    mcpServers: rows(mcpServers).map(m => ({ ...m, enabled: m.enabled === 1 })),
-    samlServiceProviders: rows(saml).map(sp => ({ ...sp, enabled: sp.enabled === 1, requirePasskey: sp.requirePasskey === 1 })),
+    mcpServers: mcpServers.results.map(m => ({ ...m, enabled: m.enabled === 1 })),
+    samlServiceProviders: saml.results.map(sp => ({ ...sp, enabled: sp.enabled === 1, requirePasskey: sp.requirePasskey === 1 })),
     // Clients on no application's page. They are listed by GET /clients?link=unlinked.
-    unlinkedClients: Number(rows(unlinked)[0]?.n ?? 0)
+    unlinkedClients: Number(unlinked.results[0]?.n ?? 0)
   };
 }
 
@@ -84,14 +99,16 @@ async function applicationList(env: AuthEnv, query: { q?: string; offset?: strin
     searchApplications(env, { q: query.q, offset: number(query.offset), limit: number(query.limit) }),
     env.DB.prepare('SELECT count(*) AS n FROM "oauthClient" c WHERE NOT EXISTS(SELECT 1 FROM nathan_application_clients x WHERE x.client_id=c."clientId")').first<{ n: number }>()
   ]);
+
   return { ...list, unlinkedClients: unlinked?.n ?? 0 };
 }
 
-const notFound = (error: unknown) => error instanceof ApplicationRefusal
+const notFound: NonNullable<StudioRoute["refusal"]> = error => error instanceof ApplicationRefusal
   ? studioError(404, "not_found", "Unknown application")
   : studioError(503, "unavailable", "Applications are unavailable");
+
 /** Refusals keep their own safe message; anything else gets the generic one. */
-const refusal = (error: unknown) =>
+const refusal: NonNullable<StudioRoute["refusal"]> = error =>
   error instanceof UnknownClient ? studioError(404, "not_found", "Unknown client")
     : error instanceof ClientRefusal || error instanceof ApplicationRefusal ? studioError(409, "operation_rejected", error.message)
       : studioError(409, "operation_rejected", APPLICATION_CHANGE_REFUSAL);

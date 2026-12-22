@@ -16,25 +16,30 @@ import { visiblePages, type AreaIcon, type StudioArea, type StudioContext } from
 import { routeHref } from "./routing.ts";
 
 export interface PaletteItem { id: string; title: string; trail: string[]; href: string; words: string; icon?: AreaIcon }
+
 interface PaletteGroup { id: string; label: string; items: PaletteItem[] }
 
 /** Every page and pinned record this instance shows, as palette destinations. */
 export function pageItems(areas: readonly StudioArea[], flags: Pick<StudioContext, "fleet" | "fleetChild">): PaletteItem[] {
   const items: PaletteItem[] = [];
+
   for (const area of areas) for (const page of visiblePages(area, flags)) {
     const single = area.pages.length === 1 && page.label === area.label;
     items.push({ id: "page:" + area.id + "/" + page.id, title: page.label, trail: single ? [] : [area.label],
       href: routeHref({ area: area.id, page: page.id }), words: [area.label, page.label, page.keywords ?? ""].join(" ").toLowerCase(), icon: page.icon ?? area.icon });
+
     for (const pin of page.pinned ?? [])
       items.push({ id: "page:" + area.id + "/" + page.id + "/" + pin.id, title: pin.label, trail: [area.label],
         href: routeHref({ area: area.id, page: page.id, id: pin.id }), words: [area.label, pin.label, pin.keywords ?? ""].join(" ").toLowerCase(), icon: pin.icon ?? area.icon });
   }
+
   return items;
 }
 
 /** Every word of the query appears in the item. */
 export function matchesQuery(words: string, query: string): boolean {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+
   return terms.every(term => words.includes(term));
 }
 
@@ -43,23 +48,32 @@ interface Finder { key: string; label: string; remote: boolean; load: (query: st
 /** The record finders the areas declare (`find` on a page), in sidebar order. */
 export function recordFinders(areas: readonly StudioArea[], flags: Pick<StudioContext, "fleet" | "fleetChild">): Finder[] {
   const finders: Finder[] = [];
+
   for (const area of areas) for (const page of visiblePages(area, flags)) {
     const find = page.find;
+
     if (!find) continue;
     const key = area.id + "/" + page.id;
     finders.push({ key, label: find.label, remote: Boolean(find.remote), load: async query => (await find.load(query)).map(r => ({
       id: key + ":" + r.id, title: r.title, trail: [find.label], href: r.href, words: [r.title, r.detail ?? "", r.id].join(" ").toLowerCase() })) });
   }
+
   return finders;
 }
 
 /** Runs finders together. One that fails is left out and reported, so the rest still answer. */
 async function run(finders: readonly Finder[], query: string): Promise<{ groups: PaletteGroup[]; failed: string[] }> {
   const failed: string[] = [];
+
   const groups = await Promise.all(finders.map(async finder => {
     try { return { id: finder.key, label: finder.label, items: await finder.load(query) }; }
-    catch { failed.push(finder.label); return { id: finder.key, label: finder.label, items: [] }; }
+    catch {
+      failed.push(finder.label);
+
+      return { id: finder.key, label: finder.label, items: [] };
+    }
   }));
+
   return { groups, failed };
 }
 
@@ -76,11 +90,17 @@ export function CommandPalette({ open, onClose, areas, flags }: {
 
   // Short lists: read once per opening.
   useEffect(() => {
-    if (!open) { setQuery(""); setCatalog([]); setFound([]); setFailed({ lists: [], searches: [] }); return; }
+    if (!open) {
+      setQuery(""); setCatalog([]); setFound([]); setFailed({ lists: [], searches: [] });
+
+      return;
+    }
+
     let current = true;
     void run(finders.filter(f => !f.remote), "").then(result => {
       if (current) { setCatalog(result.groups); setFailed(f => ({ ...f, lists: result.failed })); }
     });
+
     return () => { current = false; };
   }, [open, finders]);
 
@@ -89,9 +109,16 @@ export function CommandPalette({ open, onClose, areas, flags }: {
   useEffect(() => {
     setFound([]);
     setFailed(f => f.searches.length ? { ...f, searches: [] } : f);
-    if (!open || q.length < 2) { setBusy(false); return; }
+
+    if (!open || q.length < 2) {
+      setBusy(false);
+
+      return;
+    }
+
     let current = true;
     setBusy(true);
+
     const timer = setTimeout(() => {
       void run(finders.filter(f => f.remote), q).then(result => {
         if (!current) return;
@@ -100,6 +127,7 @@ export function CommandPalette({ open, onClose, areas, flags }: {
         setBusy(false);
       });
     }, 200);
+
     return () => { current = false; clearTimeout(timer); };
   }, [q, open, finders]);
   const unavailable = [...failed.searches, ...failed.lists];
@@ -107,10 +135,13 @@ export function CommandPalette({ open, onClose, areas, flags }: {
   const groups = useMemo(() => {
     const match = (items: PaletteItem[], limit: number) => (q ? items.filter(i => matchesQuery(i.words, q)) : items).slice(0, limit);
     const out: PaletteGroup[] = [{ id: "pages", label: q ? "Pages" : "Go to", items: match(pages, q ? 8 : 40) }];
+
     if (q) {
       out.push(...found);
+
       for (const group of catalog) out.push({ ...group, items: match(group.items, 6) });
     }
+
     return out.filter(g => g.items.length);
   }, [pages, catalog, found, q]);
 

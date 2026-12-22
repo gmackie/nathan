@@ -75,6 +75,7 @@ function outcomeText(result: any, fallback: string): string {
 // ---- Workspace ----------------------------------------------------------------------------------
 
 type Filter = "all" | "frozen" | "attestation" | "owner" | "orphaned";
+
 type GroupActivity = {
   selected: boolean;
   select: (selected: boolean) => void;
@@ -90,6 +91,7 @@ export function GroupWorkspace({ client, below, initialSelected = null, onSelect
   useEffect(() => { setSelected(initialSelected); }, [initialSelected]);
   const list = useLoad(() => client.list(), []);
   const open = (id: string) => { setSelected(id); onSelect?.(id); window.scrollTo?.(0, 0); };
+
   if (selected) return <GroupDetail key={selected} client={client} id={selected} activity={activity}
     onBack={() => { setSelected(null); onSelect?.(null); void list.reload(); }} />;
   return (
@@ -188,9 +190,16 @@ function GroupDetail({ client, id, onBack, activity }: { client: GroupClient; id
   const detail = useLoad(() => client.detail(id, page), [id, page.offset, page.search]);
   const [localTab, setLocalTab] = useState<Tab>(() => typeof window !== "undefined" && approvalIdFromSearch(window.location.search, id) ? "approvals" : "rule");
   const tab = activity?.selected ? "activity" : localTab;
+
   const setTab = (value: Tab | "activity") => {
-    if (value === "activity") { activity?.select(true); return; }
+    if (value === "activity") {
+      activity?.select(true);
+
+      return;
+    }
+
     setLocalTab(value);
+
     if (activity?.selected) activity.select(false);
   };
   const action = useAction();
@@ -204,11 +213,13 @@ function GroupDetail({ client, id, onBack, activity }: { client: GroupClient; id
       return undefined;
     }, { confirm, message: () => text, after: after ?? reload });
   };
+
   return (
     <>
       <Row><Button variant="secondary" size="sm" onClick={onBack}>All groups</Button></Row>
       <Loaded state={detail}>{(d: any) => {
         const g = d.group;
+
         const tabs: { value: Tab | "activity"; label: string }[] = [
           { value: "rule", label: g.kind === "static" ? "Membership" : "Rule" },
           { value: "members", label: "Members (" + d.members.total + ")" },
@@ -218,6 +229,7 @@ function GroupDetail({ client, id, onBack, activity }: { client: GroupClient; id
           { value: "attestation", label: "Attestation" },
           { value: "settings", label: "Settings and access" }
         ];
+
         if (activity) tabs.push({ value: "activity", label: "Activity" });
         return (
           <div className="nathan-stack">
@@ -241,7 +253,11 @@ function GroupDetail({ client, id, onBack, activity }: { client: GroupClient; id
               No one has this generator value any more, so the group is empty. It is kept because it may carry grants; an administrator decides whether to delete it.
             </Notice> : null}
             {action.view}
-            <Tabs tabs={tabs} value={tab} onValueChange={v => setTab(v as Tab | "activity")} />
+            <Tabs tabs={tabs} value={tab} onValueChange={v => {
+              const next = tabs.find(item => item.value === v);
+
+              if (next) setTab(next.value);
+            }} />
             {tab === "rule" ? <RuleTab client={client} d={d} act={act} /> : null}
             {tab === "members" ? <MembersTab d={d} act={act} page={page} setPage={setPage} /> : null}
             {tab === "overrides" ? <OverridesTab d={d} act={act} /> : null}

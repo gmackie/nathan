@@ -10,6 +10,7 @@ const random = () => randomBytes(32).toString("base64url");
 const hash = (value, format) => createHash("sha256").update(value).digest(format);
 const scopes = ["nathan:read", "nathan:admin"];
 const clientId = "nathan-mcp";
+
 const requireMatch = (value) => {
   if (!value) throw Error("OAuth validation failed");
 };
@@ -18,15 +19,19 @@ export async function discoverAdmin(issuer, fetchImpl = fetch) {
   const origin = new URL(issuer).origin;
   requireMatch(issuer === origin + "/api/auth" && origin.startsWith("https://"));
   const resource = origin + "/admin/mcp";
+
   const get = async (url) => {
     const response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(10000) });
     requireMatch(response.ok);
+
     return response.json();
   };
+
   const [metadata, server] = await Promise.all([
     get(origin + "/.well-known/oauth-protected-resource/admin/mcp"),
     get(origin + "/.well-known/oauth-authorization-server/api/auth")
   ]);
+
   requireMatch(
     metadata.resource === resource &&
       metadata.authorization_servers?.length === 1 &&
@@ -39,11 +44,13 @@ export async function discoverAdmin(issuer, fetchImpl = fetch) {
       server.authorization_response_iss_parameter_supported === true &&
       server.jwks_uri === issuer + "/jwks"
   );
+
   return { issuer, origin, resource, scopes, jwks: server.jwks_uri };
 }
 
 function openLocal(url) {
   const child = spawn(process.platform === "darwin" ? "open" : "xdg-open", [url], { stdio: "ignore" });
+
   return once(child, "exit").then(([code]) => requireMatch(code === 0));
 }
 
@@ -58,10 +65,12 @@ async function loopback(open) {
   const base = "http://127.0.0.1:" + server.address().port;
   const path = "/" + random();
   let used = false;
+
   const close = () => {
     server.close();
     server.closeAllConnections();
   };
+
   return {
     base,
     close,
@@ -71,10 +80,13 @@ async function loopback(open) {
           if (!used && req.url === path) {
             used = true;
             res.writeHead(entry.html ? 200 : 302, { ...headers, ...entry.headers });
+
             if (!callback) res.once("finish", () => server.close());
             res.end(entry.html);
+
             return;
           }
+
           if (
             used &&
             callback &&
@@ -83,9 +95,11 @@ async function loopback(open) {
           ) {
             res.writeHead(200, { ...headers, "Content-Type": "text/plain" });
             res.end("Return to your MCP client to check the result.");
+
             return;
           }
         }
+
         res.writeHead(404, headers);
         res.end();
       });
@@ -101,6 +115,7 @@ export async function openApproval(issuer, approvalUrl, open = openLocal, signal
   const timer = setTimeout(listener.close, 60000);
   timer.unref();
   signal?.addEventListener("abort", listener.close, { once: true });
+
   try {
     signal?.throwIfAborted();
     await listener.start({ headers: { Location: approvalUrl } });
@@ -113,10 +128,13 @@ export async function openApproval(issuer, approvalUrl, open = openLocal, signal
 export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fetch, signal } = {}) {
   const { origin, resource, jwks } = await discoverAdmin(issuer, fetchImpl);
   const listener = await loopback(open);
+
   const verifier = random(),
     state = random(),
     challenge = hash(verifier, "base64url");
+
   const redirect = listener.base + "/callback";
+
   const query = new URLSearchParams({
     response_type: "code",
     client_id: clientId,
@@ -128,10 +146,13 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
     code_challenge_method: "S256",
     prompt: "consent"
   });
+
   const deadline = AbortSignal.timeout(300000);
   const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
+
   try {
     let entry = { headers: { Location: issuer + "/oauth2/authorize?" + query } };
+
     if (arm) {
       const proof = random();
       await arm(hash(["fleet-owner-v1", proof, challenge, state, redirect].join("|"), "hex"));
@@ -158,17 +179,21 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
           '">document.forms[0].submit()</script>'
       };
     }
+
     stop.throwIfAborted();
     const callback = Promise.withResolvers();
     let received = false;
     const abort = () => callback.reject(Error("Authorization stopped"));
     stop.addEventListener("abort", abort, { once: true });
+
     const launch = listener.start(entry, (params) => {
       if (received || params.getAll("state").length !== 1 || params.get("state") !== state) return false;
       received = true;
       callback.resolve(params);
+
       return true;
     });
+
     const [params] = await Promise.all([callback.promise, launch]);
     stop.removeEventListener("abort", abort);
     requireMatch(
@@ -178,6 +203,7 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
         params.getAll("code").length === 1 &&
         params.get("code")
     );
+
     const token = await fetchImpl(issuer + "/oauth2/token", {
       method: "POST",
       redirect: "error",
@@ -192,16 +218,19 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
         resource
       }).toString()
     });
+
     requireMatch(token.ok);
     const { access_token } = await token.json();
     const keys = await fetchImpl(jwks, { redirect: "error", signal: stop });
     requireMatch(keys.ok);
+
     const { payload } = await jwtVerify(access_token, createLocalJWKSet(await keys.json()), {
       issuer,
       audience: resource,
       algorithms: ["RS256", "ES256", "EdDSA"],
       requiredClaims: ["sub", "sid", "exp"]
     });
+
     requireMatch(
       payload.aud === resource &&
         payload.client_id === clientId &&
@@ -210,6 +239,7 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
     );
     stop.throwIfAborted();
     const client = new Client({ name: "nathan-fleet", version: "1" });
+
     try {
       await client.connect(
         new StreamableHTTPClientTransport(new URL(resource), {
@@ -223,16 +253,20 @@ export async function authorize(issuer, { arm, open = openLocal, fetchImpl = fet
         advertised.find((tool) => tool.name === "nathan_client_register")?.inputSchema.properties
           ?.requirePasskeyApproval?.type === "boolean"
       );
+
       const call = async (name, args = {}) => {
         signal?.throwIfAborted();
         requireMatch(tools.includes(name) && payload.exp > Date.now() / 1000);
         const response = await client.callTool({ name, arguments: args });
         requireMatch(!response.isError);
+
         return JSON.parse(response.content[0].text);
       };
+
       const status = await call("nathan_status");
       requireMatch(status.issuer === issuer && status.resource === resource);
       stop.throwIfAborted();
+
       return { call, tools, expires: payload.exp, subject: payload.sub, close: () => client.close() };
     } catch (error) {
       await client.close();

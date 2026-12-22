@@ -1,7 +1,8 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { SignJWT, UnsecuredJWT, exportJWK, generateKeyPair } from "jose";
-import { signPrincipal, verifyPrincipal, principalKey, PRINCIPAL_HEADER, MAX_PRINCIPAL_LIFETIME } from "../src/shared/principal.mjs";
+import { signPrincipal, verifyPrincipal, principalKey, PRINCIPAL_HEADER, MAX_PRINCIPAL_LIFETIME, AGENT_PRINCIPAL_TYPE, PRINCIPAL_TYPE } from "../src/shared/principal.mjs";
+import { decodeProtectedHeader } from "jose";
 import { nathan } from "../src/sdk/nathan.mjs";
 import { evaluateAccess } from "../src/shared/policy.mjs";
 
@@ -207,4 +208,83 @@ test("the SDK gives the same answers for one decision on the gateway and bearer 
     const viaToken = questions(await nathan(request({ Authorization: "Bearer " + await accessToken("u1") }), env({ NATHAN: binding(() => decision) })));
     assert.deepEqual(viaToken, viaGateway, name);
   }
+});
+
+test("groups and the agent claims round-trip; old principals verify with no groups", async () => {
+  const plain = await verify(await sign());
+  assert.deepEqual([...plain.groups], []);
+  assert.equal(plain.act, undefined);
+  assert.equal(plain.client_id, undefined);
+  const agent = await verify(await sign({ groups: ["design", "eng"], act: { sub: "client:nmcp_x1" }, client_id: "nmcp_x1", scope: "commons:read" }));
+  assert.deepEqual([...agent.groups], ["design", "eng"]);
+  assert.deepEqual({ ...agent.act }, { sub: "client:nmcp_x1" });
+  assert.equal(agent.client_id, "nmcp_x1");
+  assert.equal(agent.scope, "commons:read");
+  assert.ok(Object.isFrozen(agent.groups) && Object.isFrozen(agent.act));
+  // A principal signed before the groups claim existed still verifies.
+
+  const legacy = await new SignJWT({ email: claims.email, app: claims.app, roles: claims.roles, permissions: claims.permissions })
+    .setProtectedHeader({ alg: "HS256", typ: "nathan-principal+jwt" }).setIssuer(GATEWAY).setAudience("billing").setSubject("u1")
+    .setIssuedAt().setExpirationTime("30s").sign(rawKey());
+
+  assert.deepEqual([...(await verify(legacy)).groups], []);
+});
+
+test("malformed groups or partial, self-acting or nested agent claims are never signed", async () => {
+  const agent = { act: { sub: "client:nmcp_x1" }, client_id: "nmcp_x1", scope: "commons:read" };
+
+  const bad = {
+    groupSyntax: { groups: ["Bad Group"] }, groupType: { groups: "design" }, tooManyGroups: { groups: Array.from({ length: 65 }, (_, i) => "g" + i) },
+    actOnly: { act: agent.act }, clientOnly: { client_id: "nmcp_x1" }, noScope: { act: agent.act, client_id: "nmcp_x1" },
+    actMismatch: { ...agent, act: { sub: "client:other" } }, nestedAct: { ...agent, act: { sub: "client:nmcp_x1", act: { sub: "x" } } },
+    selfActing: { ...agent, sub: "client:nmcp_x1" }, badScope: { ...agent, scope: "Commons Read" }, badClient: { ...agent, client_id: "a b", act: { sub: "client:a b" } }
+  };
+
+  for (const [name, overrides] of Object.entries(bad)) await assert.rejects(sign(overrides), /Invalid principal claims/, name);
+  // A token that carries such claims anyway is refused on verification.
+
+  const forged = await new SignJWT({ ...claims, groups: ["design"], act: { sub: "client:other" }, client_id: "nmcp_x1", scope: "commons:read" })
+    .setProtectedHeader({ alg: "HS256", typ: "nathan-principal+jwt" }).setIssuer(GATEWAY).setAudience("billing").setSubject("u1")
+    .setIssuedAt().setExpirationTime("30s").sign(rawKey());
+
+  assert.equal(await verify(forged), null);
+});
+
+test("agent principals have their own typ; a person typ with agent claims, or the reverse, is refused", async () => {
+  const agentClaims = { act: { sub: "client:nmcp_x1" }, client_id: "nmcp_x1", scope: "invoices:read" };
+
+  assert.equal(decodeProtectedHeader(await sign()).typ, PRINCIPAL_TYPE);
+  assert.equal(decodeProtectedHeader(await sign(agentClaims)).typ, AGENT_PRINCIPAL_TYPE);
+
+  const crafted = (typ, extra) => new SignJWT({ email: claims.email, app: claims.app, roles: claims.roles, permissions: claims.permissions, ...extra })
+    .setProtectedHeader({ alg: "HS256", typ }).setIssuer(GATEWAY).setAudience("billing").setSubject("u1")
+    .setIssuedAt().setExpirationTime("30s").sign(rawKey());
+
+  assert.equal(await verify(await crafted(PRINCIPAL_TYPE, agentClaims)), null, "agent claims under the person typ");
+  assert.equal(await verify(await crafted(AGENT_PRINCIPAL_TYPE, {})), null, "the agent typ without agent claims");
+  assert.ok(await verify(await crafted(AGENT_PRINCIPAL_TYPE, agentClaims)));
+  await assert.rejects(sign({ ...agentClaims, scope: "" }), /Invalid principal claims/, "an agent with no scope is never signed");
+});
+
+test("the SDK never lets an agent do more than its scope, even if the principal lists more permissions", async () => {
+  const user = await nathan(request({ [PRINCIPAL_HEADER]: await sign({ act: { sub: "client:nmcp_x1" }, client_id: "nmcp_x1", scope: "invoices:read" }) }), env());
+
+  assert.equal(user.allowed, true);
+  assert.deepEqual([...user.permissions], ["invoices:read"]);
+  assert.equal(user.can("invoices:write"), false);
+  assert.notEqual(user.require("invoices:write"), null);
+  assert.deepEqual({ ...user.agent }, { clientId: "nmcp_x1", scope: "invoices:read" });
+  assert.deepEqual([...user.roles], [], "a principal that lists permissions outside its scope has untrusted roles");
+  assert.equal(user.hasRole("editor"), false);
+  assert.notEqual(user.requireRole("editor"), null);
+
+  const narrowed = await nathan(request({ [PRINCIPAL_HEADER]: await sign({ roles: ["viewer"], permissions: ["invoices:read"],
+    act: { sub: "client:nmcp_x1" }, client_id: "nmcp_x1", scope: "invoices:read" }) }), env());
+
+  assert.deepEqual([...narrowed.roles], ["viewer"], "a consistently narrowed agent keeps its roles");
+
+  const person = await nathan(request({ [PRINCIPAL_HEADER]: await sign() }), env());
+
+  assert.equal(person.agent, null);
+  assert.equal(person.can("invoices:write"), true);
 });

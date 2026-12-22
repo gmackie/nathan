@@ -16,6 +16,7 @@ interface ProviderSummary {
 }
 
 const loadProviders = () => apiGet<{ providers: ProviderSummary[] }>("/providers");
+
 const state = (provider: ProviderSummary) => provider.unavailable
   ? { label: "Unavailable", variant: "warning" as const }
   : provider.enabled ? { label: "Enabled", variant: "success" as const }
@@ -27,6 +28,7 @@ export async function findProviders() {
 
 export function Methods() {
   const providers = useLoad(loadProviders);
+
   return <Panel title="Sign-in methods">
     <Section title="Social providers">
       <ResourceList label="Social providers" rows={providers.data?.providers} error={providers.error}
@@ -49,6 +51,7 @@ export function Methods() {
 export function ProviderRecord({ id, tab }: { id: string; tab: string | null }) {
   const list = useLoad(loadProviders);
   const provider = list.data?.providers.find(p => p.id === id);
+
   return <RecordPage route={{ area: "sign-in", page: "methods", id }} tab={tab}
     breadcrumbs={[{ label: "Sign-in methods", href: signInHref("methods") }]}
     title={provider?.name ?? id} status={provider ? state(provider) : undefined}

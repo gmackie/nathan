@@ -22,6 +22,7 @@ const ORIGIN = "https://login.example.test";
 const R = "https://notes.example.test/mcp";
 const ADMIN = { id: "u-admin", email: "admin@example.test", emailVerified: true, role: "admin", name: "Admin" };
 const SESSIONS = { admin: { user: ADMIN, session: { id: "s-admin" } }, user: { user: { id: "u-alice", email: "alice@example.test", emailVerified: true, role: "user", name: "Alice" }, session: { id: "s-alice" } } };
+
 const CATALOG = {
   name: "Notes", full: "notes:full", aliases: { "notes:basic": ["notes:read", "notes:write"] },
   scopes: {
@@ -30,7 +31,9 @@ const CATALOG = {
     "notes:export": { label: "Export every note", description: "Download all notes at once.", group: "bulk", sensitive: true }
   }
 };
+
 let privateKey, jwks;
+
 before(async () => {
   const pair = await generateKeyPair("ES256"); privateKey = pair.privateKey;
   jwks = { keys: [{ ...await exportJWK(pair.publicKey), alg: "ES256", kid: "k1", use: "sig" }] };
@@ -42,6 +45,7 @@ async function setup(t) {
   const all = (sql, ...params) => db.prepare(sql).all(...params).map(r => ({ ...r }));
   const user = (id, email, role = "user") => run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,0,0,?)', id, id, email, role);
   user(ADMIN.id, ADMIN.email, "admin"); user("u-alice", "alice@example.test"); user("u-bob", "bob@example.test");
+
   for (const { session, user: owner } of Object.values(SESSIONS))
     run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (?,?,?,unixepoch()+3600,unixepoch(),unixepoch())', session.id, session.id, owner.id);
   run("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf-1',?,?,'complete')", ADMIN.email, ADMIN.id);
@@ -49,27 +53,48 @@ async function setup(t) {
   run('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (\'tf1\',\'s\',\'[]\',?,1)', ADMIN.id);
   run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('s-admin',?,'passkey')", ADMIN.id);
   run("INSERT INTO nathan_applications(id,hostname,enabled,access_mode) VALUES ('notes','notes.example.test',1,'approved')");
+
   for (const key of ["notes:read", "notes:write", "notes:export"]) run("INSERT INTO nathan_rbac_permissions(app_id,key,description,source) VALUES ('notes',?,?,'code')", key, "Permission " + key);
   run("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('notes','editor')");
+
   for (const key of ["notes:read", "notes:write", "notes:export"]) run("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('notes','editor',?)", key);
   run("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('g1','notes','editor','user','u-alice','test')");
+
   const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN, NATHAN_ADMIN_EMAILS: ADMIN.email, NATHAN_BOOTSTRAP_REQUIRED: "true",
     NATHAN_SECURITY_PROFILE: "business", NATHAN_ADMIN_STEPUP_REQUIRED: "true", ENTERPRISE_SSO: "false", ENABLE_PASSWORD: "false" };
+
   const auth = { api: { getSession: async ({ headers }) => SESSIONS[headers.get("Cookie") ?? ""] ?? null, getJwks: async () => jwks } };
+
   const call = async (path, { method = "GET", session = "admin", body } = {}) => {
     const headers = new Headers({ Cookie: session });
+
     if (method !== "GET") { headers.set("Origin", ORIGIN); headers.set("Content-Type", "application/json"); }
+
     const response = await handleStudioApiV1(new Request(ORIGIN + STUDIO_API_V1 + path, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body ?? {}) }), env, auth);
+
     return { status: response.status, json: await response.json() };
   };
+
   const post = (path, body, session) => call(path, { method: "POST", body, session });
-  const ok = async (path, body) => { const r = await post(path, body); assert.equal(r.status, 200, path + " " + JSON.stringify(r.json)); return r.json.data; };
-  const refused = async (path, body, message) => { const r = await post(path, body); assert.equal(r.status, 409, path + " " + JSON.stringify(r.json)); assert.match(r.json.error.message, message); return r.json.error.message; };
+
+  const ok = async (path, body) => {
+    const r = await post(path, body); assert.equal(r.status, 200, path + " " + JSON.stringify(r.json));
+
+    return r.json.data;
+  };
+
+  const refused = async (path, body, message) => {
+    const r = await post(path, body); assert.equal(r.status, 409, path + " " + JSON.stringify(r.json)); assert.match(r.json.error.message, message);
+
+    return r.json.error.message;
+  };
+
   const audits = (action) => all("SELECT actor,action,target,outcome FROM nathan_security_audit" + (action ? " WHERE action=?" : "") + " ORDER BY rowid", ...(action ? [action] : []));
   const detail = async () => (await call("/mcp/servers/detail?identifier=" + encodeURIComponent(R))).json.data;
   await ok("/mcp", { op: "resource.register", identifier: R, app: "notes", ...CATALOG });
 
   let clients = 0;
+
   /** A dynamically registered client with a live connection of `userId` to the server, and its access token. */
   const connect = async (userId, scope, { name = "Agent", resource = R } = {}) => {
     const clientId = "nmcp_" + String(++clients).padStart(24, "c");
@@ -79,13 +104,18 @@ async function setup(t) {
     run("INSERT INTO nathan_mcp_grants(id,user_id,client_id,resource,scope,created_at,updated_at,expires_at) VALUES (?,?,?,?,?,unixepoch(),unixepoch(),unixepoch()+86400)",
       grantId, userId, clientId, resource, scope);
     const now = Math.floor(Date.now() / 1000);
+
     const token = await new SignJWT({ sub: userId, client_id: clientId, azp: clientId, scope, principal_kind: "agent", nathan_grant: grantId, jti: "j" + clients })
       .setProtectedHeader({ alg: "ES256", kid: "k1", typ: "at+jwt" }).setIssuer(ORIGIN + "/api/auth").setAudience(resource).setIssuedAt(now).setExpirationTime(now + 300).sign(privateKey);
+
     return { clientId, grantId, token };
   };
+
   const status = (token, checkIn) => mcpGrantStatus(env, auth, token, R, undefined, checkIn);
+
   return { db, run, all, env, auth, call, post, ok, refused, audits, detail, connect, status };
 }
+
 const tools = (path, body) => ["/mcp/servers/tools", { identifier: R, ...body }];
 
 test("the mounted site's member write scope remains explicit in stored and draft catalogs", async t => {
@@ -147,6 +177,7 @@ test("the server list and detail carry what a page per server needs", async t =>
   assert.deepEqual([paged.total, paged.servers.map(x => x.name)], [3, ["Billing", "Notes"]]);
   assert.deepEqual((await s.call("/mcp/servers?q=BILL")).json.data.servers.map(x => x.name), ["Alpha RPC", "Billing"]);
   assert.deepEqual((await s.call("/mcp/servers?q=%25")).json.data.servers, []);
+
   for (const bad of ["/mcp/servers?limit=51", "/mcp/servers?limit=0", "/mcp/servers?offset=-1", "/mcp/servers?q=" + "x".repeat(101), "/mcp/servers/detail", "/mcp/servers/connections"])
     assert.equal((await s.call(bad)).status, 400, bad);
   const unknown = await s.call("/mcp/servers/detail?identifier=" + encodeURIComponent("https://nope.example.test/mcp"));
@@ -156,7 +187,7 @@ test("the server list and detail carry what a page per server needs", async t =>
   // The original overview keeps its shape.
   const overview = await mcpOverview(s.env);
   assert.deepEqual(Object.keys(overview).sort(), ["grants", "issuer", "metadata", "resources"]);
-  assert.deepEqual(Object.keys(overview.resources.find(r => r.identifier === R)).sort(), ["aliases", "app", "enabled", "full", "identifier", "name", "scopes"]);
+  assert.deepEqual(Object.keys(overview.resources.find(r => r.identifier === R)).sort(), ["aliases", "app", "enabled", "excludedScopes", "full", "identifier", "name", "scopes"]);
 });
 
 test("clients and connections are paged and searchable per server", async t => {
@@ -197,8 +228,10 @@ test("clients and connections are paged and searchable per server", async t => {
 test("creating a scope creates the application permission the way the RBAC service does, with its consent metadata", async t => {
   const s = await setup(t);
   const before = s.env.DB.statements;
+
   const created = await s.ok("/mcp/servers/scopes", { op: "scope.create", identifier: R, scope: "notes:share", label: "Share notes",
     description: "Share notes with other people.", group: "notes", requires: ["notes:write"] });
+
   assert.deepEqual(created.scope, { scope: "notes:share", label: "Share notes", description: "Share notes with other people.", group: "notes", requires: ["notes:write"], sensitive: false, adminOnly: false });
   assert.deepEqual(s.all("SELECT key, description, source FROM nathan_rbac_permissions WHERE app_id='notes' AND key='notes:share'"),
     [{ key: "notes:share", description: "Share notes with other people.", source: "studio" }]);
@@ -225,6 +258,7 @@ test("creating a scope creates the application permission the way the RBAC servi
     assert.ok([400, 409].includes(r.status), JSON.stringify(body) + " " + JSON.stringify(r.json));
     assert.match(r.json.error.message, message, JSON.stringify(body));
   }
+
   assert.equal(s.all("SELECT count(*) AS n FROM nathan_rbac_permissions WHERE app_id='notes'")[0].n, 4, "no refused scope left a permission behind");
   assert.deepEqual(s.audits("mcp_scope_create").map(a => a.outcome).filter(o => o === "rejected").length, 11, "service refusals are audited as rejected");
   assert.equal(s.audits("mcp.servers.scopes.apply").at(-1).outcome, "refused_schema");
@@ -290,14 +324,17 @@ test("a scope or alias edit preserves catalog changes committed after its read",
       beforeWrite = undefined;
       mutate();
     }
+
     return batch(statements);
   };
+
   const restrictScope = scope => s.run("INSERT INTO nathan_mcp_scopes(resource,scope,label,description,sensitive,admin_only) " +
     "VALUES (?,?,'Administrators','',1,1) ON CONFLICT(resource,scope) DO UPDATE SET sensitive=1,admin_only=1", R, scope);
 
   // A label edit may start with stored metadata or with a plain application permission.
   await s.ok(...scopeEdit({ op: "scope.update", scope: "notes:export", sensitive: false, confirm: mcpConfirmations.scopeRelax(R, "notes:export") }));
   s.run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:archive')");
+
   for (const scope of ["notes:export", "notes:archive"]) {
     beforeWrite = () => restrictScope(scope);
     await s.refused(...scopeEdit({ op: "scope.update", scope, label: "New label" }), /reload the current catalog/);
@@ -310,6 +347,7 @@ test("a scope or alias edit preserves catalog changes committed after its read",
     s.run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:purge')");
     restrictScope("notes:purge");
   };
+
   await s.refused(...scopeEdit({ op: "scope.create", scope: "notes:purge", label: "Purge notes" }), /reload the current catalog/);
   assert.equal((await s.detail()).scopes.find(entry => entry.scope === "notes:purge").adminOnly, true);
 
@@ -327,6 +365,7 @@ test("the tool catalog is bounded, flags tools that cannot be called, and is aut
   await s.ok(...tools("", { op: "tool.create", name: "notes_write", effect: "write", scopes: ["notes:read", "notes:write"] }));
   await s.ok(...tools("", { op: "tool.create", name: "notes_export", effect: "destructive", scopes: ["notes:export"], enabled: false }));
   await s.ok(...tools("", { op: "tool.create", name: "whoami" }));
+
   for (const [body, message] of [
     [{ name: "notes_list" }, /already in the catalog/], [{ name: "bad name" }, /tool name/], [{ name: "a", provider: "nathan" }, /reserved for Nathan's own identity tools/],
     [{ name: "a", scopes: ["notes:delete"] }, /Unknown scope notes:delete/], [{ name: "a", scopes: ["notes:full"] }, /Unknown scope/], [{ name: "a", scopes: ["notes:basic"] }, /Unknown scope/],
@@ -338,6 +377,7 @@ test("the tool catalog is bounded, flags tools that cannot be called, and is aut
     assert.ok([400, 409].includes(r.status), JSON.stringify(body));
     assert.match(r.json.error.message, message, JSON.stringify(body));
   }
+
   let d = await s.detail();
   assert.deepEqual(d.tools.map(x => [x.name, x.state, x.callable]), [["notes_export", "off", false], ["notes_list", "ok", true], ["notes_write", "ok", true], ["whoami", "unmapped", false]]);
   assert.deepEqual(d.catalog, { state: "attention", tools: 4, callable: 2, off: 1, unmapped: 1, missingScope: 0, unavailable: 0, servedNotInCatalog: 0 });
@@ -386,6 +426,7 @@ test("the tool catalog is bounded, flags tools that cannot be called, and is aut
     ["mcp_tool_update", "tool=whoami scopes=notes:read effect=read on source=studio"],
     ["mcp_tool_delete", "tool=whoami"],
     ["mcp_tool_enforcement", "enforced=false tools=3 callable=2"]]);
+
   // The count is bounded.
   for (let i = 0; i < MAX_TOOLS - 3; i++) s.run("INSERT INTO nathan_mcp_tools(resource,name,created_by) VALUES (?,?,'test')", R, "filler_" + i);
   await s.refused(...tools("", { op: "tool.create", name: "one_more" }), /Too many tools/);
@@ -400,8 +441,10 @@ test("a catalog edit preserves a concurrent tool switch-off and reports its conf
     if (statements.some(statement => statement.sql.startsWith("UPDATE nathan_mcp_tools SET title"))) {
       s.run("UPDATE nathan_mcp_tools SET enabled=0 WHERE resource=? AND name='notes_list'", R);
     }
+
     return batch(statements);
   };
+
   await s.refused(...tools("", { op: "tool.update", name: "notes_list", title: "Read notes" }), /reload the current catalog/);
   const [tool] = (await s.detail()).tools;
   assert.equal(tool.enabled, false);
@@ -421,7 +464,11 @@ test("deleting a scope never leaves a tool callable without it", async t => {
   assert.deepEqual({ deleted: deleted.deleted, roles: deleted.roles, toolsBlocked: deleted.toolsBlocked }, { deleted: "notes:write", roles: ["editor"], toolsBlocked: [{ server: R, tool: "notes_write" }] });
   assert.equal(s.all("SELECT count(*) AS n FROM nathan_rbac_permissions WHERE key='notes:write'")[0].n, 0);
   assert.deepEqual(s.all("SELECT kind, detail FROM nathan_rbac_changes WHERE kind='permission.deleted'"), [{ kind: "permission.deleted", detail: '{"key":"notes:write"}' }]);
-  assert.deepEqual(s.audits().slice(-2).map(a => [a.action, a.outcome]), [["rbac_permission_delete", "succeeded"], ["mcp_scope_delete", "succeeded"]]);
+  // The connection held notes:write, so the deletion also drops it from the grant (re-check LOW-2).
+  // The deleted scope's own consent texts are reset (its protection kept), so a permission created
+  // later under the name never shows them.
+  assert.deepEqual(s.audits().slice(-4).map(a => [a.action, a.outcome]),
+    [["rbac_permission_delete", "succeeded"], ["mcp_grant_normalize", "succeeded"], ["mcp_scope_metadata_reset", "succeeded"], ["mcp_scope_delete", "succeeded"]]);
   const d = await s.detail();
   assert.deepEqual(d.tools.map(x => [x.name, x.scopes, x.state, x.missingScopes]), [["notes_list", ["notes:read"], "ok", []], ["notes_write", ["notes:read", "notes:write"], "missing_scope", ["notes:write"]]],
     "the tool keeps the requirement and is flagged");
@@ -445,12 +492,19 @@ test("the gate's check-in and the names it saw are stored without a write per re
   const s = await setup(t);
   const c = await s.connect("u-alice", "notes:read");
   const row = () => s.all("SELECT gate_seen_at AS seen, observed_tools AS names, observed_at AS at FROM nathan_mcp_resources WHERE identifier=?", R)[0];
-  const writes = async run => { const before = s.all("SELECT total_changes() AS n")[0].n; await run(); return s.all("SELECT total_changes() AS n")[0].n - before; };
+
+  const writes = async run => {
+    const before = s.all("SELECT total_changes() AS n")[0].n; await run();
+
+    return s.all("SELECT total_changes() AS n")[0].n - before;
+  };
+
   assert.equal(await writes(() => s.status(c.token)), 0, "a check without a gate records nothing");
   assert.equal(row().seen, null);
   assert.equal(await writes(() => s.status(c.token, { gate: 1 })), 1);
   const first = row().seen;
   assert.ok(first > 0);
+
   for (let i = 0; i < 5; i++) assert.equal(await writes(() => s.status(c.token, { gate: 1 })), 0, "no write for a check-in within ten minutes of the last");
   s.run("UPDATE nathan_mcp_resources SET gate_seen_at=? WHERE identifier=?", first - MCP_GATE_CHECKIN_SECONDS - 1, R);
   assert.equal(await writes(() => s.status(c.token, { gate: "1" })), 1, "the HTTPS form sends strings");
@@ -463,12 +517,14 @@ test("the gate's check-in and the names it saw are stored without a write per re
   await s.ok(...tools("", { op: "tool.create", name: "notes_list", scopes: ["notes:read"] }));
   assert.deepEqual((await s.detail()).served, { notInCatalog: ["notes_export", "whoami"], names: ["notes_export", "notes_list", "whoami"], updatedAt: row().at, trusted: false, limit: 200 });
   assert.equal((await s.call("/mcp/servers")).json.data.servers[0].catalog.servedNotInCatalog, 2);
+
   // Bounded: a report holds at most 100 names, the server at most 200.
   for (let n = 0; n < 4; n++) await s.status(c.token, { gate: 1, seen: Array.from({ length: 300 }, (_, i) => "t" + n + "_" + i) });
   assert.equal(JSON.parse(row().names).length, 200);
   assert.equal(await writes(() => s.status(c.token, { gate: 1, seen: ["one_more_name"] })), 0, "a full list ignores further names");
   // Nothing is recorded for a caller that is not a live connection, or that sends no usable gate version.
   s.run("UPDATE nathan_mcp_resources SET gate_seen_at=NULL, observed_tools='[]' WHERE identifier=?", R);
+
   for (const [token, checkIn] of [["a.b.c", { gate: 1, seen: ["x"] }], [c.token, { gate: 0, seen: ["x"] }], [c.token, { gate: "abc", seen: ["x"] }], [c.token, { seen: ["x"] }], [c.token, { gate: -1 }], [c.token, { gate: 1e9 }]])
     assert.equal(await writes(() => s.status(token, checkIn)), 0, JSON.stringify(checkIn));
   s.run("DELETE FROM nathan_mcp_grants WHERE id=?", c.grantId);
@@ -526,7 +582,7 @@ test("the consent preview is built by the real page's function and issues no tic
   const source = (await import("node:fs")).readFileSync("src/auth/mcp-oauth.ts", "utf8");
   assert.match(source, /async function consentView\([^]*?return buildConsentView\(/, "the real consent page builds its view with buildConsentView");
   assert.match((await import("node:fs")).readFileSync("src/auth/mcp-management.ts", "utf8"), /buildConsentView\(/);
-  assert.equal(typeof buildConsentView, "function");
+  assert.ok(buildConsentView instanceof Function);
 
   const stored = await s.ok("/mcp/servers/consent-preview", { identifier: R });
   assert.deepEqual({ preview: stored.preview, ticket: stored.ticket, viewer: stored.viewer, wouldShow: stored.wouldShow }, { preview: true, ticket: null, viewer: { kind: "member", email: null }, wouldShow: true });
@@ -573,11 +629,13 @@ test("the consent preview is built by the real page's function and issues no tic
 
 test("the manifest import through Studio: dry run, attempted first, prune and relax need their confirmations", async t => {
   const s = await setup(t);
+
   const manifest = {
     notes_list: { title: "List notes", effect: "read", scopes: ["notes:read"] },
     notes_write: { title: "Write a note", effect: "write", scopes: ["notes:write"] },
     notes_export: { title: "Export", effect: "destructive", scopes: ["notes:export"], enabled: false }
   };
+
   await s.ok(...tools("", { op: "tool.create", name: "studio_only", scopes: ["notes:read"] }));
   const dry = await s.ok(...tools("", { op: "sync", tools: manifest, dryRun: true }));
   assert.deepEqual([dry.dryRun, dry.ops.map(o => o.op + ":" + o.name), dry.differences.map(x => x.name)],

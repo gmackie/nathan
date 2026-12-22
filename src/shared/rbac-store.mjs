@@ -11,10 +11,16 @@ const GRANTS_FOR_USER =
   "((principal_type='user' AND principal_id=?) OR " +
   "(principal_type='group' AND principal_id IN (SELECT group_id FROM nathan_group_members WHERE user_id=?)))";
 
-/** Current admissions that have been withdrawn, including those with an independently owned grant. */
-export const INACTIVE_PROVISIONS =
-  "SELECT p.app_id FROM nathan_app_provisions p WHERE p.user_id=? AND NOT EXISTS " +
-  "(SELECT 1 FROM nathan_active_app_provisions a WHERE a.app_id=p.app_id AND a.user_id=p.user_id)";
+/** Use the same subject for both gates, including inside a tenant query where ?1 is the app.
+ * @param {"?1" | "?2" | "u.id"} subject SQL reference to the user, never a user-supplied value. */
+export function inactiveProvisionsFor(subject) {
+  return `SELECT p.app_id FROM (SELECT b.app_id FROM nathan_app_provisions b WHERE b.user_id=${subject} AND NOT EXISTS ` +
+    "(SELECT 1 FROM nathan_active_app_provisions a WHERE a.app_id=b.app_id AND a.user_id=b.user_id) " +
+    "UNION SELECT m.app_id FROM nathan_app_admission m WHERE NOT EXISTS " +
+    `(SELECT 1 FROM nathan_app_admitted a WHERE a.app_id=m.app_id AND a.user_id=${subject})) p WHERE 1=1`;
+}
+
+export const INACTIVE_PROVISIONS = inactiveProvisionsFor("?1");
 
 /** @returns {import("./policy.mjs").AccessDecision} */
 export const revokedMembership = () => ({ allowed: false, reason: "app_membership_revoked", roles: [], permissions: [] });
@@ -81,6 +87,7 @@ export function decideFromRows(results) {
 export function directoryQueries(userId) {
   const appsWithGrants = "SELECT app_id FROM nathan_rbac_grants WHERE " + GRANTS_FOR_USER +
     " UNION SELECT app_id FROM nathan_effective_tenant_grants WHERE user_id=?";
+
   const grantParams = [userId, userId, userId];
   return [
     { sql: 'SELECT "id" AS id, "email" AS email, "banned" AS banned, "emailVerified" AS emailVerified FROM "user" WHERE "id"=?', params: [userId] },
@@ -126,6 +133,7 @@ export function directoryView({ issuer, observedAt, results }) {
     const app = appState(row);
     if (!app) continue;
     const requiresVerifiedEmail = row.tenantProfile && !truthy(users[0].emailVerified);
+
     const decision = revoked.has(app.id) || requiresVerifiedEmail ? revokedMembership() : evaluateAccess({
       app, user, groups: groupIds,
       grants: grants.filter(g => g.app === app.id).map(g => ({ role: g.role, principalType: g.principalType, principalId: g.principalId })),

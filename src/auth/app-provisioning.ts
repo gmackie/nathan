@@ -1,7 +1,8 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { sha256 } from "../gateway/crypto";
 import { isSubjectId } from "../shared/policy.mjs";
-import { normalizeEmail } from "./admission-policy.mjs";
+import { appSignUpEligible, normalizeEmail } from "./admission-policy.mjs";
+import { requestProvisionApproval } from "./provision-approval.tsx";
 import { pinnedApplication, type BindingProps } from "./app-binding";
 import type { AuthEnv } from "./env";
 import { standaloneOrigins } from "./management-ingress";
@@ -9,7 +10,8 @@ import { allowRequests } from "./request-limit";
 
 type Failure = { error: "invalid_input" | "not_configured" | "identity_conflict" | "stale_revision" | "rate_limited"; reason?: "verified_enterprise_domain" };
 type ProvisionResult = { sub: string } | Failure;
-type GrantsResult = { sub: string; revision: number; applied: boolean } | Failure;
+
+type GrantsResult = { sub: string; revision: number; applied: boolean } | Failure | { error: "approval_required"; approvalUrl: string };
 const grantRoles = new Set(["member", "guardian", "staff", "driver", "platform_admin"]);
 const configuredApp = "SELECT 1 FROM nathan_provisionable_apps WHERE id=? AND hostname=?";
 
@@ -69,8 +71,9 @@ async function admit(env: AuthEnv, app: string, hostname: string, key: string, e
       "AND NOT EXISTS(SELECT 1 FROM nathan_admission_pending WHERE email=?) " +
       "AND NOT EXISTS(SELECT 1 FROM nathan_invitations WHERE email=? AND uses=0) " +
       "AND NOT EXISTS(SELECT 1 FROM nathan_scim_users WHERE linked_email=? COLLATE NOCASE OR user_name=? COLLATE NOCASE) " +
-      "AND NOT EXISTS(" + enterprise + ")")
-      .bind(candidate,email,now,now,app,hostname,app,key,email,email,email,email,email,email,email,suffixes),
+      "AND NOT EXISTS(" + enterprise + ") " +
+      "AND NOT EXISTS(SELECT 1 FROM nathan_rbac_roles WHERE app_id=? AND key='member' AND privileged=1) AND " + appSignUpEligible)
+      .bind(candidate,email,now,now,app,hostname,app,key,email,email,email,email,email,email,email,suffixes,app,app,labels.join("."),email),
     db.prepare("INSERT INTO nathan_app_provisions(app_id,external_id_hash,subject_hash,user_id,email) " +
       'SELECT ?,?,?,id,email FROM "user" WHERE id=?').bind(app,key,await subjectKey(key,candidate),candidate),
     db.prepare("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) " +
@@ -120,7 +123,9 @@ async function reconcile(env: AuthEnv, app: string, hostname: string, key: strin
       "AND user_id IS NULL AND erased_revision IS NOT NULL AND EXISTS(" + configuredApp + ")")
       .bind(roles,...identityArgs,app,key,await subjectKey(key,sub),app,hostname),
     db.prepare("UPDATE nathan_app_provisions SET grant_revision=?1, desired_roles=?2 WHERE grant_revision<?1 " +
-      "AND user_id=(SELECT user_id " + target + ") AND EXISTS(" + manifest + ") RETURNING grant_revision")
+      "AND user_id=(SELECT user_id " + target + ") AND EXISTS(" + manifest + ") " +
+      "AND NOT EXISTS(SELECT 1 FROM nathan_rbac_roles r JOIN json_each(?2) w ON r.key=w.value " +
+      "WHERE r.app_id=nathan_app_provisions.app_id AND (r.privileged=1 OR r.key='platform_admin')) RETURNING grant_revision")
       .bind(revision,roles,...targetArgs,...manifestArgs),
     db.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) " +
       "SELECT ?,?,'app_grants_sync',COALESCE(p.user_id,'unmatched')," +
@@ -134,6 +139,9 @@ async function reconcile(env: AuthEnv, app: string, hostname: string, key: strin
   // Erasure is terminal even if Studio has since retired a role from this delivery.
   if (prior?.desired_roles === null) return { error: "identity_conflict" };
   if (!configured.results.length) return { error: "not_configured" };
+
+  if (prior?.writable && prior.grant_revision < revision)
+    return requestProvisionApproval(env, { app, hostname, key, sub, revision, roles });
   if (prior?.writable && prior.grant_revision === revision && prior.desired_roles === roles) return { sub, revision, applied: false };
   return { error: "identity_conflict" };
 }

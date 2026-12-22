@@ -17,6 +17,11 @@ export async function healthResponse(env: AuthEnv): Promise<Response> {
   } catch {
     socialProviders = { unavailableCount: null, error: "Provider status unavailable" };
   }
+
+  const headers = new Headers({ "Cache-Control": "no-store" });
+
+  if (env.CF_VERSION_METADATA?.id) headers.set("x-runway-version", env.CF_VERSION_METADATA.id);
+
   return Response.json({ ok: true, system: "nathan", active: env.NATHAN_INSTALL_ACTIVE !== "false", detail: { socialProviders } },
-    { headers: { "Cache-Control": "no-store" } });
+    { headers });
 }

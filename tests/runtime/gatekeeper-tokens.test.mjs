@@ -216,15 +216,19 @@ test("an administrator registers the Gatekeeper audience, bound to an app, and t
 test("Studio machine and agent registrations start disabled and require an explicit enable", async () => {
   for (const kind of ["machine", "agent"]) {
     const name = `Studio ${kind} client`;
+
     const result = await post("/studio/api/v1/tokens", { op: "machine.create", name, audience: AUDIENCE, kind,
       startDisabled: true, confirm: `CONFIRM MACHINE CLIENT ${name}` }, admin.cookie);
+
     const data = await result.json();
     assert.equal(result.status, 200, JSON.stringify(data));
     const client = data.data;
     assert.equal(client.disabled, true);
     assert.ok(client.client_secret);
+
     const row = await db.prepare('SELECT c."redirectUris", c."disabled", n.redirect_uri FROM "oauthClient" c ' +
       'JOIN nathan_client_registrations n ON n.client_id=c."clientId" WHERE c."clientId"=?').bind(client.client_id).first();
+
     assert.deepEqual(row, { redirectUris: "[]", disabled: 1, redirect_uri: "[]" });
     assert.equal((await clientCredentials(client)).body.error, "invalid_client");
     const enabled = await post("/studio/api/v1/clients/status", { clientId: client.client_id, disabled: false }, admin.cookie);
@@ -233,6 +237,7 @@ test("Studio machine and agent registrations start disabled and require an expli
     assert.equal(token.status, 200, JSON.stringify(token.body));
     assert.equal(decode(token.body.access_token)[1].principal_kind, kind);
   }
+
   assert.equal((await clientCredentials(machine)).status, 200, "the legacy API still creates enabled clients by default");
 });
 

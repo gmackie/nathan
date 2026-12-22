@@ -60,27 +60,37 @@ function useItems<T>(source: Source<T>, enabled: boolean) {
   latest.current = source;
   const wanted = source.remote ? query.trim() : "";
   useEffect(() => {
-    if (!enabled) { setItems([]); setError(null); return; }
+    if (!enabled) {
+      setItems([]); setError(null);
+
+      return;
+    }
+
     let current = true;
     setLoading(true);
+
     const timer = setTimeout(() => {
       latest.current.load(wanted)
         .then(rows => { if (current) { setItems(rows); setError(null); } })
         .catch(e => { if (current) { setItems([]); setError(e instanceof Error ? e : new Error("Could not load the list.")); } })
         .finally(() => { if (current) setLoading(false); });
     }, wanted ? 200 : 0);
+
     return () => { current = false; clearTimeout(timer); };
   }, [wanted, enabled, source.scope]);
+
   return { items, error, loading, setQuery };
 }
 
 const matches = <T,>(source: Source<T>) => (item: T, query: string): boolean => {
   const q = query.trim().toLowerCase();
+
   return !q || [source.name(item), source.detail?.(item) ?? "", source.words?.(item) ?? "", source.key(item)].join(" ").toLowerCase().includes(q);
 };
 
 function PickerItem<T>({ item, source }: { item: T; source: Source<T> }) {
   const detail = source.detail?.(item);
+
   return <Combobox.Item value={item}>
     <span className="nathan-studio-picker-item"><span>{source.name(item)}</span>{detail ? <small className="nathan-studio-muted">{detail}</small> : null}</span>
   </Combobox.Item>;
@@ -90,10 +100,11 @@ function Picker<T>({ source, value, onChange, label, description, placeholder, r
   PickerProps<T> & { source: Source<T>; blocked?: string }) {
   const off = Boolean(disabled || blocked);
   const { items, error, loading, setQuery } = useItems(source, !off);
+
   return (
     <div className="nathan-stack-tight nathan-studio-picker">
       <Combobox<T> label={label} required={required} description={blocked ?? description} disabled={off} items={items} value={value}
-        onValueChange={v => onChange((v as T | null) ?? null)} onInputValueChange={v => setQuery(v)}
+        onValueChange={v => onChange(v ?? null)} onInputValueChange={v => setQuery(v)}
         filter={source.remote ? null : matches(source)} itemToStringLabel={source.name} itemToStringValue={source.key}
         isItemEqualToValue={(a, b) => source.key(a) === source.key(b)}>
         <Combobox.TriggerInput placeholder={placeholder ?? "Search"} clearLabel={"Clear " + label} showOptionsLabel={"Show " + label + " options"} />
@@ -178,6 +189,7 @@ const scopes = (server: string): Source<PickedScope> => ({
   remote: false, scope: server,
   load: async () => {
     const resource = (await apiGet<{ resources: any[] }>("/mcp")).resources.find(r => r.identifier === server);
+
     return (resource?.scopes ?? []).map((s: any) => ({ scope: String(s.scope), label: String(s.label ?? s.scope),
       description: String(s.description ?? ""), sensitive: Boolean(s.sensitive) }));
   },
@@ -196,10 +208,11 @@ export function ScopePicker({ server, options, value, onChange, label, descripti
   const blocked = server || options ? undefined : "Choose an MCP server first.";
   const off = Boolean(disabled || blocked);
   const { items, error, loading } = useItems(source, !off && options === undefined);
+
   return (
     <div className="nathan-stack-tight nathan-studio-picker">
       <Combobox<PickedScope, true> multiple label={label} required={required} description={blocked ?? description} disabled={off} items={options ?? items}
-        value={[...value]} onValueChange={v => onChange((v as PickedScope[] | null) ?? [])} filter={matches(source)}
+        value={[...value]} onValueChange={v => onChange(v ?? [])} filter={matches(source)}
         itemToStringLabel={source.name} itemToStringValue={source.key} isItemEqualToValue={(a, b) => a.scope === b.scope}>
         <Combobox.TriggerMultipleWithInput<PickedScope> aria-label={label} placeholder={placeholder ?? "Search scopes"}
           renderItem={s => <Combobox.Chip key={s.scope} removeLabel={"Remove " + s.scope}>{s.scope}</Combobox.Chip>} />

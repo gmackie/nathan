@@ -7,13 +7,16 @@ export const ALL_MCP_SERVERS = "all";
 export const mcpServerHref = (id?: string, tab?: string) => routeHref({ area: "mcp", page: "servers", id, tab });
 
 export interface PageInfo { offset: number; limit: number; total: number }
-export interface McpCounts { scopes: number; tools: number; clients: number; connections: number }
+
+export type McpCounts = { scopes: number; tools: number; clients: number; connections: number };
+
 export interface McpEnforcement {
   enabled: boolean;
   gate: "recent" | "stale" | "never";
   gateSeenAt: number | null;
   state: "off" | "enforced" | "unverified";
 }
+
 export interface McpCatalog {
   state: "empty" | "attention" | "ready";
   tools: number;
@@ -24,17 +27,21 @@ export interface McpCatalog {
   unavailable: number;
   servedNotInCatalog: number;
 }
+
 export interface McpServerIdentity { identifier: string; app: string; name: string; enabled: boolean; updatedAt: number }
+
 export interface McpServerRow extends McpServerIdentity {
   endpoint: string;
   counts: McpCounts;
   catalog: McpCatalog;
   enforcement: McpEnforcement;
 }
+
 export interface McpServersPage extends PageInfo { servers: McpServerRow[] }
 
 export function singleServerHref(page: McpServersPage | undefined, query: string): string | null {
   const only = page?.servers[0];
+
   return !query && page?.offset === 0 && page.total === 1 && only ? mcpServerHref(only.identifier) : null;
 }
 
@@ -47,6 +54,7 @@ export interface McpRegistration {
 
 export function gateSnippet({ identifier, name, scopes }: McpRegistration): string {
   const path = new URL(identifier).pathname;
+
   return `import { nathanMcp } from "./nathan/sdk/mcp.mjs";
 
 let mcp;
@@ -71,7 +79,9 @@ export interface McpScope extends PickedScope {
   hasMetadata: boolean;
   tools: string[];
 }
+
 export type McpEffect = "read" | "write" | "destructive";
+
 export interface McpTool {
   name: string;
   title: string;
@@ -82,6 +92,7 @@ export interface McpTool {
   state: "ok" | "off" | "unmapped" | "missing_scope" | "unavailable";
   missingScopes: string[];
 }
+
 export interface McpAddress {
   endpoint: string;
   applicationRoot: string;
@@ -92,6 +103,7 @@ export interface McpAddress {
   tokenIssuer: string;
   hostMatchesApplication: boolean;
 }
+
 export interface McpDetail {
   server: McpServerIdentity;
   application: { id: string; hostname: string; enabled: boolean } | null;
@@ -113,16 +125,26 @@ export const enabledStatus = (enabled: boolean): RecordStatus => enabled
 
 export function enforcementStatus(enforcement: McpEnforcement): RecordStatus {
   if (!enforcement.enabled) return { label: "Tool rules off", variant: "neutral" };
+
   return { label: "Tool rules on · gate unverified", variant: "warning" };
 }
 
 export function selectedScopes(names: readonly string[], scopes: readonly McpScope[]): PickedScope[] {
   const byName = new Map(scopes.map(scope => [scope.scope, scope]));
+
   return names.map(scope => byName.get(scope) ?? { scope, label: scope, sensitive: false, description: "Scope no longer exists" });
 }
 
 /** Send only fields this form edited so a different administrator's latest changes can stand. */
 export function editedFields<T extends Record<string, string | boolean | string[]>>(before: T, after: T): Partial<T> {
-  return Object.fromEntries(Object.entries(after).filter(([key, value]) =>
-    Array.isArray(value) ? JSON.stringify(value) !== JSON.stringify(before[key]) : value !== before[key])) as Partial<T>;
+  const changes: Partial<T> = {};
+
+  for (const key in after) {
+    if (!Object.hasOwn(after, key)) continue;
+    const value = after[key];
+
+    if (Array.isArray(value) ? JSON.stringify(value) !== JSON.stringify(before[key]) : value !== before[key]) changes[key] = value;
+  }
+
+  return changes;
 }

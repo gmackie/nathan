@@ -16,27 +16,35 @@ import { DirectoryPagination, PeopleEmpty, PersonCard, PersonIdentity, PersonSta
 const PAGE_SIZE = 24;
 const STATES = { "": "All account states", active: "Active", blocked: "Blocked", deprovisioned: "Deprovisioned" } as const;
 type DirectoryQuery = { q: string; department: string; employeeType: string; state: keyof typeof STATES; offset: number };
+
 const EMPTY_QUERY: DirectoryQuery = { q: "", department: "", employeeType: "", state: "", offset: 0 };
 
 export function PeopleDirectory({ selectedId = null, tab = null }: { selectedId?: string | null; tab?: string | null }) {
   const [query, setQuery] = useState<DirectoryQuery>(() => {
     const q = typeof location === "undefined" ? "" : new URLSearchParams(location.search).get("q")?.trim().slice(0, 254) ?? "";
+
     return { ...EMPTY_QUERY, q };
   });
+
   const [search, setSearch] = useState(query.q);
   const [layout, setLayout] = useState<"grid" | "list">("grid");
+
   const view = useLoad(() => apiGet<PeopleListResult>("/directory/people", {
     q: query.q || undefined, department: query.department || undefined, employeeType: query.employeeType || undefined,
     state: query.state || undefined, offset: query.offset, limit: PAGE_SIZE
   }), [query.q, query.department, query.employeeType, query.state, query.offset], selectedId === null);
+
   if (selectedId) return <PersonDetail key={selectedId} id={selectedId} tab={tab} />;
   const filter = <K extends keyof DirectoryQuery>(key: K, value: DirectoryQuery[K]) => setQuery(q => ({ ...q, [key]: value, offset: 0 }));
+
   const clearLegacySearch = () => {
     const url = new URL(location.href);
+
     if (!url.searchParams.has("q")) return;
     url.searchParams.delete("q");
     history.replaceState(history.state, "", url);
   };
+
   const clear = () => { setSearch(""); setQuery(EMPTY_QUERY); clearLegacySearch(); };
   const filtered = Boolean(query.q || query.department || query.employeeType || query.state);
   const facets = view.data;

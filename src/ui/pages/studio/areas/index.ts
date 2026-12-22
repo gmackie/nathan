@@ -14,6 +14,7 @@ import { signInArea } from "./sign-in.tsx";
 import type { AreaPage, StudioArea, StudioContext } from "./types.ts";
 
 export const STUDIO_AREAS: readonly StudioArea[] = [homeArea, peopleArea, applicationsArea, mcpArea, signInArea, activityArea, settingsArea];
+
 assertRoutes(STUDIO_AREAS);
 
 /** The pages of an area this instance shows (the fleet pages depend on its role). */

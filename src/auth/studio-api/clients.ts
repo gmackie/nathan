@@ -8,6 +8,7 @@
  * destructive one takes a confirm string naming the client. The service decides what a client's
  * origin allows; this module only maps its refusals to the API's error codes.
  */
+import { isText } from "../../shared/security.mjs";
 import type { AuthEnv } from "../env";
 import { listClients, listApplications, upsertApplication, setApplicationEnabled, createOAuthClient } from "../admin-service";
 import { updateRealmClientStatus } from "../domain-realm";
@@ -73,22 +74,25 @@ const inputOr = (fallback: string) => (error: unknown) =>
   error instanceof StudioInputError ? studioError(400, "validation_failed", error.message) : studioError(409, "operation_rejected", fallback);
 
 export const CLIENT_CHANGE_REFUSAL = "Client change rejected";
+
 /**
  * A lifecycle refusal keeps its own message (a rule or an input check; it never holds a secret).
  * Anything else, a storage error included, gets the generic message, so no internal text and no
  * secret can reach an error body.
  */
-const lifecycleRefusal = (error: unknown) =>
+const lifecycleRefusal: NonNullable<StudioRoute["refusal"]> = error =>
   error instanceof UnknownClient ? studioError(404, "not_found", "Unknown client")
     : error instanceof ClientRefusal ? studioError(409, "operation_rejected", withoutInput(error.message))
       : studioError(409, "operation_rejected", CLIENT_CHANGE_REFUSAL);
+
 /**
  * Two validators shared with the MCP tools end their message with the URI they refused. Studio
  * messages never echo submitted values (docs/studio-api.md), so that part is dropped here.
  */
 const withoutInput = (message: string) =>
   message.replace(/^(Redirect URI must be an absolute URL in normal form|Admin MCP redirect URIs need an exact callback path and no query): [\s\S]*$/, "$1");
-const number = (value: unknown) => typeof value === "string" ? Number(value) : undefined;
+
+const number = (value?: string) => isText(value) ? Number(value) : undefined;
 
 export const routes: StudioRoute[] = [
   // Without list parameters: the original response. With any: a page of richer rows and `page`.

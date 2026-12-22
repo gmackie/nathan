@@ -34,13 +34,17 @@ async function requestCode(email, query, ip, browser = "") {
   return response;
 }
 const verify = (browser, code, extra = {}) => post("/sign-in/email/verify", { code, flowId: flows.get(browser), ...extra }, browser);
+
 async function verifySingleUse(first, second) {
   // Miniflare shares Undici's body stream, which can be cancelled while the other request finishes.
   const completions = await Promise.all([first, second].map(async request => {
     const response = await request;
+
     return { response, data: await response.json() };
   }));
+
   assert.deepEqual(completions.map(r => r.response.status).sort(), [200, 400]);
+
   return completions.find(r => r.response.ok);
 }
 const invite = async email => {

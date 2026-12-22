@@ -72,7 +72,29 @@ audits the operation in one transaction. An identical replay returns
 can throw. The caller acknowledges only its matching successful revision, or a
 stale delivery for which it can account for the later state.
 
-Apply the packaged migrations through `0026_legacy_erasure_deliveries.sql` before enabling app-scoped provisioning.
+Apply packaged migrations through `0073_application_admission.sql` before enabling app-scoped provisioning.
+
+### Privileged role changes
+
+A nonempty revision containing `platform_admin` or a role marked privileged
+through the [application admission API](admission.md#application-sign-up-policies)
+returns `{error: "approval_required", approvalUrl}` until authorized. Keep the
+delivery pending. Share the URL only with the intended Nathan administrators.
+An identical retry returns the same pending link. A privileged baseline
+`member` role also blocks initial, automatic account creation.
+
+On the dedicated management origin, administrators review the app, subject,
+revision, previous and requested roles, permissions and expiration. Each decision
+requires a fresh passkey signature. When more than one active administrator is
+configured, two distinct administrators must approve the same request within
+ten minutes. A single denial stops it. Role changes, key or administrator changes
+and newer source revisions invalidate earlier votes. An administrator's existing
+session or the approval link alone cannot apply the grants.
+
+Nathan records the decision and applies the exact revision in one transaction.
+Retry delivery to confirm the matching revision. After a denial, resolve the
+request with the administrator before submitting a new revision. A newer
+withdrawal can always supersede a pending elevation.
 
 Sending `roles: []` suspends app access. While suspended, token exchange and refresh return `invalid_grant`, UserInfo rejects existing access tokens, and the directory reports the current denial. The live verifier denies it even when
 the subject also has a grant from another source. A subsequent provision call

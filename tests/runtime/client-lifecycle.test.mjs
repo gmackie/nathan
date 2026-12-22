@@ -10,6 +10,7 @@
  * pages take a client's stored appearance from a signed authorization only; and no secret reaches
  * an audit row, an error body or a read.
  */
+import { isText } from "../../src/shared/security.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -29,8 +30,10 @@ const SECRET = randomKey() + randomKey();
 const AUDIENCE = "https://api.billing.example.org";
 
 let mf, db, worker, admin, member;
+
 /** Every client secret this file was ever shown, and every refusal and read body it received. */
 const secrets = [], bodies = [];
+
 after(() => mf?.dispose());
 
 before(async () => {
@@ -50,24 +53,33 @@ async function post(path, body, cookie = admin.cookie) {
   const response = await studioPost(worker, ORIGIN, V1 + path, body, cookie);
   const text = await response.text();
   const json = JSON.parse(text);
+
   if (!json.ok) bodies.push(text);
-  for (const key of ["client_secret"]) if (typeof json.data?.[key] === "string") secrets.push(json.data[key]);
+
+  for (const key of ["client_secret"]) if (isText(json.data?.[key])) secrets.push(json.data[key]);
+
   return { status: response.status, text, data: json.data, error: json.error };
 }
+
 async function get(path, cookie = admin.cookie) {
   const response = await mf.dispatchFetch(ORIGIN + V1 + path, { headers: { Cookie: cookie } });
   const text = await response.text();
   bodies.push(text);
   const json = JSON.parse(text);
+
   return { status: response.status, text, data: json.data, error: json.error };
 }
+
 async function created(response, what) {
   assert.equal(response.status, 200, what + ": " + response.text);
+
   return response.data;
 }
+
 const row = clientId => db.prepare('SELECT * FROM "oauthClient" WHERE "clientId"=?').bind(clientId).first();
 const count = async (table, clientId) => (await db.prepare('SELECT count(*) AS n FROM "' + table + '" WHERE "clientId"=?').bind(clientId).first()).n;
 const basic = (clientId, secret) => "Basic " + btoa(clientId + ":" + secret);
+
 /** Authorization codes Better Auth has issued for a client and not yet redeemed (rows in its verification table). */
 const pendingCodes = async clientId => (await db.prepare('SELECT count(*) AS n FROM "verification" WHERE json_valid("value") ' +
   "AND json_extract(\"value\",'$.type')='authorization_code' AND json_extract(\"value\",'$.query.client_id')=?").bind(clientId).first()).n;
@@ -75,21 +87,29 @@ const pendingCodes = async clientId => (await db.prepare('SELECT count(*) AS n F
 /** Starts an authorization as a signed-in person; returns where Better Auth sends the browser (or null) and the PKCE verifier. */
 async function authorize(clientId, redirectUri, { cookie = member.cookie, scope = "openid email offline_access", resource } = {}) {
   const verifier = randomKey() + randomKey();
+
   const query = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirectUri, scope, state: randomKey(), nonce: randomKey(),
-    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", ...(resource ? { resource } : {}) });
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", ...(resource && { resource }) });
+
   const response = await mf.dispatchFetch(ISSUER + "/oauth2/authorize?" + query, { redirect: "manual", headers: cookie ? { Cookie: cookie } : {} });
+
   return { status: response.status, verifier, location: await destination(response) };
 }
+
 /** Where a response sends the browser: its Location, or the `url` of Better Auth's JSON answer to a fetch. */
 async function destination(response) {
   let location = response.headers.get("Location");
+
   if (!location && response.status === 200) location = (await response.json().catch(() => ({}))).url ?? null;
+
   return location ? new URL(location, ORIGIN) : null;
 }
+
 /** Follows the authorization to a code, accepting consent when Better Auth asks for it. `consented` says whether it asked. */
 async function code(clientId, redirectUri, options = {}) {
   const started = await authorize(clientId, redirectUri, options);
   let next = started.location, consented = false;
+
   if (next?.pathname === "/consent") {
     consented = true;
     await (await worker.fetch(next.href, { headers: { Cookie: options.cookie ?? member.cookie } })).text();
@@ -97,15 +117,19 @@ async function code(clientId, redirectUri, options = {}) {
     assert.equal(accepted.status, 200, await accepted.clone().text());
     next = new URL((await accepted.json()).url);
   }
+
   const value = next?.searchParams.get("code");
   assert.ok(value && next.href.startsWith(redirectUri), "expected a code at " + redirectUri + ", got " + started.status + " " + next?.href);
+
   return { code: value, verifier: started.verifier, consented };
 }
+
 function token(params, clientId, secret) {
   return mf.dispatchFetch(ISSUER + "/oauth2/token", { method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", ...(secret ? { Authorization: basic(clientId, secret) } : {}) },
-    body: new URLSearchParams({ ...params, ...(secret ? {} : { client_id: clientId }) }).toString() });
+    headers: { "Content-Type": "application/x-www-form-urlencoded", ...(secret && { Authorization: basic(clientId, secret) }) },
+    body: new URLSearchParams({ ...params, ...(!secret && { client_id: clientId }) }).toString() });
 }
+
 /** A full sign-in: code, then tokens. */
 async function signIn(clientId, secret, redirectUri, options) {
   const grant = await code(clientId, redirectUri, options);
@@ -113,17 +137,22 @@ async function signIn(clientId, secret, redirectUri, options) {
   const tokens = await response.json();
   assert.equal(response.status, 200, JSON.stringify(tokens));
   assert.ok(tokens.refresh_token && tokens.access_token);
+
   return { ...tokens, consented: grant.consented };
 }
+
 const refresh = (clientId, secret, refreshToken) => token({ grant_type: "refresh_token", refresh_token: refreshToken }, clientId, secret);
 const userinfo = accessToken => mf.dispatchFetch(ISSUER + "/oauth2/userinfo", { headers: { Authorization: "Bearer " + accessToken } });
+
 /** Client authentication alone: a bogus code is invalid_grant only once the client has authenticated. */
 async function clientAuthenticates(clientId, secret) {
   const response = await token({ grant_type: "authorization_code", code: "bogus-" + randomKey(), redirect_uri: "https://nowhere.example.org/cb", code_verifier: randomKey() + randomKey() }, clientId, secret);
   const body = await response.json();
   assert.notEqual(response.status, 200);
+
   return body.error !== "invalid_client";
 }
+
 const webClient = async (name, redirectUris, extra = {}) => created(await post("/clients", { name, kind: "external", redirectUris, ...extra }), name);
 
 // ---- Rotation ------------------------------------------------------------------------------------
@@ -223,6 +252,7 @@ test("a deleted client's tokens stop working and nothing of it is left", async (
   assert.equal(deleted.status, 200, deleted.text);
   assert.equal(deleted.data.removed.application, "gone");
   assert.equal(await row(id), null);
+
   for (const table of ["oauthConsent", "oauthRefreshToken", "oauthAccessToken", "oauthClientResource"]) assert.equal(await count(table, id), 0, table);
   assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_application_clients WHERE client_id=?").bind(id).first()).n, 0);
 
@@ -246,6 +276,7 @@ test("a client created with several redirect URIs starts disabled in Better Auth
   assert.deepEqual(JSON.parse((await row(client.client_id)).redirectUris), uris);
   assert.ok(!(await authorize(client.client_id, uris[0])).location?.searchParams.get("code"), "disabled: no code");
   assert.equal((await post("/clients/status", { clientId: client.client_id, disabled: false })).status, 200);
+
   for (const uri of uris) assert.ok((await signIn(client.client_id, client.client_secret, uri)).access_token, uri);
   assert.ok(!(await authorize(client.client_id, "https://multi.example.org/other")).location?.searchParams.get("code"), "an unregistered URI is refused");
 });
@@ -253,19 +284,23 @@ test("a client created with several redirect URIs starts disabled in Better Auth
 // ---- The refusal matrix, with clients made the way each origin is made ---------------------------
 
 let mcpToken, rpcId = 0;
+
 async function mcpCall(name, args) {
   const response = await worker.fetch(ORIGIN + "/mcp", { method: "POST",
     headers: { Authorization: "Bearer " + mcpToken, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": name },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args,
       _meta: { "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": {} } } }) });
+
   const text = await response.text();
   assert.equal(response.status, 200, text);
   const result = JSON.parse(text).result;
+
   return { isError: result.isError === true, text: result.content[0].text, value: result.isError ? null : JSON.parse(result.content[0].text) };
 }
 
 const FIRST_PARTY = /nathan-mcp client allows enable and disable only/, NO_REDIRECTS = /client credentials only/, NATHAN_OWNED = /belongs to Nathan itself/;
 const ALL = ["rename", "redirects", "logout", "rotate", "appearance", "link", "delete"];
+
 /** What each origin refuses. Anything not listed is allowed. */
 const REFUSED = {
   firstParty: Object.fromEntries(ALL.map(op => [op, FIRST_PARTY])),
@@ -281,8 +316,10 @@ const REFUSED = {
   directory: { redirects: NO_REDIRECTS, logout: NO_REDIRECTS, appearance: NO_REDIRECTS, link: NATHAN_OWNED },
   people: { redirects: NO_REDIRECTS, logout: NO_REDIRECTS, appearance: NO_REDIRECTS, link: NATHAN_OWNED }
 };
+
 const ORIGINS = { web: "studio", native: "studio", gateway: "studio", adminMcpStudioKind: "studio", adminMcpRegistered: "studio", mcpRegistered: "mcp-registered",
   adminMcpOverMcp: "mcp-registered", realmWeb: "realm", realmGateway: "realm", machine: "machine", agent: "machine", directory: "directory", people: "people", firstParty: "first-party" };
+
 const request = (operation, id) => ({
   rename: ["/clients/rename", { clientId: id, name: "Renamed" }],
   redirects: ["/clients/redirects", { clientId: id, redirectUris: ["https://elsewhere.example.org/callback"], confirm: "CONFIRM REDIRECTS " + id }],
@@ -294,6 +331,7 @@ const request = (operation, id) => ({
 })[operation];
 
 const clients = {};
+
 test("clients of every origin are made through the endpoints that make them, and classified from what those leave behind", async () => {
   await created(await post("/apps", { id: "matrix", hostname: "matrix.example.org" }), "app");
   clients.web = await webClient("Matrix web", ["https://matrix.example.org/auth/callback"]);
@@ -322,12 +360,16 @@ test("clients of every origin are made through the endpoints that make them, and
   mcpToken = await nathanUserToken(worker, { issuer: ISSUER, cookie: admin.cookie, clientId: clients.adminMcpStudioKind.client_id,
     redirectUri: "https://agent.example.org/callback", scope: "openid nathan:admin", resource: ORIGIN + "/mcp" });
   const { sealTo } = await makeKey({ keyDir: await mkdtemp(join(tmpdir(), "nathan-rt-lifecycle-")) });
+
   const signInClient = await mcpCall("nathan_client_register", { app: "matrix", stage: "staging", name: "Matrix staging",
     redirectUris: ["https://staging.matrix.example.org/auth/callback"], sealTo, confirm: "CONFIRM REGISTER matrix/staging" });
+
   assert.ok(!signInClient.isError, signInClient.text);
   clients.mcpRegistered = { client_id: signInClient.value.clientId };
+
   const adminClient = await mcpCall("nathan_client_register", { app: "t3", stage: "desktop", name: "T3 over MCP", purpose: "admin-mcp",
     redirectUris: ["http://127.0.0.1:4884/oauth/callback"], confirm: "CONFIRM REGISTER ADMIN MCP t3/desktop" });
+
   assert.ok(!adminClient.isError, adminClient.text);
   clients.adminMcpOverMcp = { client_id: adminClient.value.clientId };
 
@@ -335,10 +377,13 @@ test("clients of every origin are made through the endpoints that make them, and
     const detail = await get("/clients/detail?id=" + clients[name].client_id);
     assert.equal(detail.status, 200, name + " " + detail.text);
     assert.equal(detail.data.client.origin, origin, name);
+
     for (const operation of ALL)
       assert.equal(detail.data.capabilities[operation].allowed, !REFUSED[name]?.[operation], name + " " + operation);
   }
+
   for (const name of ["gateway", "realmGateway"]) assert.equal((await get("/clients/detail?id=" + clients[name].client_id)).data.client.gateway, true, name);
+
   for (const name of ["adminMcpStudioKind", "adminMcpRegistered", "adminMcpOverMcp", "firstParty"])
     assert.equal((await get("/clients/detail?id=" + clients[name].client_id)).data.client.adminMcp, true, name);
 });
@@ -346,6 +391,7 @@ test("clients of every origin are made through the endpoints that make them, and
 test("every refusal in the matrix is refused, audited and leaves the client as it was", async () => {
   for (const [name, refusals] of Object.entries(REFUSED)) {
     const id = clients[name].client_id;
+
     for (const [operation, reason] of Object.entries(refusals)) {
       const before = JSON.stringify(await row(id));
       const [path, body] = request(operation, id);
@@ -355,13 +401,16 @@ test("every refusal in the matrix is refused, audited and leaves the client as i
       assert.match(result.error.message, reason, name + " " + operation);
       assert.equal(JSON.stringify(await row(id)), before, name + " " + operation + " changed the client");
     }
+
     assert.equal((await db.prepare("SELECT count(*) AS n FROM nathan_application_clients WHERE client_id=?").bind(id).first()).n, 0, name);
   }
+
   const refused = await db.prepare("SELECT count(*) AS n FROM nathan_security_audit WHERE outcome='refused' AND action LIKE 'client_%'").first();
   assert.ok(refused.n >= Object.values(REFUSED).reduce((n, r) => n + Object.keys(r).length, 0));
 
   // Redirect rules per kind hold against the real rows too.
   const redirects = (name, redirectUris) => post("/clients/redirects", { clientId: clients[name].client_id, redirectUris, confirm: "CONFIRM REDIRECTS " + clients[name].client_id });
+
   for (const [name, uris, reason] of [
     ["web", ["https://shop.realm.test/auth/callback"], /domain-wide SSO flow/],
     ["web", ["https://*.example.org/callback"], /exact HTTPS/],
@@ -432,6 +481,7 @@ test("what the matrix allows works against Better Auth: realm and gateway redire
   // The MCP tools still refuse a client Studio registered for the admin MCP: it has no MCP registration.
   const repoint = await mcpCall("nathan_client_update_redirects", { clientId: clients.adminMcpRegistered.client_id,
     redirectUris: ["https://attacker.example.org/callback"], confirm: "CONFIRM REDIRECTS " + clients.adminMcpRegistered.client_id });
+
   assert.ok(repoint.isError);
   assert.match(repoint.text, /Identity Studio/);
 });
@@ -441,15 +491,20 @@ test("what the matrix allows works against Better Auth: realm and gateway redire
 test("a redirect change never stores a redirect URI that creating a client of the same kind refuses", async () => {
   const { sealTo } = await makeKey({ keyDir: await mkdtemp(join(tmpdir(), "nathan-rt-parity-")) });
   let stage = 0;
+
   const studio = (path, body) => async uri => {
     const made = await post(path, { ...body, redirectUris: [uri] });
+
     return made.status === 200 ? made.data.client_id ?? made.data.clientId : null;
   };
+
   const overMcp = extra => async uri => {
     const key = "parity/s" + (++stage);
     const made = await mcpCall("nathan_client_register", { app: "parity", stage: "s" + stage, name: "Parity " + key, redirectUris: [uri], confirm: "CONFIRM REGISTER " + key, ...extra });
+
     return made.isError ? null : made.value.clientId;
   };
+
   /** Each kind the lifecycle tells apart, made the way that kind is made: Better Auth validates every one of these creations. */
   const KINDS = {
     web: { start: "https://parity-web.example.org/cb", create: studio("/clients", { name: "Parity web", kind: "external" }) },
@@ -461,42 +516,54 @@ test("a redirect change never stores a redirect URI that creating a client of th
     mcpPublic: { start: "https://parity-mcp.example.org/cb", create: overMcp({ clientType: "public" }) },
     mcpConfidential: { start: "https://parity-mcp2.example.org/cb", create: overMcp({ sealTo }) }
   };
+
   const OK = "https://parity.example.org/cb", LOOPBACK = "http://127.0.0.1:7777/cb", PRIVATE_USE = "org.example.parity2:/oauth";
+
   const CANDIDATES = [OK, "https://localhost:8443/cb", "https://localhost/cb", "https://127.0.0.1/cb", "https://127.0.0.1:8443/cb", "https://[::1]/cb",
     "https://10.0.0.5/cb", "https://192.168.1.10/cb", "https://169.254.169.254/cb", "https://intranet/cb", "https://app.localhost/cb",
     "https://metadata.google.internal/cb", "https://parity.example.org./cb", LOOPBACK, "http://[::1]:7777/cb", "http://localhost:7777/cb",
     "http://parity.example.org/cb", PRIVATE_USE, "parity://host/cb"];
 
   const outcome = {};
+
   for (const [kind, { start, path, create }] of Object.entries(KINDS)) {
     // The admin MCP's per-minute write limit is not what this test is about.
     await db.prepare("DELETE FROM nathan_mcp_limits").run();
     const id = await create(start);
     assert.ok(id, kind + " base client");
     outcome[kind] = {};
+
     for (const candidate of CANDIDATES) {
       const uri = path ? candidate.replace(/\/cb$/, path) : candidate;
       const createdId = await create(uri);
       const before = await row(id);
       const changed = await post("/clients/redirects", { clientId: id, redirectUris: [uri], confirm: "CONFIRM REDIRECTS " + id });
       outcome[kind][candidate] = [createdId !== null, changed.status === 200];
+
       if (createdId === null) {
         assert.equal(changed.status, 409, kind + ": creation refuses " + uri + ", and a change stored it: " + changed.text);
         assert.equal(JSON.stringify(await row(id)), JSON.stringify(before), kind + " " + uri);
       }
     }
   }
+
   const expect = (kind, candidate, createdToo, changedToo) => assert.deepEqual(outcome[kind][candidate], [createdToo, changedToo], kind + " " + candidate);
+
   // Every kind still takes an ordinary HTTPS redirect both ways.
   for (const kind of Object.keys(KINDS)) expect(kind, OK, true, true);
+
   // HTTPS on a loopback host: refused both ways for every kind.
   for (const kind of Object.keys(KINDS)) for (const uri of ["https://localhost:8443/cb", "https://127.0.0.1/cb", "https://[::1]/cb"]) expect(kind, uri, false, false);
+
   // A gateway's back-channel logout URI follows its callback: no private, link-local or metadata host.
   for (const uri of ["https://10.0.0.5/cb", "https://192.168.1.10/cb", "https://169.254.169.254/cb", "https://app.localhost/cb", "https://metadata.google.internal/cb"])
     expect("gateway", uri, false, false);
+
   // The loopback rules that are legitimate: http on the loopback IP literals for public MCP clients only; a private-use scheme for native clients only.
   for (const kind of Object.keys(KINDS)) expect(kind, LOOPBACK, kind === "adminMcp" || kind === "mcpPublic", kind === "adminMcp" || kind === "mcpPublic");
+
   for (const kind of Object.keys(KINDS)) expect(kind, PRIVATE_USE, kind === "native", kind === "native");
+
   for (const kind of Object.keys(KINDS)) expect(kind, "http://localhost:7777/cb", false, false);
 });
 
@@ -525,6 +592,7 @@ test("an admin MCP client registered in Studio is public, PKCE, disabled until S
     assert.match(start.location.searchParams.get("prompt") ?? "", /consent/);
     assert.ok(await nathanUserToken(worker, { issuer: ISSUER, cookie: admin.cookie, clientId: id, redirectUri: redirect, scope: "openid nathan:read", resource: ORIGIN + "/mcp" }));
   }
+
   const listed = (await get("/clients/admin-mcp")).data;
   assert.ok(listed.clients.some(c => c.id === id && !c.firstParty && c.linkedToResource));
   assert.ok(listed.clients.some(c => c.id === "nathan-mcp" && c.firstParty));
@@ -538,10 +606,13 @@ test("the hosted sign-in and consent pages use a client's stored appearance, onl
   const client = await webClient("Brand", [redirect]);
   const id = client.client_id;
   const appearance = { variables: { colorPrimary: "#0B5FFF" }, wordmark: "Brand" };
+
   const page = async (url, cookie) => {
     const response = await mf.dispatchFetch(url, { headers: cookie ? { Cookie: cookie } : {} });
+
     return { status: response.status, html: await response.text(), csp: response.headers.get("content-security-policy") ?? "" };
   };
+
   const branded = html => /<style[^>]*data-nathan-appearance[^>]*>[^<]*#0B5FFF/.test(html);
 
   // Before anything is stored, both pages are stock Kumo.
@@ -552,6 +623,7 @@ test("the hosted sign-in and consent pages use a client's stored appearance, onl
 
   const set = await post("/clients/appearance", { clientId: id, appearance });
   assert.equal(set.status, 200, set.text);
+
   for (const bad of [{ elements: { card: "background:red" } }, { variables: { colorPrimary: "red" } }, { logo: "https://evil.example.org/logo.png" }])
     assert.notEqual((await post("/clients/appearance", { clientId: id, appearance: bad })).status, 200, JSON.stringify(bad));
   assert.deepEqual(JSON.parse((await row(id)).metadata).appearance, appearance);
@@ -561,6 +633,7 @@ test("the hosted sign-in and consent pages use a client's stored appearance, onl
   assert.equal(signIn.status, 200);
   assert.equal(branded(signIn.html), true, "the stored appearance reaches the sign-in page");
   assert.ok(!/\sstyle=/i.test(signIn.html) && /style-src[^;]*'nonce-/.test(signIn.csp), "no inline style attribute; the block is nonce'd");
+
   // Not for a bare or forged client_id, and not without one.
   for (const search of ["", "?client_id=" + id, "?client_id=" + id + "&ba_param=client_id&sig=forged", signedOut.location.search.replace(/sig=[^&]+/, "sig=forged")])
     assert.equal(branded((await page(ORIGIN + "/sign-in" + search)).html), false, search.slice(0, 40));
@@ -583,6 +656,7 @@ test("the hosted sign-in and consent pages use a client's stored appearance, onl
   const agent = clients.adminMcpStudioKind.client_id;
   await db.prepare('UPDATE "oauthClient" SET "metadata"=? WHERE "clientId"=?').bind(JSON.stringify({ appearance }), agent).run();
   let admin1 = await authorize(agent, "https://agent.example.org/callback", { cookie: admin.cookie, scope: "openid nathan:read", resource: ORIGIN + "/mcp" });
+
   // Nathan first adds prompt=consent; the second hop is Better Auth's redirect to the consent page.
   if (admin1.location?.pathname === "/api/auth/oauth2/authorize")
     admin1 = { location: await destination(await mf.dispatchFetch(admin1.location.href, { redirect: "manual", headers: { Cookie: admin.cookie } })) };
@@ -594,16 +668,22 @@ test("the hosted sign-in and consent pages use a client's stored appearance, onl
 
 test("no client secret is in any audit row, error body or read", async () => {
   assert.ok(secrets.length >= 8, "this file saw " + secrets.length + " secrets");
+
   for (const path of ["/clients", "/clients?limit=100", "/clients/admin-mcp", "/applications", "/applications/detail?id=matrix", "/audit"]) await get(path);
   const all = (await db.prepare('SELECT "clientId" FROM "oauthClient"').all()).results;
+
   for (const { clientId } of all) { await get("/clients/detail?id=" + clientId); await get("/clients/impact?id=" + clientId); }
+
   const audit = JSON.stringify((await db.prepare("SELECT * FROM nathan_security_audit").all()).results);
   const visible = bodies.join("\n");
+
   for (const secret of secrets) {
     assert.ok(!audit.includes(secret), "a client secret is in the audit log");
     assert.ok(!visible.includes(secret), "a client secret is in an error body or a read");
   }
+
   // Nor is any stored hash in a read.
   const hashes = (await db.prepare('SELECT "clientSecret" AS h FROM "oauthClient" WHERE "clientSecret" IS NOT NULL').all()).results.map(r => r.h);
+
   for (const hash of hashes) assert.ok(!visible.includes(hash), "a stored secret hash is in a read");
 });

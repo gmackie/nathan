@@ -165,7 +165,12 @@ test("remote MCP register validates the catalog against the app's permissions an
 
   const listed = await listMcpResources(t.env);
   assert.equal(listed.resources.length, 1);
-  assert.equal(listed.resources[0].enabled, true);
+  assert.equal(registered.enabled, false);
+  assert.equal(listed.resources[0].enabled, false);
+  await setMcpResourceEnabled(t.env, { identifier: RESOURCE, enabled: true }, ADMIN);
+  await registerMcpResource(t.env, { identifier: RESOURCE, app: "mailroom", name: "Mail 3", scopes: CATALOG,
+    confirmUpdate: "CONFIRM UPDATE MCP " + RESOURCE }, ADMIN);
+  assert.equal((await listMcpResources(t.env)).resources[0].enabled, true);
   await setMcpResourceEnabled(t.env, { identifier: RESOURCE, enabled: false }, ADMIN);
   assert.equal((await listMcpResources(t.env)).resources[0].enabled, false);
   assert.ok(t.rows("SELECT action FROM nathan_security_audit WHERE action='mcp_resource_register'").length >= 1);
@@ -185,6 +190,54 @@ test("the resource service itself refuses a move or an unexpected update under a
   assert.deepEqual(row, { app_id: "mailroom", name: "Mail" });
   assert.equal(t.rows("SELECT count(*) AS n FROM nathan_mcp_scopes WHERE resource=?", RESOURCE)[0].n, 3);
   assert.equal(t.rows("SELECT count(*) AS n FROM nathan_security_audit WHERE outcome IS NULL")[0].n, 0);
+});
+
+test("agent approval binds MCP exclusions, registration policy and the exact server generation", async () => {
+  const t = setup();
+  const { stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+  await registerApp(t.env, { id: "mailroom", hostname: "mail.example.test" }, ADMIN);
+  await syncAppRbac(t.env, { app: "mailroom", manifest: MANIFEST }, ADMIN);
+  const args = { identifier: RESOURCE, app: "mailroom", name: "Mail" };
+  const result = await registerMcpResource(t.env, { ...args, excludedScopes: ["mail:otp:read"] }, ADMIN);
+
+  assert.equal(result.enabled, false);
+  assert.deepEqual(result.excludedScopes, ["mail:otp:read"]);
+
+  const fingerprints = () => Promise.all(["nathan_mcp_resource_register", "nathan_mcp_resource_set_enabled"]
+    .map(tool => stepFingerprint(t.env, tool, args)));
+
+  let before = await fingerprints();
+
+  for (const change of ["excluded_scopes='[]'", "registered_clients_only=1", "rowid=rowid+1"]) {
+    t.db.prepare("UPDATE nathan_mcp_resources SET " + change + " WHERE identifier=?").run(RESOURCE);
+    const after = await fingerprints();
+
+    for (const [i, fingerprint] of after.entries()) assert.notEqual(fingerprint, before[i], change);
+    before = after;
+  }
+});
+
+test("a catalog edit cannot recreate a deleted resource or reclaim an audience moved before commit", async () => {
+  for (const race of ["delete", "move"]) {
+    const t = setup();
+
+    for (const id of ["mailroom", "other"]) await registerApp(t.env, { id, hostname: id + ".example.test" }, ADMIN);
+    const args = { identifier: RESOURCE, app: "mailroom", name: "Mail" };
+    await registerMcpResource(t.env, args, ADMIN);
+    const batch = t.env.DB.batch.bind(t.env.DB);
+    t.env.DB.batch = async statements => {
+      t.env.DB.batch = batch;
+      t.db.prepare(race === "delete" ? "DELETE FROM nathan_token_audiences WHERE identifier=?" :
+        "UPDATE nathan_token_audiences SET app_id='other' WHERE identifier=?").run(RESOURCE);
+
+      return batch(statements);
+    };
+
+    await assert.rejects(registerMcpResource(t.env, { ...args, name: "Edited", confirmUpdate: "CONFIRM UPDATE MCP " + RESOURCE }, ADMIN), /changed while/);
+    assert.deepEqual(t.rows("SELECT app_id FROM nathan_token_audiences WHERE identifier=?", RESOURCE), race === "delete" ? [] : [{ app_id: "other" }]);
+    assert.deepEqual(t.rows("SELECT name FROM nathan_mcp_resources WHERE identifier=?", RESOURCE), race === "delete" ? [] : [{ name: "Mail" }]);
+    assert.equal(t.rows("SELECT id FROM nathan_security_audit WHERE action='mcp_resource_register' AND outcome LIKE 'succeeded%'").length, 1);
+  }
 });
 
 test("reserved issuer paths are refused with or without a trailing slash", () => {
@@ -227,6 +280,8 @@ test("a private policy audience is disabled on insert, stays disabled on edit an
   await assert.rejects(registerMcpResource(t.env, { ...edit, enabled: false, name: "Replace" }, ADMIN), /already registered|new resource/);
   assert.equal((await read()).enabled, true);
   assert.equal((await read()).name, "Edited");
+  assert.equal((await registerMcpResource(t.env, { ...edit, name: "New label" }, ADMIN)).enabled, true);
+  assert.equal((await read()).enabled, true);
   assert.equal(t.rows("SELECT enabled FROM nathan_applications WHERE id=?", app)[0].enabled, 0);
 });
 
@@ -299,4 +354,50 @@ test("leaving mounted-site mode can seed Nathan's own MCP policy but never an AP
   assert.throws(() => seed.run("api", identifier, "Plain", 900, '["nathan:api"]'), /already an MCP server/);
   seed.run("legacy", identifier, "Nathan", 300, JSON.stringify([...admin, "nathan:member", "nathan:groups.manage"]));
   assert.equal(t.rows("SELECT app_id FROM nathan_mcp_resources WHERE identifier=?", identifier)[0].app_id, "site");
+
+  // After remounting, the issuer's own OAuth policy coexists with the site's catalog.
+  const env = { ...t.env, NATHAN_MCP_SITE_ENABLED: "true" };
+  const edit = { identifier, app: "site", name: "Edited", confirmUpdate: "CONFIRM UPDATE MCP " + identifier };
+
+  for (const enabled of [true, false]) {
+    if (!enabled) await setMcpResourceEnabled(env, { identifier, enabled }, ADMIN);
+    const result = await registerMcpResource(env, { ...edit, name: "Site " + enabled }, ADMIN);
+    assert.equal(result.updated, true);
+    assert.equal(result.enabled, enabled);
+    assert.deepEqual(t.rows("SELECT app_id,name,enabled FROM nathan_mcp_resources WHERE identifier=?", identifier),
+      [{ app_id: "site", name: "Site " + enabled, enabled: Number(enabled) }]);
+    assert.deepEqual(t.rows("SELECT id FROM oauthResource WHERE identifier=?", identifier), [{ id: "legacy" }]);
+  }
+});
+
+test("a new mounted catalog can follow only the built-in legacy OAuth seed and remains disabled", async () => {
+  for (const policy of ["legacy", "plain", "missing-admin"]) {
+    const t = setup();
+    const env = { ...t.env, NATHAN_MCP_SITE_ENABLED: "true" };
+    const identifier = ORIGIN + "/mcp";
+    await registerApp(env, { id: "site", hostname: "site.example.test" }, ADMIN);
+    const seed = t.db.prepare("INSERT INTO oauthResource(id,identifier,name,accessTokenTtl,allowedScopes) VALUES (?,?,?,?,?)");
+    const admin = ["nathan:read", "nathan:admin", "offline_access"];
+
+    if (policy !== "missing-admin") seed.run("admin", ORIGIN + "/admin/mcp", "Admin", 300, JSON.stringify(admin));
+    seed.run("legacy", identifier, "Nathan", 300, JSON.stringify(policy === "plain" ? ["nathan:api"] : [...admin, "nathan:member", "nathan:groups.manage"]));
+    const add = () => registerMcpResource(env, { identifier, app: "site", name: "Site" }, ADMIN);
+
+    if (policy === "legacy") {
+      assert.equal((await add()).enabled, false);
+      assert.deepEqual(t.rows("SELECT enabled FROM nathan_mcp_resources WHERE identifier=?", identifier), [{ enabled: 0 }]);
+    } else {
+      await assert.rejects(add());
+      assert.deepEqual(t.rows("SELECT app_id FROM nathan_token_audiences WHERE identifier=?", identifier), []);
+    }
+
+    assert.deepEqual(t.rows("SELECT id FROM oauthResource WHERE identifier=?", identifier), [{ id: "legacy" }]);
+  }
+});
+
+test("a failed success audit rolls back app registration", async () => {
+  const t = setup();
+  t.db.exec("CREATE TRIGGER reject_creation BEFORE INSERT ON nathan_security_audit WHEN NEW.action='application_upsert' BEGIN SELECT RAISE(ABORT,'audit down'); END");
+  await assert.rejects(registerApp(t.env, { id: "site", hostname: "site.example.test" }, ADMIN), /audit down/);
+  assert.deepEqual(t.rows("SELECT id FROM nathan_applications WHERE id='site'"), []);
 });

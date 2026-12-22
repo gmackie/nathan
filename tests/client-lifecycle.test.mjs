@@ -30,6 +30,7 @@ async function setup({ realm = false } = {}) {
   const run = (sql, ...params) => db.prepare(sql).run(...params);
   const rows = (sql, ...params) => db.prepare(sql).all(...params).map(r => ({ ...r }));
   const issuer = realm ? "https://login.realm.test" : ISSUER;
+
   for (const [id, email, role] of [[ADMIN.id, ADMIN.email, "admin"], ["u-bob", "bob@example.test", "user"], ["u-eve", "eve@example.test", "user"]])
     run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,0,0,?)', id, id, email, role);
   run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (\'s-admin\',\'s-admin\',?,unixepoch()+3600,unixepoch(),unixepoch())', ADMIN.id);
@@ -37,13 +38,16 @@ async function setup({ realm = false } = {}) {
   run('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp") VALUES (\'pk1\',\'k\',?,\'cred\',0,\'singleDevice\',0)', ADMIN.id);
   run('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (\'tf1\',\'s\',\'[]\',?,1)', ADMIN.id);
   run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('s-admin',?,'passkey')", ADMIN.id);
+
   // Better Auth seeds Nathan's own resources from src/auth/instance.ts.
   for (const path of ["/mcp", "/directory", "/people"])
     run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (?,?,?,\'0\')', "r" + path, issuer + path, path);
   run("INSERT INTO nathan_applications(id,hostname) VALUES ('billing','billing.example.test'),('support','support.example.test')");
+
   if (realm) run("INSERT INTO nathan_domain_realms(apex,issuer_hostname,account_id,zone_id,registered_by,registration_mode) VALUES ('realm.test','login.realm.test','acct','zone','installer','approved-only')");
 
   const created = [];
+
   const auth = { api: {
     getSession: async ({ headers }) => headers.get("Cookie") === "admin" ? { user: ADMIN, session: { id: "s-admin" } } : null,
     // Like Better Auth: the row carries the creating administrator and the metadata, so the start-disabled trigger sees them.
@@ -54,12 +58,15 @@ async function setup({ realm = false } = {}) {
         client_id, client_id, secret ? await hashClientSecret(secret) : null, body.client_name, JSON.stringify(body.redirect_uris ?? []),
         body.token_endpoint_auth_method ?? null, body.application_type ?? null, JSON.stringify(body.grant_types ?? []), ADMIN.id,
         body.metadata ? JSON.stringify(body.metadata) : null, "2026-01-0" + (created.length + 1));
+
       for (const resource of body.resources ?? [])
         run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,\'0\')', crypto.randomUUID(), client_id, resource);
       created.push({ body, secret });
+
       return { client_id, client_secret: secret };
     }
   } };
+
   const env = {
     DB: d1(db), NATHAN_ISSUER: issuer, NATHAN_ADMIN_EMAILS: ADMIN.email, NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_SECURITY_PROFILE: "business",
     NATHAN_ADMIN_STEPUP_REQUIRED: "true", ENTERPRISE_SSO: "false", ENABLE_PASSWORD: "false", NATHAN_REALM_APEX: realm ? "realm.test" : "",
@@ -70,13 +77,17 @@ async function setup({ realm = false } = {}) {
   const client = async (id, over = {}) => {
     const c = { name: id, redirectUris: ["https://" + id + ".example.test/callback"], secret: OLD_SECRET, authMethod: "client_secret_basic",
       applicationType: "web", grantTypes: AUTH_CODE, disabled: 0, backchannel: null, endSession: null, metadata: null, resources: [], ...over };
+
     run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod","applicationType","grantTypes","backchannelLogoutUri","enableEndSession","metadata","userId","createdAt") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       id, id, c.secret ? await hashClientSecret(c.secret) : null, c.name, JSON.stringify(c.redirectUris), c.disabled, c.authMethod, c.applicationType,
       JSON.stringify(c.grantTypes), c.backchannel, c.endSession, c.metadata, ADMIN.id, "2025-01-01T00:00:00.000Z");
+
     for (const resource of c.resources)
       run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,\'0\')', crypto.randomUUID(), id, resource);
+
     return id;
   };
+
   /** Gives a client a consent, a live refresh token, a stored access token and an unredeemed authorization code. */
   const grant = (id, user = "u-bob") => {
     const n = crypto.randomUUID(), later = new Date(Date.now() + 3600_000).toISOString(), at = new Date().toISOString();
@@ -86,31 +97,41 @@ async function setup({ realm = false } = {}) {
     run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (?,?,?,?,?,?)', "code-" + n, "code-" + n,
       JSON.stringify({ type: "authorization_code", query: { client_id: id, redirect_uri: "https://" + id + ".example.test/callback" }, userId: user }), later, at, at);
   };
+
   const granted = id => ({
     consents: rows('SELECT 1 FROM "oauthConsent" WHERE "clientId"=?', id).length, refresh: rows('SELECT 1 FROM "oauthRefreshToken" WHERE "clientId"=?', id).length,
     access: rows('SELECT 1 FROM "oauthAccessToken" WHERE "clientId"=?', id).length,
     codes: rows('SELECT 1 FROM "verification" WHERE json_valid("value") AND json_extract("value",\'$.query.client_id\')=?', id).length
   });
+
   const row = id => rows('SELECT * FROM "oauthClient" WHERE "clientId"=?', id)[0];
   const audit = (action) => rows("SELECT actor,action,target,outcome FROM nathan_security_audit" + (action ? " WHERE action=?" : "") + " ORDER BY rowid", ...(action ? [action] : []));
+
   const api = async (path, body) => {
     const post = body !== undefined;
+
     const response = await handleStudioApiV1(new Request(issuer + STUDIO_API_V1 + path, {
       method: post ? "POST" : "GET", body: post ? JSON.stringify(body) : undefined,
-      headers: { Cookie: "admin", ...(post ? { Origin: issuer, "Content-Type": "application/json" } : {}) }
+      headers: { Cookie: "admin", ...(post && { Origin: issuer, "Content-Type": "application/json" }) }
     }), env, auth);
+
     const text = await response.text();
+
     return { status: response.status, text, json: JSON.parse(text), data: JSON.parse(text).data, error: JSON.parse(text).error };
   };
+
   return { db, run, rows, env, auth, created, client, grant, granted, row, audit, api, issuer };
 }
 
 /** No visible text holds a secret: responses already collected, every audit row, and the reads. */
 async function assertNoSecret(t, secrets, ...visible) {
   const reads = [];
+
   for (const path of ["/clients", "/clients?limit=100", "/clients/admin-mcp", "/applications", "/audit"]) reads.push((await t.api(path)).text);
+
   for (const { clientId } of t.rows('SELECT "clientId" FROM "oauthClient"')) reads.push((await t.api("/clients/detail?id=" + clientId)).text);
   const text = JSON.stringify([visible, reads, t.audit()]);
+
   for (const secret of secrets.filter(Boolean)) assert.ok(!text.includes(secret), "a client secret is visible outside its one-time response");
 }
 
@@ -147,9 +168,11 @@ const OPERATIONS = {
   link: id => ["/applications/clients", { op: "link", clientId: id, app: "billing" }],
   delete: id => ["/clients/delete", { clientId: id, confirm: "CONFIRM DELETE " + id }]
 };
+
 /** What each origin refuses, and the reason it gives. Anything not listed is allowed. */
 const FIRST_PARTY = /nathan-mcp client allows enable and disable only/;
 const NO_REDIRECTS = /client credentials only/;
+
 const REFUSED = {
   "nathan-mcp": { rename: FIRST_PARTY, redirects: FIRST_PARTY, logout: FIRST_PARTY, rotate: FIRST_PARTY, appearance: FIRST_PARTY, link: FIRST_PARTY, delete: FIRST_PARTY },
   "studio-native": { rotate: /no secret/ },
@@ -161,30 +184,37 @@ const REFUSED = {
   directory: { redirects: NO_REDIRECTS, logout: NO_REDIRECTS, appearance: NO_REDIRECTS, link: /belongs to Nathan itself/ },
   people: { redirects: NO_REDIRECTS, logout: NO_REDIRECTS, appearance: NO_REDIRECTS, link: /belongs to Nathan itself/ }
 };
+
 const ORIGINS = { "studio-web": "studio", "studio-native": "studio", gateway: "studio", "mcp-registered": "mcp-registered", "admin-mcp-registered": "mcp-registered",
   "admin-mcp-studio": "studio", machine: "machine", agent: "machine", directory: "directory", people: "people", "nathan-mcp": "first-party" };
 
 test("every client origin is classified from stored rows, and the detail read reports the same matrix", async () => {
   const t = await setup();
   await everyOrigin(t);
+
   for (const [id, origin] of Object.entries(ORIGINS)) {
     const detail = await t.api("/clients/detail?id=" + id);
     assert.equal(detail.status, 200, id);
     assert.equal(detail.data.client.origin, origin, id);
+
     for (const operation of Object.keys(OPERATIONS)) {
       const expected = REFUSED[id]?.[operation];
       assert.equal(detail.data.capabilities[operation].allowed, !expected, id + " " + operation);
+
       if (expected) assert.match(detail.data.capabilities[operation].reason, expected, id + " " + operation);
     }
   }
+
   assert.equal((await t.api("/clients/detail?id=gateway")).data.client.gateway, true);
   assert.equal((await t.api("/clients/detail?id=agent")).data.client.principalKind, "agent");
+
   for (const id of ["admin-mcp-registered", "admin-mcp-studio", "nathan-mcp"]) assert.equal((await t.api("/clients/detail?id=" + id)).data.client.adminMcp, true, id);
 });
 
 test("an operation a client's origin does not allow is refused, audited and changes nothing", async () => {
   const t = await setup();
   await everyOrigin(t);
+
   for (const [id, refusals] of Object.entries(REFUSED)) {
     for (const [operation, reason] of Object.entries(refusals)) {
       const before = JSON.stringify([t.row(id), t.rows("SELECT * FROM nathan_application_clients"), t.rows('SELECT * FROM "oauthClientResource" ORDER BY "id"')]);
@@ -199,8 +229,10 @@ test("an operation a client's origin does not allow is refused, audited and chan
       assert.ok(!result.text.includes(OLD_SECRET));
     }
   }
+
   // The built-in client still allows the one thing it should: enable and disable.
   t.auth.api.adminUpdateOAuthClient = async ({ body }) => { t.run('UPDATE "oauthClient" SET "disabled"=? WHERE "clientId"=?', body.update.disabled ? 1 : 0, body.client_id); };
+
   assert.equal((await t.api("/clients/status", { clientId: "nathan-mcp", disabled: true })).status, 200);
   assert.equal(t.row("nathan-mcp").disabled, 1);
 });
@@ -212,9 +244,12 @@ test("every operation the matrix allows succeeds for that origin", async () => {
       const t = await setup();
       await everyOrigin(t);
       let [path, body] = OPERATIONS[operation](id);
+
       // Each kind's own redirect rules still apply to an allowed change.
       if (operation === "redirects" && id === "gateway") body = { ...body, redirectUris: ["https://moved.example.test/__nathan/callback"] };
+
       if (operation === "redirects" && id === "studio-native") body = { ...body, redirectUris: ["io.example.mobile:/moved"] };
+
       if (operation === "logout" && id === "studio-native") body = { ...body, postLogoutRedirectUris: ["io.example.mobile:/signed-out"] };
       const result = await t.api(path, body);
       assert.equal(result.status, 200, id + " " + operation + " " + result.text);
@@ -224,16 +259,19 @@ test("every operation the matrix allows succeeds for that origin", async () => {
 
 test("unknown clients are 404 on reads and writes, and a malformed client ID never reaches the service", async () => {
   const t = await setup();
+
   for (const path of ["/clients/detail?id=nope", "/clients/impact?id=nope"]) {
     const read = await t.api(path);
     assert.equal(read.status, 404, path);
     assert.equal(read.error.code, "not_found");
   }
+
   for (const operation of Object.keys(OPERATIONS)) {
     const [path, body] = OPERATIONS[operation]("nope");
     const result = await t.api(path, body);
     assert.equal(result.status, 404, operation);
   }
+
   const bad = await t.api("/clients/delete", { clientId: "no spaces allowed", confirm: "CONFIRM DELETE no spaces allowed" });
   assert.equal(bad.status, 400);
   assert.equal(bad.error.code, "validation_failed");
@@ -250,10 +288,12 @@ test("rename changes only the name and records the old and the new one", async (
   assert.equal(t.row("billing-web").name, "Billing portal");
   assert.deepEqual(t.audit("client_rename").map(r => [r.target, r.outcome]),
     [["billing-web", "attempted"], ['billing-web from="Billing" to="Billing portal"', "succeeded"]]);
+
   for (const name of ["<b>Billing</b>", "line\nbreak", "   "]) {
     const refused = await t.api("/clients/rename", { clientId: "billing-web", name });
     assert.equal(refused.status, 409, JSON.stringify(name));
   }
+
   assert.equal((await t.api("/clients/rename", { clientId: "billing-web", name: "Billing portal" })).error.message, "The name is unchanged");
   assert.equal(t.row("billing-web").name, "Billing portal");
 });
@@ -277,6 +317,7 @@ test("a redirect change needs the confirm string naming the client, and ends wha
     assert.equal(refused.status, 409, confirm);
     assert.equal(refused.error.message, "Explicit confirmation required");
   }
+
   assert.deepEqual(JSON.parse(t.row("billing-web").redirectUris), ["https://billing-web.example.test/callback"]);
   assert.deepEqual(t.granted("billing-web"), { consents: 2, refresh: 2, access: 2, codes: 2 }, "a refused change revokes nothing");
 
@@ -308,10 +349,12 @@ test("redirect URIs are 1 to 5 exact URLs under the rules of the client's kind",
   await t.client("admin-mcp", { secret: null, authMethod: "none", applicationType: "web", redirectUris: ["https://agent.example.test/callback"], resources: [ISSUER + "/mcp"] });
   await t.client("admin-mcp-confidential", { redirectUris: ["https://agent2.example.test/callback"], resources: [ISSUER + "/mcp"] });
   const change = (clientId, redirectUris) => t.api("/clients/redirects", { clientId, redirectUris, confirm: "CONFIRM REDIRECTS " + clientId });
+
   const refused = async (clientId, redirectUris, why) => {
     const before = t.row(clientId).redirectUris;
     const result = await change(clientId, redirectUris);
     assert.ok(result.status === 409 || result.status === 400, clientId + " " + JSON.stringify(redirectUris) + " " + result.text);
+
     if (why) assert.match(result.text, why, clientId + " " + JSON.stringify(redirectUris));
     assert.equal(t.row(clientId).redirectUris, before, clientId + " " + JSON.stringify(redirectUris));
   };
@@ -372,10 +415,12 @@ test("a redirect change refuses the hosts creation refuses: loopback, IP and sin
   await t.client("mcp-public", { secret: null, authMethod: "none", redirectUris: ["https://app.example.test/cb"] });
   t.run("INSERT INTO nathan_mcp_client_registrations(registration_key,client_id,claim_token,requested_by,purpose) VALUES ('app/mobile','mcp-public','t','u-admin','sign-in')");
   const change = (clientId, uri) => t.api("/clients/redirects", { clientId, redirectUris: [uri], confirm: "CONFIRM REDIRECTS " + clientId });
+
   const refused = async (clientId, uri, why) => {
     const before = JSON.stringify(t.row(clientId));
     const result = await change(clientId, uri);
     assert.equal(result.status, 409, clientId + " " + uri + " " + result.text);
+
     if (why) assert.match(result.error.message, why, clientId + " " + uri);
     assert.equal(JSON.stringify(t.row(clientId)), before, clientId + " " + uri + " changed the client");
   };
@@ -403,6 +448,7 @@ test("a redirect change refuses the hosts creation refuses: loopback, IP and sin
   // The loopback redirects that public MCP clients legitimately have are http on the IP literals, never https.
   for (const clientId of ["admin-mcp", "mcp-public"]) {
     for (const uri of ["https://localhost:3773/oauth/callback", "https://127.0.0.1:3773/oauth/callback", "https://[::1]:3773/oauth/callback"]) await refused(clientId, uri);
+
     for (const uri of ["http://127.0.0.1:3773/oauth/callback", "http://[::1]:3773/oauth/callback"]) {
       assert.equal((await change(clientId, uri)).status, 200, clientId + " " + uri);
       assert.equal(t.row(clientId).applicationType, "native", clientId + " " + uri);
@@ -426,6 +472,7 @@ test("hosts in a verified realm go through the realm flow; a realm client keeps 
     assert.equal(refused.status, 409, uri);
     assert.match(refused.error.message, /domain-wide SSO flow/);
   }
+
   assert.equal((await t.api("/clients/logout", { clientId: "outside", endSession: true, postLogoutRedirectUris: ["https://shop.realm.test/bye"] })).status, 409);
   assert.equal((await t.api("/clients/logout", { clientId: "outside", endSession: true, postLogoutRedirectUris: ["https://shop.realm.test./bye"] })).status, 409);
   // A realm host the client already has may stay while its other URIs change; a new realm host may not come in.
@@ -438,6 +485,7 @@ test("hosts in a verified realm go through the realm flow; a realm client keeps 
     const refused = await change("realm-web", uris);
     assert.equal(refused.status, 409, JSON.stringify(uris) + refused.text);
   }
+
   assert.equal(t.rows("SELECT callback_uri FROM nathan_realm_clients WHERE hostname='app.realm.test'")[0].callback_uri, "https://app.realm.test/auth/callback");
   const moved = await change("realm-web", ["https://app.realm.test/api/auth/callback/nathan"]);
   assert.equal(moved.status, 200, moved.text);
@@ -475,8 +523,10 @@ test("a redirect change that races another one is refused and rolls back", async
   t.env.DB.batch = async statements => {
     t.env.DB.batch = original;
     t.run('UPDATE "oauthClient" SET "redirectUris"=? WHERE "clientId"=\'web\'', '["https://winner.example.test/cb"]');
+
     return original(statements);
   };
+
   const result = await t.api("/clients/redirects", { clientId: "web", redirectUris: ["https://loser.example.test/cb"], confirm: "CONFIRM REDIRECTS web" });
   assert.equal(result.status, 409);
   assert.match(result.error.message, /changed while this was being prepared/);
@@ -492,6 +542,7 @@ test("post-logout redirect URIs are exact, need end-session, and can be cleared"
   const t = await setup();
   await t.client("web");
   const set = body => t.api("/clients/logout", { clientId: "web", ...body });
+
   for (const bad of ["http://web.example.test/bye", "https://*.example.test/bye", "https://web.example.test/bye#x", "https://web.example.test"])
     assert.equal((await set({ endSession: true, postLogoutRedirectUris: [bad] })).status, 409, bad);
   assert.match((await set({ endSession: false, postLogoutRedirectUris: ["https://web.example.test/sign-in"] })).error.message, /need end-session/);
@@ -531,6 +582,7 @@ test("rotation returns the new secret once, stores it hashed, and the old one is
   }
 
   const secrets = [OLD_SECRET];
+
   for (const id of ["web", "machine", "agent"]) {
     const rotated = await t.api("/clients/rotate", { clientId: id, confirm: "CONFIRM ROTATE " + id });
     assert.equal(rotated.status, 200, rotated.text);
@@ -542,6 +594,7 @@ test("rotation returns the new secret once, stores it hashed, and the old one is
     assert.ok(!JSON.stringify(t.row(id)).includes(rotated.data.client_secret), "never stored in the clear");
     secrets.push(rotated.data.client_secret);
   }
+
   assert.notEqual(secrets[1], secrets[2]);
   assert.equal(t.rows("SELECT 1 FROM nathan_mcp_secret_handoffs").length, 0, "a sealed copy of the old secret is dropped");
   assert.deepEqual(t.granted("web"), { consents: 1, refresh: 1, access: 1, codes: 1 }, "rotation does not sign anyone out");
@@ -569,8 +622,10 @@ test("a concurrent secret rotation returns success to the request that updated t
   t.env.DB.batch = async statements => {
     t.env.DB.batch = original;
     t.run('UPDATE "oauthClient" SET "clientSecret"=? WHERE "clientId"=?', "another-rotation", "web");
+
     return original(statements);
   };
+
   const result = await t.api("/clients/rotate", { clientId: "web", confirm: "CONFIRM ROTATE web" });
   assert.equal(result.status, 409);
   assert.notEqual(t.row("web").clientSecret, previous);
@@ -584,8 +639,10 @@ test("a client that lost its secret between the check and the write is not given
   t.env.DB.batch = async statements => {
     t.env.DB.batch = original;
     t.run('UPDATE "oauthClient" SET "clientSecret"=NULL, "tokenEndpointAuthMethod"=\'none\' WHERE "clientId"=\'web\'');
+
     return original(statements);
   };
+
   const result = await t.api("/clients/rotate", { clientId: "web", confirm: "CONFIRM ROTATE web" });
   assert.equal(result.status, 409);
   assert.equal(result.data, undefined, "no secret is returned for a rotation that did not happen");
@@ -599,6 +656,7 @@ test("delete takes the client's tokens, consents, resource links, registrations,
   t.run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (\'r-api\',\'https://api.example.test\',\'api\',\'0\')');
   await t.client("doomed", { resources: ["https://api.example.test"] });
   await t.client("kept", { resources: ["https://api.example.test"] });
+
   for (const id of ["doomed", "kept"]) {
     t.grant(id);
     t.run("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent','u-admin')", id);
@@ -608,9 +666,11 @@ test("delete takes the client's tokens, consents, resource links, registrations,
     t.run("INSERT INTO nathan_mcp_secret_handoffs(id,client_id,key_thumbprint,sealed,created_by,expires_at) VALUES (?,?,'k','sealed','u-admin',unixepoch()+600)", "nh_" + id, id);
     t.run("INSERT INTO nathan_review_logins(client_id,email,code_hash,created_by,expires_at) VALUES (?,?,?,?,unixepoch()+3600)", id, "reviewer@example.test", "h".repeat(43), ADMIN.id);
   }
+
   const tables = { '"oauthClient"': '"clientId"', '"oauthConsent"': '"clientId"', '"oauthRefreshToken"': '"clientId"', '"oauthAccessToken"': '"clientId"',
     '"oauthClientResource"': '"clientId"', nathan_client_principals: "client_id", nathan_application_clients: "client_id",
     nathan_mcp_client_registrations: "client_id", nathan_client_registrations: "client_id", nathan_mcp_secret_handoffs: "client_id" };
+
   const count = id => Object.fromEntries(Object.entries(tables).map(([table, column]) => [table, t.rows("SELECT 1 FROM " + table + " WHERE " + column + "=?", id).length]));
 
   for (const confirm of ["CONFIRM DELETE kept", "DELETE doomed", ""])
@@ -636,9 +696,12 @@ test("delete takes the client's tokens, consents, resource links, registrations,
 test("machine and agent clients are deleted through the same service", async () => {
   const t = await setup();
   t.run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (\'r-api\',\'https://api.example.test\',\'api\',\'0\')');
+
   for (const id of ["machine", "agent"]) await t.client(id, { redirectUris: [], grantTypes: ["client_credentials"], applicationType: null, resources: ["https://api.example.test"] });
   t.run("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES ('agent','agent','u-admin')");
+
   for (const id of ["machine", "agent"]) assert.equal((await t.api("/clients/delete", { clientId: id, confirm: "CONFIRM DELETE " + id })).status, 200);
+
   for (const table of ['"oauthClient"', '"oauthClientResource"', "nathan_client_principals"]) assert.equal(t.rows("SELECT 1 FROM " + table).length, 0, table);
 });
 
@@ -679,10 +742,12 @@ test("the detail read describes the client and never holds its secret or its has
 
 test("GET /clients is unchanged without list parameters, and searches and pages with them", async () => {
   const t = await setup();
+
   for (let i = 1; i <= 7; i++) {
     await t.client("app-" + i, { name: i === 3 ? "Payroll" : "App " + i });
     t.run('UPDATE "oauthClient" SET "createdAt"=? WHERE "clientId"=?', "2026-02-0" + i, "app-" + i);
   }
+
   t.run("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES ('app-1','billing','u-admin'),('app-2','support','u-admin')");
 
   // The original response: exactly the original keys, newest first, no page object.
@@ -698,6 +763,7 @@ test("GET /clients is unchanged without list parameters, and searches and pages 
   const last = await t.api("/clients?limit=3&offset=6");
   assert.deepEqual(last.data.clients.map(c => c.id), ["app-1"]);
   assert.equal(last.data.page.nextOffset, null);
+
   // The legacy keys are still there, plus what a list needs.
   for (const key of ["id", "name", "redirectUris", "disabled", "authMethod", "origin", "application", "linkable", "public"]) assert.ok(key in first.data.clients[0], key);
 
@@ -708,6 +774,7 @@ test("GET /clients is unchanged without list parameters, and searches and pages 
   assert.deepEqual((await t.api("/clients?link=linked")).data.clients.map(c => c.id), ["app-2", "app-1"]);
   assert.equal((await t.api("/clients?link=unlinked")).data.page.total, 5);
   assert.deepEqual((await t.api("/clients?app=billing")).data.clients.map(c => [c.id, c.application.id]), [["app-1", "billing"]]);
+
   for (const bad of ["limit=0", "limit=101", "limit=abc", "offset=-1", "link=maybe", "app=NOT%20AN%20ID"])
     assert.equal((await t.api("/clients?" + bad)).status, 400, bad);
 });
@@ -732,6 +799,7 @@ test("creation accepts 1 to 5 exact redirect URIs, and several still start disab
     assert.equal(result.status, status, JSON.stringify(body) + result.text);
     assert.equal(t.created.length, before, "nothing was created for " + JSON.stringify(body));
   };
+
   await refuse({ redirectUri: uris[0], redirectUris: uris }, 400);
   await refuse({}, 400);
   await refuse({ redirectUris: [] }, 400);
@@ -760,6 +828,7 @@ test("creation can link the new client to an application, and never to one that 
     assert.equal(refused.status, 409, JSON.stringify(body));
     assert.equal(t.created.length, before, "no client is created for a link that cannot be made");
   }
+
   assert.equal((await t.api("/clients", { name: "X", kind: "external", redirectUri: "https://x.example.test/callback", application: "Not An Id" })).status, 400);
   // Without `application` the response and the tables are as before.
   const plain = await t.api("/clients", { name: "Plain", kind: "external", redirectUri: "https://plain.example.test/callback" });
@@ -809,6 +878,7 @@ test("the application detail gathers its clients, access summary, audiences, MCP
   await applyRbacOperation(t.env, { op: "permission.upsert", app: "billing", key: "invoices:read" }, ADMIN.id);
   await applyRbacOperation(t.env, { op: "role.upsert", app: "billing", key: "viewer", permissions: ["invoices:read"] }, ADMIN.id);
   await applyRbacOperation(t.env, { op: "grant.create", app: "billing", role: "viewer", principalType: "user", email: "bob@example.test" }, ADMIN.id);
+
   for (const [id, identifier] of [["r-api", "https://api.billing.example.test"], ["r-other", "https://api.support.example.test"]])
     t.run('INSERT INTO "oauthResource"("id","identifier","name","accessTokenTtl","createdAt") VALUES (?,?,?,900,\'0\')', id, identifier, identifier);
   t.run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES ('https://api.billing.example.test','billing','u-admin'),('https://api.support.example.test','support','u-admin'),('https://mcp.billing.example.test/mcp','billing','u-admin')");
@@ -854,6 +924,7 @@ test("an application's display name is set, cleared and audited; unknown applica
   assert.equal(t.rows("SELECT display_name FROM nathan_applications WHERE id='billing'")[0].display_name, "Billing portal");
   assert.deepEqual((await t.api("/applications/name", { id: "billing", name: null })).data, { id: "billing", name: null });
   assert.equal(t.rows("SELECT display_name FROM nathan_applications WHERE id='billing'")[0].display_name, null);
+
   for (const name of ["<script>", "a\u0000b", "   "]) assert.equal((await t.api("/applications/name", { id: "billing", name })).status, 409, JSON.stringify(name));
   assert.equal((await t.api("/applications/name", { id: "billing", name: "x".repeat(101) })).status, 400);
   const unknown = await t.api("/applications/name", { id: "nope", name: "Nope" });
@@ -874,8 +945,10 @@ test("Studio registers an admin MCP client: public, PKCE, exact redirects, linke
   t.auth.api.adminCreateOAuthClient = async input => {
     const client = await create(input);
     disabledByInsert = t.row(client.client_id).disabled;
+
     return client;
   };
+
   const result = await t.api("/clients/admin-mcp", { name: "T3 Code", redirectUris });
   assert.equal(result.status, 200, result.text);
   assert.deepEqual({ created: result.data.created, clientId: result.data.clientId, disabled: result.data.disabled, resource: result.data.resource, method: result.data.tokenEndpointAuthMethod },
@@ -919,11 +992,13 @@ test("Studio registers an admin MCP client: public, PKCE, exact redirects, linke
 
 test("an admin MCP registration refuses inexact redirects, and a client the insert did not disable is disabled before it returns", async () => {
   const t = await setup();
+
   for (const uri of ["http://127.0.0.1:3773/", "http://127.0.0.1:3773/cb?x=1", "http://localhost:3773/cb", "https://*.t3coderelay.example/cb", ISSUER + "/cb",
     "https://relay.example/cb#frag", "http://relay.example/cb", "https://u:p@relay.example/cb"]) {
     const refused = await t.api("/clients/admin-mcp", { name: "T3 Code", redirectUris: [uri] });
     assert.equal(refused.status, 409, uri);
   }
+
   assert.equal((await t.api("/clients/admin-mcp", { name: "<b>", redirectUris: ["https://relay.example/cb"] })).status, 409);
   assert.equal((await t.api("/clients/admin-mcp", { name: "T3", redirectUris: [] })).status, 400);
   assert.equal(t.created.length, 0, "nothing was created");
@@ -938,6 +1013,7 @@ test("an admin MCP registration refuses inexact redirects, and a client the inse
 
   // A failed creation leaves no client and no reservation.
   t.auth.api.adminCreateOAuthClient = async () => { throw Error("upstream failure with internal detail"); };
+
   const failed = await t.api("/clients/admin-mcp", { name: "Another", redirectUris: ["https://relay2.example/cb"] });
   assert.equal(failed.status, 409);
   assert.equal(failed.error.message, "Client change rejected", "an unexpected error is not shown");
@@ -976,6 +1052,7 @@ test("a client's appearance is the validated object only: no free-form CSS, no r
     assert.ok(refused.status === 409 || refused.status === 400, JSON.stringify(bad) + " " + refused.text);
     assert.deepEqual(JSON.parse(t.row("web").metadata).appearance, good, "a refused appearance is not stored: " + JSON.stringify(bad));
   }
+
   // An invalid instance appearance refuses the change instead of validating against nothing.
   t.env.NATHAN_APPEARANCE = "{not json";
   assert.match((await set({ wordmark: "Other" })).error.message, /instance appearance/);

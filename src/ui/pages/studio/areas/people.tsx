@@ -21,6 +21,7 @@ import type { FoundRecord, StudioArea } from "./types.ts";
 const findPeople = async (q: string): Promise<FoundRecord[]> =>
   (await apiGet<{ people: { id: string; name: string; email: string; title: string | null }[] }>("/directory/people", { q, limit: 6 })).people
     .map(p => ({ id: p.id, title: p.name || p.email, detail: [p.email, p.title ?? ""].join(" "), href: routeHref({ area: "people", page: "directory", id: p.id }) }));
+
 const findGroups = async (q: string): Promise<FoundRecord[]> =>
   (await apiGet<{ groups: { id: string; name: string }[] }>("/groups", { search: q.slice(0, 100) })).groups.slice(0, 6)
     .map(g => ({ id: g.id, title: g.name, detail: g.id, href: routeHref({ area: "people", page: "groups", id: g.id }) }));

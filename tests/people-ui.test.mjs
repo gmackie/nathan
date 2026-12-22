@@ -49,10 +49,12 @@ test("Studio keeps the administrator directory and employee settings with the se
   assert.ok(people.pages.some(p => p.id === "directory" && p.label === "Directory"));
   const settings = ui.STUDIO_AREAS.find(a => a.id === "settings");
   assert.ok(settings.pages.some(p => p.id === "employee-directory" && p.label === "Employee directory"));
+
   for (const area of ui.STUDIO_AREAS) {
     const ids = area.pages.map(p => p.id);
     assert.equal(new Set(ids).size, ids.length, area.id + " has no ambiguous page IDs");
   }
+
   // The two old links stay distinct: #/people is the directory, #/people-directory its member settings.
   assert.deepEqual(ui.studioRoute("#/people"), { area: "people", page: "directory", id: null, tab: null });
   assert.deepEqual(ui.studioRoute("#/people-directory"), { area: "settings", page: "employee-directory", id: null, tab: null });

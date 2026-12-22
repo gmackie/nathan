@@ -7,9 +7,13 @@ import { Form, Panel, Prose, Row, Section, TextField, useAction, useFields, useL
 import { AuditEvents } from "./AuditEvents.tsx";
 
 const EMPTY_FILTERS = { actor: "", action: "", target: "", outcome: "", from: "", to: "" };
+
 type Filters = typeof EMPTY_FILTERS;
+
 type Facets = Awaited<ReturnType<typeof auditFacets>>;
+
 type ExportFormat = "csv" | "json";
+
 type Export = Awaited<ReturnType<typeof exportAudit>>;
 
 export function AuditLog() {
@@ -17,11 +21,13 @@ export function AuditLog() {
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   const facets = useLoad(() => apiGet<Facets>("/audit/facets"));
   const id = useId();
+
   const submit = () => {
     const { actor, action, target, outcome, from, to } = fields.values;
     setFilters({ actor: actor.trim(), action: action.trim(), target, outcome: outcome.trim(),
       from: from && from + "Z", to: to && to + "Z" });
   };
+
   const reset = () => { fields.setValues(EMPTY_FILTERS); setFilters(EMPTY_FILTERS); };
   const key = JSON.stringify(filters);
 
@@ -62,6 +68,7 @@ function AuditDownloads({ filters }: { filters: Filters }) {
   const action = useAction();
   const [continuation, setContinuation] = useState<{ format: ExportFormat; cursor: string } | null>(null);
   const busy = action.outcome.kind === "busy";
+
   const download = (format: ExportFormat, cursor?: string) => action.run(async () => {
     const result = await apiPost<Export>("/audit/export", { ...filters, format, cursor });
     // Save the server's audited export as a file. Its contents never enter the page or React state.
@@ -73,6 +80,7 @@ function AuditDownloads({ filters }: { filters: Filters }) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     setContinuation(result.nextCursor ? { format, cursor: result.nextCursor } : null);
+
     return result.count;
   }, { message: count => `Downloaded ${count} ${count === 1 ? "event" : "events"}` });
 

@@ -30,10 +30,12 @@ async function requestMail(email, query) {
   let timer;
   try {
     const challenge = await post("/sign-in/email/request", {email, oauth_query:query});
+
     if (challenge.status !== 202) assert.fail("Email challenge rejected: " + await challenge.text());
     const browser = "__Host-nathan-email=" + cookiesOf(challenge)["__Host-nathan-email"].value;
     const { flowId } = await challenge.json();
     timer = setTimeout(() => delivery.reject(Error("No email arrived after challenge acceptance")), deliveryTimeout);
+
     return { browser, flowId, mail: await delivery.promise };
   } finally {
     clearTimeout(timer);

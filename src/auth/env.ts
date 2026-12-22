@@ -24,9 +24,38 @@ export interface AuthEnv {
   /** NATH-11: SCIM requests per minute per connection (default 600). */
   NATHAN_SCIM_RATE_LIMIT?: string;
   NATHAN_INSTALL_ACTIVE?: string;
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
   /** Dedicated application's ID, pinned separately in its service bindings. */
   NATHAN_APP_ID?: string;
   NATHAN_MCP_WRITE_ENABLED?: string;
+  /** Opt in to agent principals and phone-approved plans (docs/agents.md). Plans also need NATHAN_MCP_WRITE_ENABLED. */
+  NATHAN_AGENTS_ENABLED?: string;
+  NATHAN_ONBOARDING_TARGETS?: string;
+  NATHAN_ONBOARDING?: { fetch(request: Request): Promise<Response> };
+  LLAVERO_HANDOFFS?: { fetch(request: Request): Promise<Response> };
+  NATHAN_LLAVERO_TENANT?: string;
+  NATHAN_LLAVERO_SIGNING_KEY?: string;
+  STABLE?: { fetch(request: Request): Promise<Response> };
+  STABLE_SERVICE_TOKEN?: string;
+  STEWARD_ISSUER?: {
+    issue(input: { assertion: string; approvalRef: string }): Promise<{ grantId: string; approvalRef: string; expiresAt: number | null; reviewDueAt: number | null }>;
+    suspend(input: { assertion: string; issuer: string; principalId: string; generation: number }): Promise<void>;
+  };
+  STEWARD_GRANTS?: { check(input: { assertion: string; resource: string; action: string }): Promise<Record<string, string | number | boolean | null>> };
+  NATHAN_STEWARD_SIGNING_KEY?: string;
+  NATHAN_STEWARD_TENANT?: string;
+  NATHAN_PLAN_PROVIDER?: "openapproval";
+  NATHAN_PLAN_SIGNING_KEY?: string;
+  NATHAN_PLAN_APPROVAL?: { fetch(request: Request): Promise<Response> };
+  /** Optional association files. Signer and application must match the pinned issuer. */
+  NATHAN_GMACKO_IOS_APP_ID?: string;
+  NATHAN_GMACKO_ANDROID_PACKAGE?: string;
+  NATHAN_GMACKO_ANDROID_ORIGIN?: string;
+  NATHAN_AGENT_PUSH?: { send(message: { token: string; platform: string; data: { id: string } }): Promise<void> };
+  /** Optional exact HTTPS universal link for the public gmacko client. No default. */
+  NATHAN_GMACKO_REDIRECT_URI?: string;
+  /** Optional cutover after agents are enrolled. Retire administrator bearer writes and the first-party callback. */
+  NATHAN_MCP_REQUIRE_AGENT_PLANS?: string;
   /** Opt in to member tools on the issuer's registered-client MCP endpoint. */
   NATHAN_MCP_BY_ROLE_ENABLED?: string;
   /** Reserve the issuer's /mcp for a mounted application using the remote MCP grant service. */

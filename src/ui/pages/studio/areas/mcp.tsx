@@ -35,7 +35,9 @@ export const mcpArea: StudioArea = {
       render: ctx => <ServerList key="landing" issuerOrigin={ctx.issuerOrigin} openSingle />, find: { label: "MCP servers", remote: true, load: findServers },
       record: ctx => {
         if (ctx.id === NATHAN_MCP_SERVER) return <McpServer tabId={ctx.tab} />;
+
         if (ctx.id !== ALL_MCP_SERVERS) return <ServerPage key={ctx.id} id={ctx.id} tab={ctx.tab} />;
+
         return ctx.tab === "clients" ? <Panel title="MCP client registrations">
           <LinkButton variant="secondary" href={mcpServerHref(ALL_MCP_SERVERS)}>Back to remote MCP servers</LinkButton>
           <Clients />

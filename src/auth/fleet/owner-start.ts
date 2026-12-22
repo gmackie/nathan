@@ -1,5 +1,5 @@
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
-import { makeCookie, parseCookie } from "../../shared/security.mjs";
+import { isText, makeCookie, parseCookie } from "../../shared/security.mjs";
 import { audit } from "../admin-service";
 import { readBoundedText } from "../bounded-body.mjs";
 import { sha256 } from "../client-approval";
@@ -14,6 +14,7 @@ import { allowRequests } from "../request-limit";
 
 export const fleetOwnerCookie = "__Host-nathan-fleet-start";
 const random = /^[A-Za-z0-9_-]{43}$/;
+
 const refused = () =>
   Response.json(
     { error: "Restart onboarding from the operator MCP client." },
@@ -24,6 +25,7 @@ function binding(env: AuthEnv, query: URLSearchParams, proof: string | null) {
   const one = (key: string) => (query.getAll(key).length === 1 ? query.get(key)! : "");
   const challenge = one("code_challenge");
   const redirect = one("redirect_uri");
+
   if (
     !proof ||
     !random.test(proof) ||
@@ -37,6 +39,7 @@ function binding(env: AuthEnv, query: URLSearchParams, proof: string | null) {
     !random.test(one("state"))
   )
     return null;
+
   return sha256(["fleet-owner-v1", proof, challenge, one("state"), redirect].join("|"));
 }
 
@@ -58,6 +61,7 @@ export async function fleetOwner(request: Request, env: AuthEnv, auth: ReturnTyp
   const origin = new URL(env.NATHAN_ISSUER).origin;
   const source = request.headers.get("Origin");
   const type = request.headers.get("Content-Type")?.split(";")[0];
+
   if (
     start
       ? !source || !/^http:\/\/127\.0\.0\.1:\d+$/.test(source) || type !== "application/x-www-form-urlencoded"
@@ -65,22 +69,27 @@ export async function fleetOwner(request: Request, env: AuthEnv, auth: ReturnTyp
   )
     return refused();
   const raw = await readBoundedText(request, 8192);
+
   if (!raw) return refused();
   const form = new URLSearchParams(raw);
   const proof = start ? form.get("proof") : parseCookie(request.headers.get("Cookie"), fleetOwnerCookie);
   let query: string;
+
   try {
     query = start ? form.get("query")! : JSON.parse(raw).query;
   } catch {
     return refused();
   }
-  if (typeof query !== "string" || (!start && !(await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET))))
+
+  if (!isText(query) || (!start && !(await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET))))
     return refused();
   const params = new URLSearchParams(query);
   const digest = await binding(env, params, proof);
+
   if (!digest || !proof) return refused();
   const match = "digest=?1 AND issuer=?2 AND parent=?3 AND expires_at>unixepoch()";
   const values = [digest, origin + "/api/auth", env.NATHAN_FLEET_PARENT_ISSUER];
+
   if (start) {
     if (
       params.get("redirect_uri") !== source + "/callback" ||
@@ -89,6 +98,7 @@ export async function fleetOwner(request: Request, env: AuthEnv, auth: ReturnTyp
         .first())
     )
       return refused();
+
     return new Response(null, {
       status: 303,
       headers: {
@@ -99,16 +109,20 @@ export async function fleetOwner(request: Request, env: AuthEnv, auth: ReturnTyp
       }
     });
   }
+
   const current = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
+
   if (!current?.user?.id || !(await allowRequests(env, "fleet-owner", current.user.id, 5))) return refused();
   const { user, session } = current;
   const email = user.email.trim().toLowerCase();
+
   if (!env.NATHAN_ADMIN_EMAILS.split(",").some((e) => e.trim().toLowerCase() === email)) return refused();
 
   // Consume, issue the session-specific grant, bind via migration 0030 and audit
   // in ONE transaction. No wiping, adopting previous factors, or replacing a
   // manual recovery code. An interrupted first enrollment can get a fresh grant.
   const issuedBy = "fleet-owner";
+
   const [used] = await env.DB.batch([
     env.DB.prepare(
       `DELETE FROM nathan_fleet_owner_start WHERE ${match} AND owner=?4
@@ -146,10 +160,13 @@ export async function fleetOwner(request: Request, env: AuthEnv, auth: ReturnTyp
       SELECT ?,admin_email,cloudflare_user_id,? FROM nathan_bootstrap_status WHERE id='primary' AND changes()=1`
     ).bind(user.id, crypto.randomUUID())
   ]);
+
   if (!used.meta.changes) {
     await audit(env, user.id, "fleet_owner_claim", "primary", "refused");
+
     return refused();
   }
+
   return Response.json(
     { claimed: true },
     { headers: { "Cache-Control": "no-store", "Set-Cookie": makeCookie(fleetOwnerCookie, "", { deleteCookie: true }) } }

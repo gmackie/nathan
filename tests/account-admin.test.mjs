@@ -20,6 +20,7 @@ const BOB = { id: "u-bob", email: "bob@acme.example", emailVerified: true, role:
 const SCIM_BAN = "SCIM deprovisioned (connection acme)";
 const SCIM_ID = "11111111-1111-4111-8111-111111111111";
 const GRANT = "nmcp_g_" + "a".repeat(43), OTHER_GRANT = "nmcp_g_" + "b".repeat(43);
+
 // Values the account read must never return.
 const SECRETS = { session: "session-token-SECRET", passkeyKey: "passkey-public-key-SECRET", credential: "credential-id-SECRET", totp: "totp-seed-SECRET",
   backup: "backup-codes-SECRET", password: "password-hash-SECRET", providerToken: "provider-token-SECRET", providerSubject: "provider-subject-SECRET",
@@ -28,21 +29,31 @@ const SECRETS = { session: "session-token-SECRET", passkeyKey: "passkey-public-k
 function setup() {
   const db = migratedDatabase();
   const run = (sql, ...params) => db.prepare(sql).run(...params);
-  const get = (sql, ...params) => { const row = db.prepare(sql).get(...params); return row ? { ...row } : null; };
+
+  const get = (sql, ...params) => {
+    const row = db.prepare(sql).get(...params);
+
+    return row ? { ...row } : null;
+  };
+
   const all = (sql, ...params) => db.prepare(sql).all(...params).map(row => ({ ...row }));
   const future = new Date(Date.now() + 3600_000).toISOString(), past = new Date(Date.now() - 3600_000).toISOString(), now = new Date().toISOString();
   const user = u => run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,?,?,?)', u.id, u.name, u.email, now, now, u.role);
+
   const session = (id, userId, { expires = future, token = id + "-token", ip = null, agent = null } = {}) =>
     run('INSERT INTO "session"("id","token","userId","expiresAt","createdAt","updatedAt","ipAddress","userAgent") VALUES (?,?,?,?,?,?,?,?)', id, token, userId, expires, now, now, ip, agent);
+
   for (const u of [OWNER, CAROL, BOB]) user(u);
   run("INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,admin_user_id,state) VALUES ('primary','cf-1',?,?,'complete')", OWNER.email, OWNER.id);
   run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES (?,?,?)", CAROL.id, CAROL.email, OWNER.id);
+
   for (const admin of [OWNER, CAROL]) {
     run('INSERT INTO "passkey"("id","publicKey","userId","credentialID","counter","deviceType","backedUp") VALUES (?,\'k\',?,?,0,\'singleDevice\',0)', "pk-" + admin.id, admin.id, "cred-" + admin.id);
     run('INSERT INTO "twoFactor"("id","secret","backupCodes","userId","verified") VALUES (?,\'s\',\'[]\',?,1)', "tf-" + admin.id, admin.id);
     session("s-" + admin.id, admin.id);
     run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,?,'passkey')", "s-" + admin.id, admin.id);
   }
+
   session("s-nostep", OWNER.id);
   session("s-bob-1", BOB.id, { token: SECRETS.session, ip: "203.0.113.7", agent: "Mozilla/5.0 (Test)" });
   session("s-bob-2", BOB.id);
@@ -60,29 +71,37 @@ function setup() {
   // Two OIDC clients; only the first has a back-channel logout URI.
   const client = (id, name, backchannel) => run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","backchannelLogoutUri") VALUES (?,?,?,?,?,0,?)',
     id, id, SECRETS.clientSecret, name, '["https://' + id + '.example.test/cb"]', backchannel);
+
   client("c-web", "Web app", "https://c-web.example.test/logout"); client("c-cli", "CLI", null);
   let n = 0;
+
   const token = (table, userId, clientId, sessionId, { expires = future, value = null } = {}) => {
     const id = table + "-" + (++n);
     run('INSERT INTO "' + table + '"("id","token","clientId","sessionId","userId","expiresAt","createdAt","scopes") VALUES (?,?,?,?,?,?,?,?)',
       id, value ?? id + "-value", clientId, sessionId, userId, expires, now, '["openid"]');
+
     return id;
   };
+
   const tokens = {
     r1: token("oauthRefreshToken", BOB.id, "c-web", "s-bob-1", { value: SECRETS.refresh }), a1: token("oauthAccessToken", BOB.id, "c-web", "s-bob-1", { value: SECRETS.access }),
     r2: token("oauthRefreshToken", BOB.id, "c-cli", "s-bob-2"), a2: token("oauthAccessToken", BOB.id, "c-cli", "s-bob-2"),
     offline: token("oauthRefreshToken", BOB.id, "c-cli", null), expired: token("oauthAccessToken", BOB.id, "c-cli", "s-bob-2", { expires: past }),
     carol: token("oauthRefreshToken", CAROL.id, "c-web", "s-" + CAROL.id)
   };
+
   run('UPDATE "oauthRefreshToken" SET "rotationReplayResponse"=\'cached\', "rotationReplayExpiresAt"=? WHERE "id"=?', future, tokens.r1);
+
   const consent = (userId, clientId) => run('INSERT INTO "oauthConsent"("id","clientId","userId","scopes","createdAt","updatedAt") VALUES (?,?,?,?,?,?)',
     "consent-" + userId + "-" + clientId, clientId, userId, '["openid","email"]', now, now);
+
   consent(BOB.id, "c-web"); consent(CAROL.id, "c-web");
 
   // Access: one application through a group, one open to any signed-in user, one disabled.
   for (const [id, mode, enabled] of [["notes", "approved", 1], ["wiki", "any_signed_in", 1], ["legacy", "approved", 0]])
     run("INSERT INTO nathan_applications(id,hostname,enabled,access_mode) VALUES (?,?,?,?)", id, id + ".example.test", enabled, mode);
   run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:read')");
+
   for (const app of ["notes", "legacy"]) run("INSERT INTO nathan_rbac_roles(app_id,key) VALUES (?,'reader')", app);
   run("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('notes','reader','notes:read')");
   run("INSERT INTO nathan_groups(id,name,created_by) VALUES ('team','The team','t')");
@@ -95,6 +114,7 @@ function setup() {
   run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,'notes','t')", resource);
   run("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by) VALUES (?,'notes','Notes MCP','t')", resource);
   run("INSERT INTO nathan_mcp_clients(client_id,client_name,redirect_uris,expires_at) VALUES ('nmcp_client','Agent','[]',unixepoch()+86400)");
+
   for (const [id, userId] of [[GRANT, BOB.id], [OTHER_GRANT, CAROL.id]])
     run("INSERT INTO nathan_mcp_grants(id,user_id,client_id,resource,scope,expires_at) VALUES (?,?,'nmcp_client',?,'notes:read',unixepoch()+86400)", id, userId, resource);
 
@@ -102,18 +122,26 @@ function setup() {
 
   const sessions = { owner: { user: OWNER, session: { id: "s-" + OWNER.id } }, carol: { user: CAROL, session: { id: "s-" + CAROL.id } },
     nostep: { user: OWNER, session: { id: "s-nostep" } }, bob: { user: BOB, session: { id: "s-bob-2" } } };
+
   const auth = { api: { getSession: async ({ headers }) => {
     const found = sessions[headers.get("Cookie") ?? ""];
+
     return found && get('SELECT 1 AS ok FROM "session" WHERE "id"=?', found.session.id) ? found : null;
   } } };
+
   const env = { DB: d1(db), NATHAN_ISSUER: ISSUER, NATHAN_ADMIN_EMAILS: [OWNER.email, CAROL.email].join(","), NATHAN_BOOTSTRAP_REQUIRED: "true",
     NATHAN_SECURITY_PROFILE: "business", NATHAN_ADMIN_STEPUP_REQUIRED: "true" };
+
   const call = async (path, { method = "GET", as = "owner", body } = {}) => {
     const headers = new Headers({ Cookie: as });
+
     if (method !== "GET") { headers.set("Origin", ISSUER); headers.set("Content-Type", "application/json"); }
+
     const response = await handleStudioApiV1(new Request(ISSUER + STUDIO_API_V1 + path, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), env, auth);
+
     return { status: response.status, json: await response.json() };
   };
+
   const post = (path, body, as) => call(path, { method: "POST", body, as });
   const mark = () => Number(get("SELECT coalesce(max(rowid),0) AS n FROM nathan_security_audit").n);
   const auditSince = rowid => all("SELECT actor,action,target,outcome FROM nathan_security_audit WHERE rowid>? ORDER BY rowid", rowid).map(r => [r.actor, r.action, r.target, r.outcome]);
@@ -121,15 +149,20 @@ function setup() {
   const ban = userId => get('SELECT "banned" AS banned, "banReason" AS reason, "banExpires" AS expires FROM "user" WHERE "id"=?', userId);
   const revoked = (table, id) => get('SELECT "revoked" AS revoked FROM "' + table + '" WHERE "id"=?', id).revoked !== null;
   const deliveries = () => all("SELECT client_id AS client, user_id AS user, session_id AS session, reason, state FROM nathan_backchannel_deliveries ORDER BY rowid");
+
   /** Bob as a directory user, deactivated by the directory: linked, deprovisioned, with Nathan's SCIM ban. */
   const deprovision = ({ ban: reason = SCIM_BAN } = {}) => {
     run("INSERT INTO nathan_scim_users(connection_id,scim_id,external_id,user_name,active,user_id,link_state,link_method,linked_email,scim_banned) " +
       "VALUES ('acme',?,'ext-bob','bob@acme.example',0,?,'deprovisioned','email',?,?)", SCIM_ID, BOB.id, BOB.email, reason === SCIM_BAN ? 1 : 0);
+
     if (reason) run('UPDATE "user" SET "banned"=1, "banReason"=?, "banExpires"=NULL WHERE "id"=?', reason, BOB.id);
   };
+
   const link = () => get("SELECT link_state AS state, scim_banned AS scimBanned, override_cause AS cause, override_by AS by, override_at AS at FROM nathan_scim_users WHERE user_id=?", BOB.id);
+
   return { db, env, auth, run, get, all, call, post, mark, auditSince, feed, ban, revoked, deliveries, deprovision, link, tokens, resource };
 }
+
 const account = async (t, id = BOB.id, as) => (await t.call("/users/account?id=" + encodeURIComponent(id), { as })).json.data;
 
 // ---- Read ----------------------------------------------------------------------------------------
@@ -176,7 +209,9 @@ test("the account read shows sessions, sign-in methods, connected apps, access w
 test("the account read never returns a session token, a credential, a factor secret or an OAuth token", async () => {
   const t = setup();
   const body = JSON.stringify((await t.call("/users/account?id=" + BOB.id)).json);
+
   for (const [name, value] of Object.entries(SECRETS)) assert.ok(!body.includes(value), name + " is in the account read");
+
   for (const field of ['"token"', '"publicKey"', '"credentialID"', '"secret"', '"backupCodes"', '"accessToken"', '"refreshToken"', '"idToken"', '"accountId"', '"clientSecret"'])
     assert.ok(!body.includes(field), field + " is a field of the account read");
   const own = await account(t, OWNER.id);
@@ -198,6 +233,7 @@ test("every account write has an action, a schema, a body limit and audits input
   const t = setup();
   const writes = STUDIO_API_V1_ROUTES.filter(r => r.method === "POST" && r.path.startsWith("/users/"));
   assert.deepEqual(writes.map(r => r.action).sort(), ["users.block", "users.consents.revoke", "users.mcp-connections.revoke", "users.sessions.end", "users.sessions.end-all", "users.unblock"]);
+
   for (const route of writes) {
     assert.ok(route.maxBytes > 0 && route.maxBytes <= 4096, route.action);
     const mark = t.mark();
@@ -238,11 +274,13 @@ test("ending one session ends that session and the tokens issued through it, and
 test("a session is ended only for the account it belongs to", async () => {
   const t = setup();
   const mark = t.mark();
+
   for (const [userId, sessionId] of [[BOB.id, "s-" + CAROL.id], [BOB.id, "s-missing"], [CAROL.id, "s-bob-1"]]) {
     const refused = await t.post("/users/sessions/end", { userId, sessionId, confirm: "CONFIRM END SESSION " + sessionId });
     assert.equal(refused.status, 409, sessionId);
     assert.equal(refused.json.error.message, "Unknown session for this account; nothing was ended");
   }
+
   assert.equal(t.all('SELECT "id" FROM "session"').length, 6, "no session was deleted");
   assert.equal(t.all('SELECT "id" FROM "oauthRefreshToken" WHERE "revoked" IS NOT NULL').length, 0);
   assert.deepEqual(t.deliveries(), []);
@@ -288,21 +326,29 @@ test("sign out everywhere notifies exactly the clients a SCIM deprovisioning not
   const t = setup();
   const now = new Date().toISOString(), future = new Date(Date.now() + 3600_000).toISOString();
   const policy = { id: "acme", domain: "acme.example", organizationId: null, enabled: true, linking: true, jit: false, domainVerified: true };
+
   const client = (id, { backchannel = "https://" + id + ".example.test/logout", disabled = 0 } = {}) =>
     t.run('INSERT INTO "oauthClient"("id","clientId","name","redirectUris","disabled","backchannelLogoutUri") VALUES (?,?,?,\'[]\',?,?)', id, id, id, disabled, backchannel);
+
   client("k-access"); client("k-refresh"); client("k-consent"); client("k-revoked"); client("k-disabled", { disabled: 1 }); client("k-unrelated"); client("k-plain", { backchannel: null });
+
   // The same relations for a person an administrator signs out and a person the directory deactivates.
   for (const [id, email] of [["u-signed-out", "out@acme.example"], ["u-deactivated", "off@acme.example"]]) {
     t.run('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (?,?,?,1,?,?,\'user\')', id, id, email, now, now);
+
     const token = (table, clientId, revoked = null) => t.run('INSERT INTO "' + table + '"("id","token","clientId","userId","expiresAt","createdAt","scopes","revoked") VALUES (?,?,?,?,?,?,\'[]\',?)',
       table + id + clientId, table + id + clientId, clientId, id, future, now, revoked);
+
     token("oauthAccessToken", "k-access"); token("oauthRefreshToken", "k-refresh"); token("oauthRefreshToken", "k-revoked", now);
     token("oauthAccessToken", "k-disabled"); token("oauthRefreshToken", "k-plain");
     t.run('INSERT INTO "oauthConsent"("id","clientId","userId","scopes","createdAt","updatedAt") VALUES (?,\'k-consent\',?,\'[]\',?,?)', "consent" + id, id, now, now);
   }
+
   await signOutEverywhere(t.env, { userId: "u-signed-out", confirm: "CONFIRM SIGN OUT EVERYWHERE out@acme.example" }, OWNER.id);
+
   const snap = { id: crypto.randomUUID(), externalId: "ext-off", userName: "off@acme.example", displayName: "Off", emails: [{ value: "off@acme.example" }],
     active: true, deleted: false, revision: 1, groups: [] };
+
   await applyUser(t.env, policy, snap);
   assert.deepEqual(await applyUser(t.env, policy, { ...snap, active: false, revision: 2 }), { changed: true, deprovisioned: true });
   const notified = userId => t.all("SELECT client_id AS client FROM nathan_backchannel_deliveries WHERE user_id=? ORDER BY client_id", userId).map(r => r.client);
@@ -314,9 +360,11 @@ test("sign out everywhere notifies exactly the clients a SCIM deprovisioning not
 
 test("revoking a consent ends only that person's grant for that client", async () => {
   const t = setup();
+
   const verification = (id, userId, clientId, type = "authorization_code") => t.run(
     'INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (?,?,?,unixepoch()+600,unixepoch(),unixepoch())',
     id, id, JSON.stringify({ type, userId, query: { client_id: clientId } }));
+
   verification("target-code", BOB.id, "c-web");
   verification("other-client", BOB.id, "c-cli");
   verification("other-user", CAROL.id, "c-web");
@@ -435,10 +483,12 @@ test("two administrators blocking each other at once: the batch guard lets exact
     // Two granted administrators and no usable owner, so each is the other's only remaining administrator.
     t.run("UPDATE nathan_bootstrap_status SET admin_user_id=NULL, admin_email='gone@example.test'");
     t.run("INSERT INTO nathan_admin_grants(user_id,email,granted_by) VALUES (?,?,'t')", OWNER.id, OWNER.email);
+
     const results = await Promise.allSettled([
       blockAccount(t.env, { userId: CAROL.id, confirm: "CONFIRM BLOCK " + CAROL.email }, OWNER.id),
       blockAccount(t.env, { userId: OWNER.id, confirm: "CONFIRM BLOCK " + OWNER.email }, CAROL.id)
     ]);
+
     assert.deepEqual(results.map(r => r.status).sort(), ["fulfilled", "rejected"], "exactly one block commits");
     assert.match(results.find(r => r.status === "rejected").reason.message, /The last administrator is never blocked/);
     const banned = [OWNER.id, CAROL.id].filter(id => t.ban(id).banned === 1);
@@ -490,6 +540,7 @@ test("an administrator's unblock never lifts a SCIM deprovisioning ban", async (
     [true, "scim", true, SCIM_BAN, true, true]);
   assert.deepEqual(view.block.directory, { connection: "acme", state: "deprovisioned", override: null });
   const mark = t.mark(), feed = t.feed(BOB.id).length;
+
   // Every plain form of the request is refused, whatever it confirms.
   for (const body of [{ confirm: "CONFIRM UNBLOCK " + BOB.email }, { confirm: "CONFIRM UNBLOCK " + BOB.email + " OVERRIDE DIRECTORY acme" },
     { directoryOverride: false, confirm: "CONFIRM UNBLOCK " + BOB.email }, { directoryOverride: true, confirm: "CONFIRM UNBLOCK " + BOB.email },
@@ -498,6 +549,7 @@ test("an administrator's unblock never lifts a SCIM deprovisioning ban", async (
     assert.equal(refused.status, 409, JSON.stringify(body));
     assert.match(refused.json.error.message, body.directoryOverride ? /^Exact confirmation required$/ : /^The directory deactivated this account \(SCIM connection acme\)/, JSON.stringify(body));
   }
+
   assert.deepEqual(t.ban(BOB.id), { banned: 1, reason: SCIM_BAN, expires: null }, "the SCIM ban is still there");
   assert.deepEqual(t.link(), { state: "deprovisioned", scimBanned: 1, cause: null, by: null, at: null }, "and no override was recorded");
   assert.equal(t.feed(BOB.id).length, feed, "nothing reached the change feed");
@@ -564,8 +616,10 @@ test("the statement that clears a ban refuses by itself while a deprovisioning i
   let raced = false;
   t.env.DB.batch = async statements => {
     if (!raced && statements.some(s => /UPDATE "user" SET "banned"=0/.test(s.sql))) { raced = true; t.deprovision({ ban: null }); }
+
     return batch(statements);
   };
+
   await assert.rejects(unblockAccount(t.env, { userId: BOB.id, confirm: "CONFIRM UNBLOCK " + BOB.email }, OWNER.id), /it is still blocked/);
   assert.equal(raced, true);
   assert.equal(t.ban(BOB.id).banned, 1, "the ban was not lifted");
@@ -585,7 +639,13 @@ test("unblock rules: never yourself, and a ban Nathan's SCIM wrote for a link th
 
 test("blockState names the source of a block", () => {
   const link = (state, overrideCause = null) => ({ connection: "acme", scimId: SCIM_ID, state, deleted: 0, scimBanned: 1, overrideCause, overrideBy: overrideCause ? "u-x" : null, overrideAt: overrideCause ? 1 : null });
-  const of = (user, l = null) => { const s = blockState({ banned: null, banReason: null, banExpires: null, ...user }, l); return [s.blocked, s.source, s.deprovisioned]; };
+
+  const of = (user, l = null) => {
+    const s = blockState({ banned: null, banReason: null, banExpires: null, ...user }, l);
+
+    return [s.blocked, s.source, s.deprovisioned];
+  };
+
   assert.deepEqual(of({}), [false, null, false]);
   assert.deepEqual(of({ banned: 1, banReason: "x" }), [true, "administrator", false]);
   assert.deepEqual(of({ banned: "1", banReason: SCIM_BAN }, link("deprovisioned")), [true, "scim", true]);
@@ -602,6 +662,7 @@ test("grant preview matches the actual policy after removal and preserves an ove
   const read = async () => Object.fromEntries((await account(t)).access.applications.map(a => [a.id, a]));
   t.run("INSERT INTO nathan_rbac_roles(app_id,key) VALUES ('notes','editor')");
   t.run("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes','notes:write')");
+
   for (const key of ["notes:read", "notes:write"])
     t.run("INSERT INTO nathan_rbac_role_permissions(app_id,role_key,permission_key) VALUES ('notes','editor',?)", key);
   t.run("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES ('g3','notes','editor','user',?,'t')", BOB.id);
@@ -617,6 +678,7 @@ test("grant preview matches the actual policy after removal and preserves an ove
   assert.deepEqual(await read(), before);
   t.run("DELETE FROM nathan_rbac_grants WHERE id='g3'");
   const after = (await read()).notes;
+
   for (const field of ["allowed", "roles", "permissions", "reason"]) assert.deepEqual(after[field], direct[field]);
   assert.equal(previewWithoutGrant(BOB.id, after, 0).allowed, false);
   t.run("UPDATE nathan_applications SET access_mode='any_signed_in' WHERE id='notes'");
@@ -635,6 +697,7 @@ async function checkNotesRemoval(t, type, grantId, reason) {
   t.run("DELETE FROM nathan_rbac_grants WHERE id=?", grantId);
   const after = await read();
   assert.equal(after.reason, reason);
+
   for (const field of ["allowed", "reason", "permissions", "roles"]) assert.deepEqual(preview[field], after[field]);
   assert.deepEqual(preview.lost, ["notes:read"]);
 }

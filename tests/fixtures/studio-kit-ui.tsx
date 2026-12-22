@@ -3,7 +3,6 @@
  * bundles this file with esbuild. Every component is rendered the way Studio renders it: inside an
  * island, through renderPage(), so the page's own CSP checks run over its markup.
  */
-import type { ReactElement } from "react";
 import { renderPage } from "../../src/ui/render.tsx";
 import { Island } from "../../src/ui/island.tsx";
 import {
@@ -12,17 +11,21 @@ import {
 } from "../../src/ui/pages/studio/kit.tsx";
 
 export { rewriteTags } from "../../src/ui/csp-styles.ts";
+
 export { currentTab, toast, STEP_UP_FALLBACK } from "../../src/ui/pages/studio/kit.tsx";
+
 export { ApiError, apiGet, apiPost, setStepUpHandler, onSteppedUp, notifySteppedUp } from "../../src/ui/pages/studio/api.ts";
 
 const SERVER = "https://notes.example.com/mcp";
+
 const ROWS = [
   { id: "u1", email: "ada@example.com", role: "Owner" },
   { id: "u/2", email: "<img src=x onerror=alert(1)>@example.com", role: "Administrator" }
 ];
+
 const noop = () => {};
 
-const CASES: Record<string, () => ReactElement> = {
+const CASES = {
   list: () => <ResourceList label="Administrators" rows={ROWS} rowKey={r => r.id} rowLabel={r => r.email}
     columns={[{ key: "email", label: "Email" }, { key: "role", label: "Role" }]} filter={(r, q) => r.email.includes(q)}
     rowHref={r => "#/people/directory/" + encodeURIComponent(r.id)} rowMenu={() => [{ label: "Revoke", destructive: true, onSelect: noop }]}

@@ -17,11 +17,15 @@ export function mcpRefusalMessage(error: unknown) {
   // These messages can quote the admin's own input (e.g. "Unknown permission <scope>"); cap them.
   return error instanceof Error && /^(Invalid|Unknown|Explicit|Give|Too many)/.test(error.message) ? error.message.slice(0, 200) : "MCP change rejected";
 }
-const refusal = (error: unknown) => rejected(mcpRefusalMessage(error));
+
+const refusal: NonNullable<StudioRoute["refusal"]> = error => rejected(mcpRefusalMessage(error));
+
 /** A read of something that is not there is 404; a malformed query the schema let through is 400. */
-function readRefusal(error: unknown) {
+const readRefusal: NonNullable<StudioRoute["refusal"]> = error => {
   if (error instanceof Error && /^Unknown /.test(error.message)) return studioError(404, "not_found", "Unknown MCP server");
+
   if (error instanceof Error && /^Invalid /.test(error.message)) return studioError(400, "validation_failed", error.message.slice(0, 200));
+
   return studioError(503, "unavailable", "MCP servers are unavailable");
 }
 

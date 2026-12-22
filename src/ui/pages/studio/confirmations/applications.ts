@@ -30,9 +30,11 @@ export const clients = {
     const rotate = op === "rotate";
     const title = rotate ? "Rotate client secret" : op === "redirects" ? "Replace redirect URIs" : "Delete OAuth client";
     const count = (n: number, item: string) => `${n} ${item}${n === 1 ? "" : "s"}`;
+
     const details = rotate
       ? `The current secret for ${id} stops working immediately. Consents and tokens are kept.${impact.pendingHandoffs ? ` Pending deliveries canceled: ${impact.pendingHandoffs}.` : ""}`
       : `${op === "delete" ? "Delete" : "Change the exact callbacks for"} ${id}? This ends ${count(impact.consents, "consent")}, ${count(impact.refreshTokens, "refresh token")} and ${count(impact.accessTokens, "stored access token")}. ${impact.note}`;
+
     return { title, phrase: impact.confirm[op], typed: true, destructive: true, question: details };
   }
 };

@@ -35,6 +35,7 @@ export function SignInDomains() {
   const list = useLoad(loadRealm);
   const action = useAction();
   const [registering, setRegistering] = useState<"one" | "batch" | null>(null);
+
   return <Panel title="Domains">
     {action.view}
     <Loaded state={list}>{data => data.realm ? <>
@@ -53,8 +54,10 @@ export function SignInDomains() {
           </Row>}
           rowMenu={row => {
             const clientId = row.clientId;
+
             if (!clientId || !["disabled", "registered"].includes(row.status)) return [];
             const disable = row.status === "registered";
+
             return [{ label: disable ? "Disable client" : "Enable client", destructive: disable,
               onSelect: () => void action.run(() => apiPost("/clients/status", { clientId, disabled: disable }), {
                 confirm: clients.status(clientId, disable), message: disable ? "Client disabled" : "Client enabled", after: () => { void list.reload(); }
@@ -68,6 +71,7 @@ export function SignInDomains() {
       </Section>
       {registering ? <RegisterDomain apex={data.realm.apex} batch={registering === "batch"} onClose={saved => {
         setRegistering(null);
+
         if (saved) void list.reload();
       }} /> : null}
     </> : <EmptyState title="No verified domain configured" description="Verify domain ownership through the Cloudflare installer or Nathan CLI first." />}</Loaded>
@@ -82,15 +86,19 @@ interface NewDomainClient {
   client_secret?: string;
   clientSecret?: string;
 }
+
 interface DomainOutcome { hostname: string; client?: NewDomainClient; error?: string }
 
 function RegisterDomain({ apex, batch, onClose }: { apex: string; batch: boolean; onClose: (saved: boolean) => void }) {
-  const f = useFields({ hosts: "", kind: "web" as keyof typeof KINDS, callbackPath: "/auth/callback", publicClient: false });
+  const f = useFields<{ hosts: string; kind: keyof typeof KINDS; callbackPath: string; publicClient: boolean }>({ hosts: "", kind: "web", callbackPath: "/auth/callback", publicClient: false });
   const { hosts, kind, callbackPath, publicClient } = f.values;
+
   const changeKind = (next: keyof typeof KINDS) => f.setValues(v => ({
     ...v, kind: next, callbackPath: next === "gateway" ? "/__nathan/callback" : "/auth/callback", publicClient: next !== "gateway" && v.publicClient
   }));
+
   const confirmation = batch ? confirmations.batch() : confirmations.register();
+
   return <Wizard open title={confirmation.title} onClose={onClose} submitLabel={confirmation.confirmLabel} resultTitle="Hostname registration results"
     steps={[
       { id: "hostnames", title: batch ? "Approved hostnames" : "Hostname", valid: Boolean(hosts.trim()), render: () => batch
@@ -108,8 +116,10 @@ function RegisterDomain({ apex, batch, onClose }: { apex: string; batch: boolean
       </> }
     ]} onSubmit={async () => {
       const settings = { kind, callbackPath, publicClient };
+
       if (batch) return (await apiPost<{ results: DomainOutcome[] }>("/realm/clients/batch", { hostnames: hosts, ...settings, confirm: confirmation.phrase })).results;
       const client = await apiPost<NewDomainClient>("/realm/clients", { hostname: hosts.trim().toLowerCase(), ...settings });
+
       return [{ hostname: client.hostname, client }];
     }} result={outcomes => <>
       <Prose>Configure each application’s exact callback and store its one-time secret before enabling its client.</Prose>

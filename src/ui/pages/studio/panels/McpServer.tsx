@@ -54,14 +54,17 @@ export function McpServer({ tabId = null }: { tabId?: string | null }) {
     <Prose><a href="#/mcp">Remote MCP authorization</a> manages the other servers that use Nathan for sign-in and consent.</Prose>
   </Panel>;
 }
+
 function Tools({ tools, deployment, onRefresh }: { tools: any[]; deployment?: NonNullable<Inventory["toolSwitches"]>["deployment"]; onRefresh: () => void }) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const action = useAction();
   const rows = tools.filter(t => [t.name, t.title, t.description].join(" ").toLowerCase().includes(query.toLowerCase()));
   const detail = tools.find(t => t.name === selected);
+
   const updateSwitch = (tool: { name: string; switchedOff?: boolean }) => {
     const off = !tool.switchedOff;
+
     return action.run(confirm => apiPost<{ deploymentAllows: boolean }>("/mcp/server/tools", { op: off ? "tool.off" : "tool.restore", name: tool.name, confirm }),
       { confirm: mcp.adminToolSwitch(tool.name, off), message: result => off ? "Tool switched off" : result.deploymentAllows ? "Deployment setting restored" : "Tool remains disabled by the deployment", after: onRefresh });
   };

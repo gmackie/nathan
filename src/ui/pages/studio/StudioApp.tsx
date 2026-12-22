@@ -48,6 +48,7 @@ export function studioRoute(hash: string): StudioRoute | null {
 /** The address a route is shown under. An area with one page is just `#/area`. */
 export function canonicalHash(route: StudioRoute): string {
   const area = STUDIO_AREAS.find(a => a.id === route.area);
+
   return area && area.pages.length === 1 && route.id === null ? routeHref({ area: route.area }) : routeHref(route);
 }
 
@@ -71,14 +72,17 @@ interface NavEntry { key: string; label: string; href: string; icon?: AreaIcon; 
 function areaEntries(area: StudioArea, flags: Pick<StudioContext, "fleet" | "fleetChild">, route: StudioRoute): NavEntry[] {
   const entries: NavEntry[] = [];
   const here = route.area === area.id;
+
   for (const page of visiblePages(area, flags)) {
     const pinned = page.pinned ?? [];
     const onPinned = here && route.page === page.id && pinned.some(pin => pin.id === route.id);
     entries.push({ key: page.id, label: page.label, href: routeHref({ area: area.id, page: page.id }), icon: page.icon,
       active: here && route.page === page.id && !onPinned });
+
     for (const pin of pinned) entries.push({ key: page.id + "/" + pin.id, label: pin.label, icon: pin.icon,
       href: routeHref({ area: area.id, page: page.id, id: pin.id }), active: here && route.page === page.id && route.id === pin.id });
   }
+
   return entries;
 }
 
@@ -103,9 +107,11 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
     const follow = () => {
       // No hash is Home. A hash that is not a route (an in-page anchor, an unknown page) changes nothing.
       const next = location.hash && location.hash !== "#" ? studioRoute(location.hash) : HOME;
+
       if (!next) return;
       setRoute(next);
       window.scrollTo(0, 0);
+
       // An old link (#/groups/team, #/mcp-server/tools) is shown under its new address.
       if (location.hash && location.hash !== canonicalHash(next))
         history.replaceState(null, "", location.pathname + location.search + canonicalHash(next));
@@ -119,13 +125,17 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
     const shortcut = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setSearching(v => !v); }
     };
+
     addEventListener("keydown", shortcut);
+
     return () => removeEventListener("keydown", shortcut);
   }, []);
+
   // NATH-16: the one-time admission upgrade notice; quietly absent when it cannot be read.
   const refreshNotice = useCallback(() => {
     apiGet("/admission").then((v: any) => setNotice(typeof v?.upgradeNotice === "string" ? v.upgradeNotice : null)).catch(() => setNotice(null));
   }, []);
+
   useEffect(refreshNotice, [refreshNotice]);
   const openPalette = useCallback(() => setSearching(true), []);
 
@@ -160,6 +170,7 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
               {STUDIO_AREAS.map(a => {
                 const current = a.id === area.id;
                 const children = current ? entries : [];
+
                 return (
                   <Sidebar.MenuItem key={a.id}>
                     <Sidebar.MenuButton href={routeHref({ area: a.id })} icon={a.icon} active={current}
@@ -229,6 +240,7 @@ function Shell({ email, issuerOrigin, fleet = false, fleetChild = false, classCh
 /** The fifth slot of the phone navigation: opens the sidebar, where the other areas and every page are. */
 function MoreAreas({ active }: { active: boolean }) {
   const { setOpenMobile } = useSidebar();
+
   return <button type="button" aria-current={active ? "page" : undefined} onClick={() => setOpenMobile(true)}>
     <List size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} /><span>More</span></button>;
 }

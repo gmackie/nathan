@@ -26,13 +26,17 @@ export interface RowAction {
   disabled?: boolean;
 }
 
+const iconButtonProps = { variant: "ghost", size: "sm", "shape": "square" } as const;
+
 export function RowMenu({ label, actions }: { label: string; actions: readonly (RowAction | null | undefined | false)[] }) {
   const items = actions.filter((a): a is RowAction => Boolean(a));
+
   if (!items.length) return null;
   const firstDestructive = items.findIndex(a => a.destructive);
+
   return (
     <DropdownMenu>
-      <DropdownMenu.Trigger render={<Button variant="ghost" size="sm" shape="square" aria-label={label}
+      <DropdownMenu.Trigger render={<Button {...iconButtonProps} aria-label={label}
         icon={<DotsThree size={ICON_SIZE} weight={ICON_WEIGHT} {...iconA11y()} />} />} />
       <DropdownMenu.Content align="end">
         {items.map((action, i) => [

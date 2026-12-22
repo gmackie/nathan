@@ -6,6 +6,7 @@ import { CheckField, DataTable, Form, Loaded, Prose, Row, Section, SelectField, 
 const CREATE = { any_user: "Any approved app user", admins: "Instance administrators with passkeys" } as const;
 const ROLES = { owner: "Owner", admin: "Admin", member: "Member", guest: "Guest" } as const;
 const PRINCIPALS = { user: "User subject", group: "Group ID" } as const;
+
 type Settings = {
   profile: { tenantCreation: keyof typeof CREATE; accountInvitations: number } | null;
   tenants: { key: string; name: string; disabled: number }[];
@@ -14,27 +15,39 @@ type Settings = {
 
 export function AppTenants({ app }: { app: string }) {
   const overview = useLoad(() => apiGet<Settings>("/app-tenants", { app }), [app]);
+
   return <Section title="Tenants">
     <Loaded state={overview}>{data => <TenantSettings app={app} data={data} reload={overview.reload} />}</Loaded>
   </Section>;
 }
 
-function TenantSettings({ app, data, reload }: { app: string; data: Settings; reload: () => Promise<unknown> }) {
+/** Fields one tenant administration request sends besides op, app and confirm. */
+type TenantFields = Record<string, string | boolean>;
+
+function TenantSettings({ app, data, reload }: { app: string; data: Settings; reload: () => Promise<Settings | undefined> }) {
   const action = useAction();
+
+  // SAFETY: "user" and "member" are keys of PRINCIPALS and ROLES; the casts only widen the field types.
   const f = useFields({
     tenantCreation: data.profile?.tenantCreation ?? "admins", accountInvitations: data.profile?.accountInvitations === 1,
     clientId: "", backchannelLogoutUri: "", machineName: "", write: true,
     key: "", name: "", principalId: "", principalType: "user" as keyof typeof PRINCIPALS, role: "member" as keyof typeof ROLES
   });
+
   const busy = action.outcome.kind === "busy";
-  const submit = (op: string, fields: Record<string, unknown>, title: string, question: string, phrase: string, destructive = false) => {
+
+  const submit = (op: string, fields: TenantFields, title: string, question: string, phrase: string, destructive = false) => {
     if (busy) return;
+
     return action.run(confirm => apiPost("/app-tenants", { op, app, ...fields, confirm }),
       { confirm: { title, question, phrase, destructive, typed: destructive }, after: async () => { await reload(); } });
   };
+
   const key = f.values.key.trim();
-  const tenantChange = (op: string, fields: Record<string, unknown>, title: string, question: string, destructive = false, tenant = key) =>
+
+  const tenantChange = (op: string, fields: TenantFields, title: string, question: string, destructive = false, tenant = key) =>
     submit(op, { key: tenant, ...fields }, title, question, "CONFIRM " + op + " " + app + "/" + tenant, destructive);
+
   const memberChange = (revoke: boolean) => tenantChange(revoke ? "tenant_grant.revoke" : "tenant_grant.create", {
     role: f.values.role, principalType: f.values.principalType, principalId: f.values.principalId.trim()
   }, revoke ? "Revoke workspace role" : "Grant workspace role",
@@ -83,7 +96,7 @@ function TenantSettings({ app, data, reload }: { app: string; data: Settings; re
           columns={[{ key: "name", label: "Name" }, { key: "id", label: "Client ID" }, { key: "kind", label: "Kind" },
             { key: "disabled", label: "Status", render: row => row.disabled ? "Disabled" : "Enabled" }]} />
         <Form onSubmit={() => submit("client.app", { clientId: f.values.clientId.trim(),
-          ...(f.values.backchannelLogoutUri.trim() ? { backchannelLogoutUri: f.values.backchannelLogoutUri.trim() } : {})
+          ...(f.values.backchannelLogoutUri.trim() && { backchannelLogoutUri: f.values.backchannelLogoutUri.trim() })
         }, "Bind OIDC client", "This gives the client Kanbanger claims and ends its existing grants.",
         "CONFIRM BIND CLIENT " + f.values.clientId.trim() + " TO " + app)}>
           <TextField label="Confidential OIDC client ID" {...f.text("clientId")} />

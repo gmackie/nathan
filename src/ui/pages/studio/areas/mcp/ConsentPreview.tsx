@@ -4,11 +4,13 @@ import { apiPost } from "../../api.ts";
 import { CheckField, Code, ErrorBanner, Notice, PersonPicker, Prose, Row, ScopePicker, SelectField, type PickedPerson, type PickedScope } from "../../kit.tsx";
 
 interface PreviewScope { scope: string; label: string; description: string; group: string; requires: string[]; sensitive: boolean; adminOnly: boolean }
+
 interface Preview {
   wouldShow: boolean;
   view: { clientName: string; redirectOrigin: string; resourceName: string; resource: string; issuer?: string;
     full: string | null; entries: PreviewScope[]; offered: string[]; checked: string[]; unavailable: string[] };
 }
+
 export interface ConsentDraft { name?: string; scopes?: Record<string, Omit<PreviewScope, "scope">>; permissions?: Record<string, string> }
 
 export function ConsentPreview({ identifier, draft, available }: { identifier: string; draft?: ConsentDraft; available: readonly PickedScope[] }) {
@@ -22,16 +24,20 @@ export function ConsentPreview({ identifier, draft, available }: { identifier: s
   const input = { identifier, draft, viewer: viewer === "person" ? undefined : viewer, scope, email };
   const version = JSON.stringify(input);
   const disabled = viewer === "person" && !email;
+
   const run = async () => {
     if (busy || disabled) return;
     setBusy(true);
     setResult(null);
+
     try {
       setResult({ version, preview: await apiPost<Preview>("/mcp/servers/consent-preview", input) });
     } catch (reason) { setResult({ version, error: reason instanceof Error ? reason : new Error("Could not preview consent") }); }
     finally { setBusy(false); }
   };
+
   const shown = result?.version === version ? result : null;
+
   return <details>
     <summary>{draft ? "Preview this scope’s consent" : "Preview consent"}</summary>
     <div className="nathan-stack">
@@ -53,11 +59,13 @@ function ConsentChoices({ preview }: { preview: Preview }) {
   const checked = new Set(view.checked);
   const offered = new Set(view.offered);
   const groups = new Map<string, PreviewScope[]>();
+
   for (const entry of view.entries) if (offered.has(entry.scope)) {
     const group = groups.get(entry.group) ?? [];
     group.push(entry);
     groups.set(entry.group, group);
   }
+
   return <div className="nathan-stack">
     <Prose><strong>{view.clientName}</strong> wants to use <strong>{view.resourceName}</strong> at <Code>{view.resource}</Code>.
       After consent, the browser returns to <Code>{view.redirectOrigin}</Code>.</Prose>

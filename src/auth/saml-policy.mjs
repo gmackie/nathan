@@ -130,6 +130,7 @@ export function certificateSwapStatements(providerId, previousCertificates, cert
 // Anonymous page loads learn only whether there is at least one route.
 const samlRoutes = 'SELECT c.provider_id AS id FROM nathan_saml_connections c JOIN "ssoProvider" p ON p."providerId"=c.provider_id ' +
   'WHERE c.enabled=1 AND p."domainVerified"=1 AND p."samlConfig" IS NOT NULL';
+
 const oidcRoutes = 'SELECT "providerId" AS id FROM "ssoProvider" WHERE "domainVerified"=1 AND "oidcConfig" IS NOT NULL AND "samlConfig" IS NULL';
 
 export async function hasSsoConnection(db) {

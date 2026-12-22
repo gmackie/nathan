@@ -450,9 +450,11 @@ test("Studio: installations that had accounts before 0017 get a one-time notice 
   await db.prepare("UPDATE nathan_security_audit SET target='existing-users' WHERE action='admission_default_invitation_only'").run();
   await db.prepare("DELETE FROM nathan_security_audit WHERE action='admission_mode_change'").run();
   assert.match((await view()).upgradeNotice, /invitation.*SCIM just-in-time/s);
+
   // NATH-39: the Kumo Studio shows the notice above every panel, linking to the admission panel.
   const { code } = await studioShell((u, i) => mf.dispatchFetch(u, i), ORIGIN,
     await mf.dispatchFetch(ORIGIN + "/studio", { headers: { Cookie: admin.cookie } }));
+
   assert.match(code, /href:[\w$]+\(\{area:"people",page:"invitations"\}\)[^{}]*"Choose the admission mode"/,
     "the notice links to Invitations");
   assert.match(code, /upgradeNotice/);

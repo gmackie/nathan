@@ -9,11 +9,15 @@ import { configuration, runFleet } from "./lib/fleet-run.mjs";
 import { FleetStop } from "./lib/fleet-client.mjs";
 
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
+
 const server = new McpServer({ name: "nathan-fleet", version: "1.0.0" });
+
 let active,
   state = { phase: "idle" };
+
 const reply = (value, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(value) }], isError });
 const stop = (error) => (error instanceof FleetStop ? error.message : "check_configuration_or_reauthorize");
+
 const confirmation = (action, { plan, forgeServer, forgeAppId }) =>
   "CONFIRM " +
   (action === "prepare" ? "SAME OWNER AND PREPARE " : "DEPLOYED AND ACTIVATE ") +
@@ -39,12 +43,14 @@ server.registerTool(
     try {
       const config = configuration(process.env);
       const plan = await runFleet(config, "plan", { signal: new AbortController().signal, report() {} });
+
       return reply({ ...plan, prepare: confirmation("prepare", config), activate: confirmation("activate", config) });
     } catch (error) {
       return reply({ reason: stop(error) }, true);
     }
   }
 );
+
 server.registerTool(
   "fleet_verify",
   {
@@ -63,6 +69,7 @@ server.registerTool(
     }
   }
 );
+
 server.registerTool(
   "fleet_status",
   {
@@ -72,6 +79,7 @@ server.registerTool(
   },
   async () => reply(state)
 );
+
 server.registerTool(
   "fleet_abort",
   {
@@ -80,9 +88,11 @@ server.registerTool(
   },
   async () => {
     active?.abort();
+
     return reply({ stopping: Boolean(active) });
   }
 );
+
 for (const action of ["prepare", "activate"]) {
   server.registerTool(
     "fleet_" + action,
@@ -101,15 +111,19 @@ for (const action of ["prepare", "activate"]) {
     },
     async ({ confirm, retryApproval }) => {
       if (active) return reply({ reason: "run_in_progress" }, true);
+
       try {
         const config = configuration(process.env);
+
         if (!config.writes || confirm !== confirmation(action, config))
           return reply({ reason: "operator_confirmation_required" }, true);
         active = new AbortController();
         const { signal } = active;
+
         const report = (phase) => {
           state = { action, phase, running: true };
         };
+
         void runFleet(config, action, { signal, report, retry: retryApproval })
           .then(
             (result) => {
@@ -122,6 +136,7 @@ for (const action of ["prepare", "activate"]) {
           .finally(() => {
             active = undefined;
           });
+
         return reply(state);
       } catch (error) {
         return reply({ reason: stop(error) }, true);
@@ -129,5 +144,7 @@ for (const action of ["prepare", "activate"]) {
     }
   );
 }
+
 process.stdin.once("end", () => active?.abort());
+
 await server.connect(new StdioServerTransport());

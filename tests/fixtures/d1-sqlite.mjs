@@ -25,7 +25,13 @@ export function d1(db) {
       this.statements += statements.length;
       db.exec("BEGIN");
       try {
-        const out = statements.map(s => ({ results: db.prepare(s.sql).all(...s.params).map(plain), success: true }));
+        // Like D1, each result reports how many rows a write changed (meta.changes).
+        const out = statements.map(s => {
+          const results = db.prepare(s.sql).all(...s.params).map(plain);
+          const changes = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(s.sql) ? Number(db.prepare("SELECT changes() AS n").get().n) : 0;
+
+          return { results, success: true, meta: { changes } };
+        });
         db.exec("COMMIT");
         return out;
       } catch (error) { db.exec("ROLLBACK"); throw error; }

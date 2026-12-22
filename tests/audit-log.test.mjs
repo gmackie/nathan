@@ -9,6 +9,7 @@ import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
 
 const { searchAudit, auditFacets, exportAudit, recordActivity, prefixEnd, csvCell, AuditQueryError, AUDIT_PAGE, AUDIT_EXPORT } =
   await import("../src/auth/audit-log.ts");
+
 const { handleStudioApiV1, STUDIO_API_V1 } = await import("../src/auth/studio-api/index.ts");
 const { recentAudit } = await import("../src/auth/admin-service.ts");
 
@@ -20,24 +21,48 @@ function setup() {
   db.exec("DELETE FROM nathan_security_audit");
   const seen = [];
   const inner = d1(db);
+
   // Records every statement that runs, so a test can ask SQLite for its query plan.
   const wrap = statement => ({
     ...statement,
     bind: (...values) => wrap(statement.bind(...values)),
-    first: () => { seen.push(statement); return statement.first(); },
-    all: () => { seen.push(statement); return statement.all(); },
-    run: () => { seen.push(statement); return statement.run(); }
+    first: () => {
+      seen.push(statement);
+
+      return statement.first();
+    },
+    all: () => {
+      seen.push(statement);
+
+      return statement.all();
+    },
+    run: () => {
+      seen.push(statement);
+
+      return statement.run();
+    }
   });
-  const env = { NATHAN_ISSUER: ISSUER, DB: { prepare: sql => wrap(inner.prepare(sql)), batch: list => { seen.push(...list); return inner.batch(list); } } };
+
+  const env = { NATHAN_ISSUER: ISSUER, DB: { prepare: sql => wrap(inner.prepare(sql)), batch: list => {
+    seen.push(...list);
+
+    return inner.batch(list);
+  } } };
+
   let n = 0;
+
   const add = (actor, action, target, outcome = "succeeded", at = 1_700_000_000) => {
     const id = "evt-" + String(++n).padStart(5, "0");
     db.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome,created_at) VALUES (?,?,?,?,?,?)").run(id, actor, action, target, outcome, at);
+
     return id;
   };
+
   const plan = statement => db.prepare("EXPLAIN QUERY PLAN " + statement.sql).all(...statement.params).map(row => row.detail).join("\n");
+
   return { db, env, add, seen, plan, rows: () => db.prepare("SELECT * FROM nathan_security_audit ORDER BY rowid").all().map(r => ({ ...r })) };
 }
+
 const ids = result => result.events.map(e => e.id);
 
 test("search filters by actor, action, target prefix, outcome and time range, newest first", async () => {
@@ -90,11 +115,13 @@ test("a target prefix is matched literally: wildcards, the last code points and 
 
 test("invalid filters, limits and cursors are refused without repeating the value", async () => {
   const t = setup();
+
   const refused = async input => {
     const error = await searchAudit(t.env, input).then(() => null, e => e);
     assert.ok(error instanceof AuditQueryError, JSON.stringify(input));
     assert.doesNotMatch(error.message, /evil/);
   };
+
   await refused({ actor: "evil\u0000" });
   await refused({ target: "evil\uD800" });
   await refused({ action: "evil".repeat(40) });
@@ -112,11 +139,13 @@ test("invalid filters, limits and cursors are refused without repeating the valu
 test("cursor paging is a snapshot: every row once, in order, and no row inserted between or during pages", async () => {
   const t = setup();
   const original = [];
+
   // Many rows share a second, so the row sequence has to break the tie.
   for (let i = 0; i < 130; i++) original.push(t.add(i % 3 ? "u-admin" : "u-other", "act", "target-" + i, "succeeded", 1000 + Math.floor(i / 20)));
   const seen = [];
   let result = await searchAudit(t.env, { limit: "17" }), pages = 1, inserted = 0;
   seen.push(...ids(result));
+
   while (result.nextCursor) {
     const reading = searchAudit(t.env, { limit: "17", cursor: result.nextCursor });
     // A writer runs while the page is being read (the D1 stand-in yields at every await) ...
@@ -131,6 +160,7 @@ test("cursor paging is a snapshot: every row once, in order, and no row inserted
     assert.equal(result.hasMore, result.nextCursor !== null);
     pages++;
   }
+
   assert.ok(pages >= 8 && inserted >= 35);
   assert.deepEqual(seen, [...original].reverse(), "exactly the rows that existed at the first page, once each, newest first");
   // A new search sees the rows written meanwhile.
@@ -139,15 +169,18 @@ test("cursor paging is a snapshot: every row once, in order, and no row inserted
 
 test("a filtered search pages the same way", async () => {
   const t = setup();
+
   for (let i = 0; i < 60; i++) t.add(i % 2 ? "u-admin" : "u-other", "act", "t" + i, "succeeded", 2000 + (i % 4));
   const order = t.db.prepare("SELECT id FROM nathan_security_audit WHERE actor='u-admin' ORDER BY created_at DESC, rowid DESC").all().map(r => r.id);
   const seen = [];
   let cursor;
+
   do {
-    const result = await searchAudit(t.env, { actor: "u-admin", limit: "7", ...(cursor ? { cursor } : {}) });
+    const result = await searchAudit(t.env, { actor: "u-admin", limit: "7", ...(cursor && { cursor }) });
     t.add("u-admin", "act", "new", "succeeded", 2003); t.add("u-admin", "act", "old", "succeeded", 1999);
     seen.push(...ids(result)); cursor = result.nextCursor;
   } while (cursor);
+
   assert.deepEqual(seen, order);
 });
 
@@ -155,6 +188,7 @@ test("facets list every action and outcome, the most active recent actors, and t
   const t = setup();
   assert.deepEqual(await auditFacets(t.env), { actions: [], outcomes: [], actors: [], truncated: { actions: false, outcomes: false }, oldest: null, newest: null });
   t.db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (\'u-admin\',\'A\',\'admin@example.test\',1,0,0)').run();
+
   for (let i = 0; i < 5; i++) t.add("u-admin", "admin_grant", "x", "succeeded", 100 + i);
   t.add("scim:acme", "scim_user_deprovision", "acme:u", "succeeded", 50);
   t.add("u-admin", "client_status", "c", "failed", 900);
@@ -169,6 +203,7 @@ test("facets list every action and outcome, the most active recent actors, and t
 
 test("an export is bounded, flags what it left out, continues from its cursor and is itself audited", async () => {
   const t = setup();
+
   for (let i = 0; i < 30; i++) t.add("u-admin", "act", "target-" + i, i % 2 ? "succeeded" : "failed", 100 + i);
   const before = t.rows().length;
 
@@ -204,6 +239,7 @@ test("an export is bounded, flags what it left out, continues from its cursor an
     await assert.rejects(exportAudit(t.env, bad, "u-admin"), AuditQueryError);
     assert.deepEqual(t.rows().slice(count).map(r => [r.action, r.target, r.outcome]), [["audit_export", "-", "rejected"]]);
   }
+
   assert.equal((await exportAudit(t.env, { format: "json", limit: AUDIT_EXPORT.max }, "u-admin")).limit, AUDIT_EXPORT.max);
 });
 
@@ -213,14 +249,17 @@ test("an export returns nothing when its audit row cannot be written", async () 
   const prepare = t.env.DB.prepare;
   t.env.DB.prepare = sql => {
     if (/^INSERT INTO nathan_security_audit/.test(sql)) throw Error("D1 unavailable");
+
     return prepare(sql);
   };
+
   await assert.rejects(exportAudit(t.env, { format: "json" }, "u-admin"), /D1 unavailable/);
 });
 
 test("CSV cells are always quoted and a formula is defused", () => {
   assert.equal(csvCell('a "quoted", value'), '"a ""quoted"", value"');
   assert.equal(csvCell("line\nbreak"), '"line\nbreak"');
+
   for (const formula of ["=HYPERLINK(\"https://evil.example\")", "+1", "-1", "@SUM(A1)", "\tx", "\rx"])
     assert.ok(csvCell(formula).startsWith("\"'"), formula);
   assert.equal(csvCell("user=1"), '"user=1"');
@@ -255,10 +294,12 @@ test("a record's activity: its own rows, rows that start with its id, and for a 
 
   const paged = [];
   let cursor;
+
   do {
-    const result = await recordActivity(t.env, { id: "u-bob", kind: "user", limit: "3", ...(cursor ? { cursor } : {}) });
+    const result = await recordActivity(t.env, { id: "u-bob", kind: "user", limit: "3", ...(cursor && { cursor }) });
     paged.push(...ids(result)); cursor = result.nextCursor;
   } while (cursor);
+
   assert.deepEqual(paged, ids(person));
   await assert.rejects(recordActivity(t.env, { id: "" }), AuditQueryError);
   await assert.rejects(recordActivity(t.env, { id: "u", kind: "nope" }), AuditQueryError);
@@ -269,15 +310,23 @@ test("migration 0057: every filter and a record's activity read an index, and fi
   const indexes = t.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='nathan_security_audit' AND name LIKE 'nathan_%' ORDER BY name").all().map(r => r.name);
   assert.deepEqual(indexes, ["nathan_security_audit_action_idx", "nathan_security_audit_actor_idx", "nathan_security_audit_created_idx",
     "nathan_security_audit_outcome_idx", "nathan_security_audit_target_idx"]);
+
   for (let i = 0; i < 400; i++) t.add("u-" + (i % 7), "act-" + (i % 5), "target-" + i, i % 9 ? "succeeded" : "failed", 1000 + i);
-  const planOf = async run => { t.seen.length = 0; await run(); return t.plan(t.seen.find(s => /FROM nathan_security_audit/.test(s.sql) && /ORDER BY created_at DESC, rowid DESC LIMIT/.test(s.sql))); };
+
+  const planOf = async run => {
+    t.seen.length = 0; await run();
+
+    return t.plan(t.seen.find(s => /FROM nathan_security_audit/.test(s.sql) && /ORDER BY created_at DESC, rowid DESC LIMIT/.test(s.sql)));
+  };
 
   for (const [filter, index] of [[{ actor: "u-1" }, "actor"], [{ action: "act-1" }, "action"], [{ outcome: "failed" }, "outcome"], [{ target: "target-1" }, "target"]]) {
     const plan = await planOf(() => searchAudit(t.env, { ...filter, cursor: "1200.300.400" }));
     assert.match(plan, new RegExp("USING INDEX nathan_security_audit_" + index + "_idx"), JSON.stringify(filter) + "\n" + plan);
     assert.doesNotMatch(plan, /SCAN nathan_security_audit(?! USING)/, plan);
+
     if (index !== "target") assert.doesNotMatch(plan, /TEMP B-TREE/, "an exact filter pages straight off its index\n" + plan);
   }
+
   const record = await planOf(() => recordActivity(t.env, { id: "u-1", kind: "user" }));
   assert.match(record, /nathan_security_audit_target_idx/, record);
   assert.match(record, /nathan_security_audit_actor_idx/, record);
@@ -285,6 +334,7 @@ test("migration 0057: every filter and a record's activity read an index, and fi
 
   t.seen.length = 0;
   await auditFacets(t.env);
+
   for (const statement of t.seen.filter(s => /WITH RECURSIVE/.test(s.sql)))
     assert.match(t.plan(statement), /USING COVERING INDEX nathan_security_audit_(action|outcome)_idx/, t.plan(statement));
 });
@@ -292,6 +342,7 @@ test("migration 0057: every filter and a record's activity read an index, and fi
 // ---- Through the Studio API router ----------------------------------------------------------------
 
 const ADMIN = { id: "u-admin", email: "admin@example.test", emailVerified: true, role: "admin", name: "Admin" };
+
 function studio() {
   const t = setup();
   const run = (sql, ...params) => t.db.prepare(sql).run(...params);
@@ -303,17 +354,23 @@ function studio() {
   run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES ('s-admin',?,'passkey')", ADMIN.id);
   Object.assign(t.env, { NATHAN_ADMIN_EMAILS: ADMIN.email, NATHAN_BOOTSTRAP_REQUIRED: "true", NATHAN_SECURITY_PROFILE: "business", NATHAN_ADMIN_STEPUP_REQUIRED: "true" });
   const auth = { api: { getSession: async ({ headers }) => headers.get("Cookie") === "admin" ? { user: ADMIN, session: { id: "s-admin" } } : null } };
+
   const call = async (path, { method = "GET", body } = {}) => {
     const headers = new Headers({ Cookie: "admin" });
+
     if (method !== "GET") { headers.set("Origin", ISSUER); headers.set("Content-Type", "application/json"); }
+
     const response = await handleStudioApiV1(new Request(ISSUER + STUDIO_API_V1 + path, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body) }), t.env, auth);
+
     return { status: response.status, json: await response.json() };
   };
+
   return { ...t, call };
 }
 
 test("GET /audit is unchanged: the newest 75 rows with the legacy fields", async () => {
   const t = studio();
+
   for (let i = 0; i < 90; i++) t.add("u-admin", "act", "t" + i, "succeeded", 100 + i);
   const response = await t.call("/audit");
   assert.equal(response.status, 200);
@@ -337,6 +394,7 @@ test("record activity can look up the full address of a registered MCP server", 
 
 test("the search, facets, record and export routes answer in the envelope and refuse bad input with 400", async () => {
   const t = studio();
+
   for (let i = 0; i < 9; i++) t.add("u-admin", "act", "u-bob:" + i, "succeeded", 100 + i);
   const search = await t.call("/audit/search?actor=u-admin&limit=4");
   assert.equal(search.status, 200);
@@ -350,6 +408,7 @@ test("the search, facets, record and export routes answer in the envelope and re
     const response = await t.call(bad);
     assert.equal(response.status, 400, bad); assert.equal(response.json.error.code, "validation_failed", bad);
   }
+
   const before = t.rows().length;
   const exported = await t.call("/audit/export", { method: "POST", body: { format: "csv", limit: 5 } });
   assert.equal(exported.status, 200);

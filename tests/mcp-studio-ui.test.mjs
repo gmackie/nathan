@@ -6,9 +6,12 @@ import { build } from "esbuild";
 import "./fixtures/ts-modules.mjs";
 
 await mkdir(".nathan/test-ui", { recursive: true });
+
 const outfile = ".nathan/test-ui/mcp-studio.mjs";
+
 await build({ entryPoints: ["tests/fixtures/mcp-studio-ui.tsx"], outfile, bundle: true, platform: "node", format: "esm",
   jsx: "automatic", packages: "external", logLevel: "error", logOverride: { "module-level-directive": "silent" } });
+
 const ui = await import(pathToFileURL(outfile).href + "?" + Date.now());
 
 const identifier = "https://notes.example.test/mcp";
@@ -26,6 +29,7 @@ test("the command palette searches MCP servers and opens the exact server record
     resources: [{ identifier, name: "Notes", app: "notes" }],
     servers: [{ identifier, name: "Notes", app: "notes" }]
   } }));
+
   const servers = ui.mcpArea.pages.find(page => page.id === "servers");
   const [result] = await servers.find.load("notes");
   assert.equal(fetch.mock.calls[0].arguments[0], "/studio/api/v1/mcp/servers?q=notes&limit=6");
@@ -64,6 +68,7 @@ test("remote MCP records show the exact endpoint, application and routed catalog
   assert.ok(rendered.includes(identifier));
   assert.ok(rendered.includes("Copy MCP endpoint"));
   assert.ok(rendered.includes('href="#/applications/protected/notes"'));
+
   for (const tab of ["overview", "scopes", "tools", "clients", "connections", "activity"])
     assert.ok(rendered.includes(`href="${ui.mcpServerHref(identifier, tab)}"`), tab);
 });
@@ -71,6 +76,7 @@ test("remote MCP records show the exact endpoint, application and routed catalog
 test("tool rows disclose missing mappings and report gate state separately from catalog state", async () => {
   const response = ui.renderRecord(detail, "tools");
   const rendered = await response.text();
+
   for (const text of ["gate unverified", "Scope missing", "notes:delete", "notes_list", "Add tool", "Import from manifest"])
     assert.ok(rendered.includes(text), text);
   assert.equal(response.status, 200);
@@ -81,6 +87,7 @@ test("destructive catalog confirmations match the exact server phrases", async (
   const { mcpConfirmations } = await import("../src/auth/mcp-management.ts");
   const { adminToolConfirmations } = await import("../src/auth/mcp.ts");
   const scope = "notes:read", tool = "notes_list", client = "nmcp_example_client";
+
   for (const [dialog, phrase] of [
     [ui.mcp.scopeDelete(identifier, scope, ""), mcpConfirmations.scopeDelete(identifier, scope)],
     [ui.mcp.scopeRelax(identifier, scope), mcpConfirmations.scopeRelax(identifier, scope)],

@@ -13,12 +13,13 @@ import { createContext, useContext, type ReactNode } from "react";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
 
 type Manager = ReturnType<typeof createKumoToastManager>;
+
 // Created on first use (a render or a click), never while the Worker module loads.
 let manager: Manager | null = null;
 const toasts = (): Manager => manager ??= createKumoToastManager();
 
 const add = (variant: "success" | "error" | "info", title: string, description?: string): void => {
-  toasts().add({ title, description, variant, ...(variant === "error" ? { priority: "high" as const, timeout: 10_000 } : {}) });
+  toasts().add({ title, description, variant, ...(variant === "error" && { priority: "high" as const, timeout: 10_000 }) });
 };
 
 export const toast = {

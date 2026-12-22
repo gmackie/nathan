@@ -36,6 +36,7 @@ const count = (n: number, one: string, many: string) => n + " " + (n === 1 ? one
 export function attentionItems(s: AttentionSources): AttentionItem[] {
   const items: AttentionItem[] = [];
   const b = s.bootstrap;
+
   // The status carries a standing note about what enrollment proves; that is not something to act on.
   if (b && (b.ready === false || (b.configured && b.state !== "complete")))
     items.push({ key: "setup", tone: "error", title: "Finish your administrator setup",
@@ -47,13 +48,17 @@ export function attentionItems(s: AttentionSources): AttentionItem[] {
 
   const g = s.groups?.summary;
   const groups = routeHref({ area: "people", page: "groups" });
+
   if (g?.frozen) items.push({ key: "groups-frozen", tone: "warning", title: count(g.frozen, "group is frozen", "groups are frozen"),
     detail: "A rule computed a large change. It is held until the group's primary owner reviews it.", href: groups, action: "Review held changes" });
+
   if (g?.attestationDue) items.push({ key: "groups-attestation", tone: "warning",
     title: count(g.attestationDue, "group is due for attestation", "groups are due for attestation"),
     detail: "Owners confirm every 90 days that the members, owners and grants are right.", href: groups, action: "Open groups" });
+
   if (g?.withoutOwner) items.push({ key: "groups-owner", tone: "warning", title: count(g.withoutOwner, "group has no owner", "groups have no owner"),
     detail: "Nobody can review or attest a group without a primary owner.", href: groups, action: "Assign owners" });
+
   if (g?.orphaned) items.push({ key: "groups-orphaned", tone: "info", title: count(g.orphaned, "generated group lost its value", "generated groups lost their value"),
     detail: "The attribute value or manager a generator made the group for is gone. The group stays, empty, until you review it.", href: groups, action: "Open groups" });
 

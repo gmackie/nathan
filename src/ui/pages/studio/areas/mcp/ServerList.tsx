@@ -17,9 +17,11 @@ export function ServerList({ issuerOrigin, openSingle }: { issuerOrigin: string;
   const emptyRegistry = page.data?.total === 0 && !query;
   const shortcut = openSingle && !browsing && !page.loading ? singleServerHref(page.data, query) : null;
   const addServer = () => { setBrowsing(true); setAdding(true); };
+
   useEffect(() => {
     if (shortcut) location.replace(shortcut);
   }, [shortcut]);
+
   if (shortcut) return <Panel title="Remote MCP servers"><p role="status">Opening MCP server…</p></Panel>;
 
   return <Panel title="Remote MCP servers">
@@ -33,6 +35,7 @@ export function ServerList({ issuerOrigin, openSingle }: { issuerOrigin: string;
         { key: "state", label: "Status", render: r => {
           const status = enabledStatus(r.enabled);
           const rules = enforcementStatus(r.enforcement);
+
           return <div className="nathan-stack-tight"><Badge variant={status.variant}>{status.label}</Badge><Badge variant={rules.variant}>{rules.label}</Badge></div>;
         } },
         { key: "tools", label: "Tools", render: r => r.counts.tools },

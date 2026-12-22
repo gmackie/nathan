@@ -47,24 +47,31 @@ export interface RouteArea {
 }
 
 const SLUG = /^[a-z][a-z0-9-]{0,39}$/;
+
 /** MCP resource identifiers are at most 512 characters (validateAudience). */
 const MAX_ID = 512;
 
 /** One opaque record ID from one hash segment, or null when it cannot be one. */
 function decodeId(segment: string): string | null {
   let id: string;
+
   try { id = decodeURIComponent(segment); } catch { return null; }
+
   if (!id || id.length > MAX_ID || id === "." || id === ".." || /[\u0000-\u001f\u007f]/.test(id)) return null;
+
   return id;
 }
 
 /** The hash for a route. The record ID is encoded here and nowhere else. */
 export function routeHref(route: { area: string; page?: string | null; id?: string | null; tab?: string | null }): string {
   let hash = "#/" + route.area;
+
   if (!route.page) return hash;
   hash += "/" + route.page;
+
   if (route.id === null || route.id === undefined || route.id === "") return hash;
   hash += "/" + encodeURIComponent(route.id);
+
   return route.tab ? hash + "/" + route.tab : hash;
 }
 
@@ -74,23 +81,33 @@ export function routeHref(route: { area: string; page?: string | null; id?: stri
  */
 export function resolveRoute(hash: string, areas: readonly RouteArea[]): StudioRoute | null {
   const match = /^#\/([^?#]*)$/.exec(hash);
+
   if (!match) return null;
   const segments = match[1].split("/");
+
   if (segments[segments.length - 1] === "") segments.pop();
+
   if (!segments.length) return areas[0] ? { area: areas[0].id, page: areas[0].pages[0].id, id: null, tab: null } : null;
+
   if (segments.length > 4 || segments.some(s => s === "")) return null;
   const [first, second, third, fourth] = segments;
+
   if (!SLUG.test(first)) return null;
 
   const area = areas.find(a => a.id === first);
+
   if (area) {
     if (second === undefined) return { area: area.id, page: area.pages[0].id, id: null, tab: null };
     const page = area.pages.find(p => p.id === second);
+
     if (page) {
       if (third === undefined) return { area: area.id, page: page.id, id: null, tab: null };
+
       if (!page.record) return null;
       const id = decodeId(third);
+
       if (id === null || (fourth !== undefined && !SLUG.test(fourth))) return null;
+
       return { area: area.id, page: page.id, id, tab: fourth ?? null };
     }
     // Not a page of the area: `#/people/<user id>` is an old record link, handled below.
@@ -98,39 +115,56 @@ export function resolveRoute(hash: string, areas: readonly RouteArea[]): StudioR
 
   for (const owner of areas) {
     const legacy = owner.legacy?.find(l => l.hash === first);
+
     if (!legacy) continue;
+
     if (segments.length > 2) return null;
     const base = { area: owner.id, page: legacy.page, id: legacy.id ?? null, tab: null };
+
     if (second === undefined) return base;
+
     if (legacy.slot === "id") {
       const id = decodeId(second);
+
       return id === null ? null : { ...base, id };
     }
+
     if (legacy.slot === "tab") return SLUG.test(second) ? { ...base, tab: second } : null;
+
     return null;
   }
+
   return null;
 }
 
 /** Fails loudly when two areas claim one hash, or an alias points at a page that does not exist. */
 export function assertRoutes(areas: readonly RouteArea[]): void {
   const seen = new Set<string>();
+
   for (const area of areas) {
     if (!SLUG.test(area.id) || seen.has(area.id)) throw Error("Invalid or duplicate Studio area: " + area.id);
     seen.add(area.id);
+
     if (!area.pages.length) throw Error("Studio area " + area.id + " has no pages");
     const pages = new Set<string>();
+
     for (const page of area.pages) {
       if (!SLUG.test(page.id) || pages.has(page.id)) throw Error("Invalid or duplicate page " + area.id + "/" + page.id);
       pages.add(page.id);
     }
   }
+
   const legacy = new Set<string>();
+
   for (const area of areas) for (const alias of area.legacy ?? []) {
     const page = area.pages.find(p => p.id === alias.page);
+
     if (!page) throw Error("Legacy hash " + alias.hash + " points at a missing page " + area.id + "/" + alias.page);
+
     if ((alias.slot || alias.id) && !page.record) throw Error("Legacy hash " + alias.hash + " needs a record route on " + area.id + "/" + alias.page);
+
     if (alias.slot === "tab" && !alias.id) throw Error("Legacy hash " + alias.hash + " has a tab but no record");
+
     // An old hash may share its name with its own area (#/people, #/mcp); any other clash is ambiguous.
     if (legacy.has(alias.hash) || (seen.has(alias.hash) && alias.hash !== area.id)) throw Error("Ambiguous legacy hash " + alias.hash);
     legacy.add(alias.hash);

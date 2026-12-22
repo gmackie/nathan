@@ -38,12 +38,15 @@ export function PersonIdentity({ person, detail }: { person: Pick<PeoplePerson, 
 
 export function personStatus(state: PeoplePerson["state"]): RecordStatus {
   if (state === "active") return { label: "Active", variant: "success" };
+
   if (state === "blocked") return { label: "Blocked", variant: "error" };
+
   return { label: "Deprovisioned", variant: "neutral" };
 }
 
 export function PersonState({ state }: { state: PeoplePerson["state"] }) {
   const status = personStatus(state);
+
   return <Badge variant={status.variant}>{status.label}</Badge>;
 }
 

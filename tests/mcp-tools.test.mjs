@@ -23,6 +23,7 @@ test("a tool record is bounded and refuses reserved providers, unknown scopes an
     scopes: ["notes:read", "notes:write"], enabled: true });
   assert.deepEqual(validateTool({ name: "a" }, SCOPES), { name: "a", title: "", description: "", effect: "read", provider: "app", scopes: [], enabled: true },
     "a tool may be stored before it is mapped to a scope; it is not allowed until then");
+
   for (const [bad, message] of [
     [null, /Invalid tool/], [[], /Invalid tool/],
     [{ name: "" }, /tool name/], [{ name: "notes list" }, /tool name/], [{ name: "nötes" }, /tool name/], [{ name: "a/b" }, /tool name/],
@@ -51,6 +52,7 @@ test("titles and descriptions refuse control, invisible and direction-changing c
     assert.throws(() => validateTool({ name: "a", title: bad }, SCOPES), /title/, JSON.stringify(bad));
     assert.throws(() => validateTool({ name: "a", description: bad }, SCOPES), /description/, JSON.stringify(bad));
   }
+
   assert.equal(toolText("  Café   notes ", 80, "title"), "Café notes", "NFC, whitespace collapsed, trimmed");
   assert.equal(toolText(undefined, 80, "title"), "");
   assert.ok(isToolName("notes_list") && !isToolName("notes list") && !isToolName("") && !isToolName(null));
@@ -73,6 +75,7 @@ test("a tool is allowed only when it is on, mapped, and every scope it requires 
     tool("notes_nathan", ["notes:read"], { provider: "nathan" }),
     tool("bad name", ["notes:read"])
   ];
+
   const states = Object.fromEntries(tools.map(t => [t.name, toolState(t, SCOPES)]));
   assert.deepEqual(Object.fromEntries(Object.entries(states).map(([k, v]) => [k, v.state])), {
     notes_list: "ok", notes_write: "ok", notes_export: "ok", notes_off: "off", notes_unmapped: "unmapped",
@@ -107,6 +110,7 @@ test("stored rows fail closed when they cannot be read", () => {
   const row = { name: "notes_list", title: "List", description: "", effect: "read", provider: "app", scopes: '["notes:write","notes:read"]', enabled: 1, source: "manifest", created_at: 5, updated_at: 6 };
   assert.deepEqual(toolFromRow(row), { name: "notes_list", title: "List", description: "", effect: "read", provider: "app",
     scopes: ["notes:read", "notes:write"], enabled: true, source: "manifest", createdAt: 5, updatedAt: 6 });
+
   for (const scopes of ["not json", "{}", '"notes:read"', "[1,2]", JSON.stringify(Array.from({ length: MAX_TOOL_SCOPES + 1 }, (_, i) => "s:" + i))])
     assert.equal(toolState(toolFromRow({ ...row, scopes }), SCOPES).callable, false, scopes);
   assert.equal(toolFromRow({ ...row, enabled: 0 }).enabled, false);
@@ -157,6 +161,7 @@ test("a tool manifest is validated for syntax and bounds", () => {
   assert.deepEqual(parsed.map(t => t.name), ["notes_export", "notes_list", "notes_write"]);
   assert.deepEqual(parsed[0], { name: "notes_export", title: "Export", description: "", effect: "destructive", scopes: ["notes:export"], enabled: false });
   assert.equal("enabled" in parsed[1], false, "an omitted switch says nothing");
+
   for (const [bad, message] of [
     [[], /tools must map/], [null, /tools must map/],
     [{ "bad name": {} }, /tool name/], [{ a: [] }, /must be an object/], [{ a: { name: "b" } }, /unsupported field name/],
@@ -164,6 +169,7 @@ test("a tool manifest is validated for syntax and bounds", () => {
     [{ a: { scopes: ["openid"] } }, /scope/], [{ a: { title: "a‮b" } }, /title/], [{ a: { enabled: 1 } }, /enabled/],
     [Object.fromEntries(Array.from({ length: MAX_TOOLS + 1 }, (_, i) => ["t" + i, {}])), /at most 200/]
   ]) assert.throws(() => validateToolManifest(bad), message, JSON.stringify(bad).slice(0, 80));
+
   for (const bad of [{ a: { provider: "nathan" } }, { a: { effect: "x" } }]) assert.throws(() => validateToolManifest(bad), /^Error: Invalid MCP tool manifest: /);
 });
 
@@ -183,8 +189,10 @@ test("an import adds missing tools and only tightens the ones it created", () =>
     { ...imported[1], scopes: ["notes:read", "notes:write"] },
     { ...imported[2], enabled: false }
   ];
+
   const changedManifest = validateToolManifest({ ...MANIFEST, notes_list: { title: "List all notes", effect: "read", scopes: ["notes:read"] },
     notes_export: { title: "Export", effect: "destructive", scopes: ["notes:export", "notes:read"] } });
+
   const plan = planToolSync(edited, changedManifest, SCOPES);
   assert.deepEqual(plan.ops, [{ op: "tool.update", name: "notes_list", title: "List all notes", description: "", effect: "read",
     scopes: ["notes:read", "notes:write"], enabled: true, changes: ["title"] }], "its title follows the manifest; Studio's extra scope stays");
@@ -207,6 +215,7 @@ test("an import adds missing tools and only tightens the ones it created", () =>
   const tighter = planToolSync(imported, validateToolManifest({ ...MANIFEST,
     notes_list: { title: "List notes", effect: "read", scopes: ["notes:read", "notes:write"] },
     notes_write: { ...MANIFEST.notes_write, enabled: false } }), SCOPES);
+
   assert.deepEqual(tighter.ops.map(o => [o.name, o.scopes, o.enabled, o.changes]), [
     ["notes_list", ["notes:read", "notes:write"], true, ["scope+notes:write"]]]);
   assert.deepEqual(tighter.differences.map(d => [d.name, d.field, d.catalog, d.manifest]), [["notes_write", "enabled", true, false]]);
@@ -231,6 +240,7 @@ test("an import deletes only tools it created, only with prune, and never exceed
 test("migration 0058: import statements never overwrite a change made in Studio after the plan", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
+
   for (const file of readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort()) db.exec(readFileSync("migrations/" + file, "utf8"));
   const R = "https://notes.example.com/mcp";
   db.exec("INSERT INTO nathan_applications(id,hostname) VALUES ('notes','notes.example.com')");
@@ -238,19 +248,23 @@ test("migration 0058: import statements never overwrite a change made in Studio 
   db.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by) VALUES (?,?,?,?)").run(R, "notes", "Notes", "test");
   const existing = db.prepare("SELECT tool_enforcement AS e, gate_seen_at AS g, observed_tools AS o FROM nathan_mcp_resources WHERE identifier=?").get(R);
   assert.deepEqual({ ...existing }, { e: 0, g: null, o: "[]" }, "enforcement is off and nothing is recorded for a server that existed before");
+
   const run = statements => {
     db.exec("BEGIN");
+
     try {
       for (const s of statements) {
         assert.ok(s.params.length <= 10 && s.sql.length <= 5000, "within the D1 REST helper's limits");
         db.prepare(s.sql).run(...s.params);
       }
+
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
   };
+
   const rows = () => db.prepare("SELECT * FROM nathan_mcp_tools WHERE resource=? ORDER BY name").all(R).map(r => toolFromRow({ ...r }));
 
   const manifest = validateToolManifest(MANIFEST);
@@ -262,8 +276,10 @@ test("migration 0058: import statements never overwrite a change made in Studio 
 
   // A plan is made, then Studio switches notes_list off and tightens notes_write before it is applied.
   const planned = rows();
+
   const retitled = validateToolManifest({ ...MANIFEST, notes_list: { title: "List every note", effect: "read", scopes: ["notes:read"] },
     notes_write: { ...MANIFEST.notes_write, title: "Write" } });
+
   const ops = planToolSync(planned, retitled, SCOPES).ops;
   assert.deepEqual(ops.map(o => o.name), ["notes_list", "notes_write"]);
   db.prepare("UPDATE nathan_mcp_tools SET enabled=0 WHERE resource=? AND name='notes_list'").run(R);
@@ -284,6 +300,7 @@ test("migration 0058: import statements never overwrite a change made in Studio 
   // Storage itself refuses what the service refuses.
   const insert = (name, extra = {}) => db.prepare("INSERT INTO nathan_mcp_tools(resource,name,effect,provider,scopes,enabled,source,created_by) VALUES (?,?,?,?,?,?,?,?)")
     .run(R, name, extra.effect ?? "read", extra.provider ?? "app", extra.scopes ?? "[]", extra.enabled ?? 1, extra.source ?? "studio", "test");
+
   assert.throws(() => insert("x", { effect: "admin" }), /CHECK/);
   assert.throws(() => insert("x", { provider: "other" }), /CHECK/);
   assert.throws(() => insert("x", { scopes: "not json" }), /CHECK/);
@@ -294,4 +311,17 @@ test("migration 0058: import statements never overwrite a change made in Studio 
   db.prepare("DELETE FROM nathan_token_audiences WHERE identifier=?").run(R);
   assert.equal(db.prepare("SELECT count(*) AS n FROM nathan_mcp_tools").get().n, 0);
   db.close();
+});
+
+test("tool catalog inputs never coerce names or enable flags", () => {
+  const hostile = { toString() { throw Error("unexpected conversion"); } };
+
+  for (const name of [Object("notes_list"), ["notes_list"], hostile, Object.create(null)]) {
+    assert.equal(isToolName(name), false);
+    assert.throws(() => validateTool({ name }, SCOPES), /Invalid tool name/);
+  }
+
+  for (const enabled of [Object(false), 1, "true", null]) {
+    assert.throws(() => validateTool({ name: "notes_list", enabled }, SCOPES), /Invalid enabled flag/);
+  }
 });

@@ -9,6 +9,7 @@ import { emailAddress, mcpScopeCatalog } from "./schemas";
 
 const text = (max: number) => z.string().max(max);
 const confirm = text(800);
+
 /** An HTTPS resource identifier (the MCP endpoint URL); the service checks the audience rules. */
 const identifier = z.string().min(1).max(2048);
 const scopeName = text(200);
@@ -31,6 +32,7 @@ const scopeMetadata = {
   label: text(200).optional(), description: text(500).optional(), group: text(100).optional(),
   requires: z.array(scopeName).max(20).optional(), sensitive: z.boolean().optional(), adminOnly: z.boolean().optional()
 };
+
 export const mcpScopeInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("scope.create"), identifier, scope: scopeName, permissionDescription: text(200).optional(), ...scopeMetadata }),
   z.looseObject({ op: z.literal("scope.update"), identifier, scope: scopeName, confirm: confirm.optional(), ...scopeMetadata }),
@@ -48,8 +50,10 @@ const toolFields = {
   provider: z.enum(["app", "nathan"]).optional(),
   scopes: z.array(scopeName).max(20).optional(), enabled: z.boolean().optional()
 };
+
 /** A manifest's `tools`: tool name -> record (src/shared/mcp-tools.mjs validateToolManifest). */
 export const mcpToolManifest = z.record(z.string().max(128), z.looseObject(toolFields));
+
 export const mcpToolInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.literal("tool.create"), identifier, name: toolName, ...toolFields }),
   z.looseObject({ op: z.literal("tool.update"), identifier, name: toolName, source: z.enum(["studio", "manifest"]).optional(), ...toolFields }),
@@ -90,7 +94,11 @@ export const mcpAdminToolInput = z.discriminatedUnion("op", [
 ]);
 
 export type McpScopeInput = z.infer<typeof mcpScopeInput>;
+
 export type McpToolInput = z.infer<typeof mcpToolInput>;
+
 export type McpClientInput = z.infer<typeof mcpClientInput>;
+
 export type McpConsentPreviewInput = z.infer<typeof mcpConsentPreviewInput>;
+
 export type McpAdminToolInput = z.infer<typeof mcpAdminToolInput>;

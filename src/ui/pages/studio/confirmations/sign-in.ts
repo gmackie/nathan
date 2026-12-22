@@ -95,6 +95,7 @@ export const scim = {
   }),
   skip: (head: { kind: string; resourceId: string; attempts?: number; lastError?: string | null; resource?: any }): Confirmation => {
     const what = head.kind + " " + ((head.resource && (head.resource.userName || head.resource.displayName)) || head.resourceId);
+
     return {
       title: "Skip outbox entry", phrase: "CONFIRM SKIP " + head.kind.toUpperCase() + " " + head.resourceId, destructive: true, confirmLabel: "Skip",
       question: "Skip the change to " + what + " (failed " + head.attempts + " times: " + (head.lastError || "unknown error") + ")?" + NL +

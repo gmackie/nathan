@@ -12,6 +12,7 @@ export const MCP_VERSION = "2026-07-28";
 /** Newest first. A client asking for anything else in `initialize` is offered the newest. */
 export const STANDARD_MCP_VERSIONS = Object.freeze(["2025-11-25", "2025-06-18"]);
 export const LATEST_STANDARD_MCP_VERSION = STANDARD_MCP_VERSIONS[0];
+
 const CATALOG_FIELDS = {
   app: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
   identifier: { type: "string", minLength: 1, maxLength: 512 },
@@ -63,7 +64,7 @@ export const READ_TOOLS = Object.freeze([
   { name: "nathan_scim_list", title:"SCIM directory connections", description:"List staged directory connections without bearer tokens", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_sso_list", title: "Enterprise SSO", description: "List upstream OIDC/SAML registrations with secrets redacted", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   // NATH-68: a Studio-only client's enable approval (src/auth/client-approval.ts). Never returns the approval link.
-  { name: "nathan_client_approval_status", title: "OAuth client enable approval", description: "Whether an OAuth client is enabled, and whether a passkey approval requested with nathan_client_set_disabled is pending, void, approved or denied. The approval link itself is returned only once, by nathan_client_set_disabled.",
+  { name: "nathan_client_approval_status", title: "OAuth client enable approval", description: "Whether an OAuth client is enabled and whether a passkey approval requested with nathan_client_set_disabled is pending, void, approved or denied. If needsPlan is true, submit a passkey-approved activation plan for this MCP service client. The approval link itself is returned only once, by nathan_client_set_disabled.",
     inputSchema:{type:"object",properties:{clientId:{type:"string",maxLength:200}},required:["clientId"],additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_audit_recent", title: "Recent security events", description: "List the last 75 security audit events", inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   // NATH-65: group management (src/auth/groups/service.ts, docs/groups.md).
@@ -88,7 +89,7 @@ export const READ_TOOLS = Object.freeze([
 ]);
 export const WRITE_TOOLS = Object.freeze([
   { name:"nathan_app_set_enabled",title:"Enable/disable protected application",description:"Change application policy after explicit confirmation", inputSchema:{type:"object",properties:{id:{type:"string"},enabled:{type:"boolean"},confirm:{type:"string"}},required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
-  { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation. Enabling a client that only a person may enable (administrator MCP clients, and live clients changed or disabled over MCP) does not enable it: the result has approvalRequired true and an approvalUrl for an administrator to approve with a passkey within 10 minutes.",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_client_set_disabled",title:"Enable/disable OAuth client",description:"Change an OAuth client's disabled state after explicit confirmation. New MCP machine and directory clients require a passkey-approved plan to enable. Enabling a client that only a person may enable (administrator MCP clients, and live clients changed or disabled over MCP) does not enable it: the result has approvalRequired true and an approvalUrl for an administrator to approve with a passkey within 10 minutes.",inputSchema:{type:"object",properties:{clientId:{type:"string"},disabled:{type:"boolean"},confirm:{type:"string"}},required:["clientId","disabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_scim_create",title:"Create SCIM connection",
     description:"Create a disabled, directory-only SCIM connection. The bearer token is encrypted to sealTo (the public JWK from the Nathan CLI client key command). Use client open-scim to decrypt it locally. confirm must be 'CONFIRM CREATE SCIM <id>'.",
     inputSchema:{type:"object",properties:{id:{type:"string"},domain:{type:"string"},organizationId:{type:"string"},sealTo:{type:"object"},confirm:{type:"string"}},
@@ -99,13 +100,15 @@ export const WRITE_TOOLS = Object.freeze([
       required:["id","enabled","confirm"],additionalProperties:false},annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
   // NATH-57: client registration with sealed secret delivery (src/auth/mcp-clients.ts, docs/mcp.md).
   { name:"nathan_client_register",title:"Register OIDC client",
-    description:"Register an OIDC client for one app and stage. It starts disabled. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only by a person through hosted passkey approval or Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
+    description:"Register an OIDC client for one app and stage. It starts disabled. Set scopes to limit sign-in and omit offline_access to disable refresh tokens. Idempotent: a retry for the same app and stage returns the existing client. The secret is never returned: it is sealed to sealTo (the public JWK from `node scripts/nathan.mjs client key`) for a one-time pickup by `nathan.mjs client deliver`. confirm must be \"CONFIRM REGISTER <app>/<stage>\". purpose \"admin-mcp\" registers a public PKCE client for this admin MCP server instead (an MCP client such as T3 Code): scopes nathan:read, nathan:admin and offline_access, audience <issuer origin>/mcp, consent shown at every sign-in, exact redirect URIs (http only on 127.0.0.1 or [::1], each with a path), enabled only by a person through hosted passkey approval or Studio; its confirm is \"CONFIRM REGISTER ADMIN MCP <app>/<stage>\".",
     inputSchema:{type:"object",properties:{
       app:{type:"string",description:"Lowercase app label, e.g. levelforge"},
       stage:{type:"string",description:"Lowercase stage label, e.g. staging or production"},
       name:{type:"string",description:"Display name shown on the consent screen"},
       clientType:{type:"string",enum:["confidential","public"],description:"confidential (default, web app with a secret) or public (PKCE, no secret)"},
       tokenEndpointAuthMethod:{type:"string",enum:["client_secret_basic","client_secret_post","none"]},
+      scopes:{type:"array",items:{type:"string",enum:["openid","profile","email","offline_access"]},minItems:1,maxItems:4,
+        description:"Sign-in only. Include openid. Defaults to openid, profile, email and offline_access."},
       requirePasskeyApproval:{type:"boolean",description:"Require a person to approve initial activation. Cannot weaken an existing restriction."},
       purpose:{type:"string",enum:["sign-in","admin-mcp"],description:"sign-in (default): an app's OIDC sign-in client. admin-mcp: a public MCP client for this admin MCP server"},
       redirectUris:{type:"array",items:{type:"string"},minItems:1,maxItems:5,description:"Exact redirect URIs: https, no wildcard or fragment"},
@@ -173,9 +176,10 @@ export const WRITE_TOOLS = Object.freeze([
       required:["app","grantId","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_mcp_resource_register",title:"Register a remote MCP server",
-    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. For a new server only, pass enabled: false with confirm \"CONFIRM REGISTER DISABLED MCP <identifier>\" to block token issuance from creation. Otherwise new servers start enabled, catalog updates preserve status and confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
+    description:"Register (or update the catalog of) a remote MCP server: an exact HTTPS resource identifier whose tokens Nathan issues through /mcp-oauth for one application. Scopes must be that application's declared permissions; scopes is a map scope -> {label, description, group, requires, sensitive, adminOnly} or an array of entries with scope. A resource that belongs to another application, or whose trailing-slash twin is registered, is refused. Replacing an existing resource's catalog also needs confirmUpdate \"CONFIRM UPDATE MCP <identifier>\" and returns the previous catalog. excludedScopes lists application permissions the server's catalog never contains: never offered, consented or issued to any MCP client, even administrators, and no alias or Full access marker can reach them (kept when omitted). Resources cannot be removed from here. New servers start disabled. Use nathan_mcp_resource_set_enabled after review. For create-only registration pass enabled: false with confirm \"CONFIRM REGISTER DISABLED MCP <identifier>\" to reject existing identifiers. Catalog updates preserve status. With enabled omitted, confirm must be \"CONFIRM REGISTER MCP <identifier>\".",
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},name:{type:"string",maxLength:100},
-      enabled:{type:"boolean",const:false},full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
+      enabled:{type:"boolean",const:false},full:{type:["string","null"],maxLength:200},aliases:{type:"object"},scopes:{type:["object","array"]},
+      excludedScopes:{type:"array",maxItems:64,items:{type:"string",maxLength:200}},confirmUpdate:{type:"string",maxLength:600},confirm:{type:"string"}},
       required:["identifier","app","name","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name: "nathan_mcp_catalog_publish", title: "Publish reviewed MCP tools",
@@ -188,25 +192,44 @@ export const WRITE_TOOLS = Object.freeze([
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},enabled:{type:"boolean"},confirm:{type:"string"}},
       required:["identifier","enabled","confirm"],additionalProperties:false},
     annotations:{destructiveHint:true,readOnlyHint:false} },
+  { name:"nathan_mcp_resource_set_registered_only",title:"Allow only registered clients on a remote MCP server",
+    description:"Ask a person to turn a remote MCP server's administrator-registered-clients-only setting on or off. Either way it returns approvalUrl for an administrator's passkey approval and never switches the setting itself. On: only clients from nathan_mcp_registered_client_create work, and approving revokes every connection of self-registered clients to this server for good (grants, refresh tokens, pending codes). Off: self-registered clients can connect again with new consent; revoked connections stay revoked. Other servers are unaffected. confirm must be \"CONFIRM REGISTERED CLIENTS ONLY <identifier>\" (on) or \"CONFIRM OPEN REGISTRATION <identifier>\" (off).",
+    inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},enabled:{type:"boolean"},confirm:{type:"string"}},
+      required:["identifier","enabled","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:true,idempotentHint:true,readOnlyHint:false} },
+  { name:"nathan_mcp_registered_client_create",title:"Register an MCP client for one server",
+    description:"Create a public OAuth client (no secret, S256 PKCE) for exactly one remote MCP server, with exact redirect URIs (https, or http on 127.0.0.1/localhost; the port is part of the match). It is refused for every other server, never expires and starts disabled. Enable it with nathan_mcp_registered_client_set_disabled. confirm must be \"CONFIRM REGISTER MCP CLIENT <name> FOR <resource>\".",
+    inputSchema:{type:"object",properties:{resource:{type:"string",maxLength:512},name:{type:"string",minLength:1,maxLength:100},
+      redirectUris:{type:"array",minItems:1,maxItems:10,items:{type:"string",maxLength:2048}},confirm:{type:"string"}},
+      required:["resource","name","redirectUris","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:false,readOnlyHint:false} },
+  { name:"nathan_mcp_registered_client_set_disabled",title:"Enable or disable a registered MCP client",
+    description:"disabled:true disables an administrator-registered MCP client at once. disabled:false never enables it: it returns approvalUrl, which a person opens and approves with a fresh passkey within 10 minutes; the approval names the client and its one server. Check with nathan_client_approval_status. confirm must be \"CONFIRM DISABLE MCP CLIENT <clientId>\" or \"CONFIRM ENABLE MCP CLIENT <clientId>\".",
+    inputSchema:{type:"object",properties:{clientId:{type:"string",maxLength:200},disabled:{type:"boolean"},confirm:{type:"string"}},
+      required:["clientId","disabled","confirm"],additionalProperties:false},
+    annotations:{destructiveHint:true,readOnlyHint:false} },
   { name:"nathan_token_audience_register",title:"Register a token audience",
     description:"Register an exact HTTPS token audience for one application, for machine clients and API tokens (not a remote MCP server). Tokens for it last at most 900 s with Nathan's fixed scopes. An audience that belongs to another application, or whose trailing-slash twin is registered, is refused. confirm must be \"CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\".",
     inputSchema:{type:"object",properties:{identifier:{type:"string",maxLength:512},app:{type:"string",pattern:"^[a-z][a-z0-9-]{0,62}$"},confirm:{type:"string"}},
       required:["identifier","app","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name:"nathan_directory_client_create",title:"Create a directory reader",
-    description:"Create a confidential client with read access to this issuer's entire directory, including membership and roles. Only client_credentials with nathan:directory.read is allowed. The client becomes active when its secret is sealed to sealTo (public EC P-256 JWK) for one pickup at /mcp/handoff. Use a distinct name per consumer. Confirm with CONFIRM DIRECTORY CLIENT <name>.",
+    description:"Create a confidential client with read access to this issuer's entire directory, including membership and roles. Only client_credentials with nathan:directory.read is allowed. The client starts disabled. Its secret is sealed to sealTo (public EC P-256 JWK) for one pickup at /mcp/handoff. Enable through a passkey-approved nathan_client_set_disabled plan step. Use a distinct name per consumer. Confirm with CONFIRM DIRECTORY CLIENT <name>.",
     inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},sealTo:{type:"object"},confirm:{type:"string"}},
       required:["name","sealTo","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:false,readOnlyHint:false} },
   { name:"nathan_machine_client_create",title:"Create a machine client",
-    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client is enabled at once; what it may do is decided by the audience's application. confirm must be \"CONFIRM MACHINE CLIENT <name> FOR <audience>\".",
+    description:"Create a confidential client-credentials client (principal kind machine) for one registered token audience. The secret is never returned: it is sealed to sealTo (public EC P-256 JWK from `node scripts/nathan.mjs client key`) for a one-time pickup at /mcp/handoff. The client starts disabled. Enable through a passkey-approved nathan_client_set_disabled plan step. confirm must be \"CONFIRM MACHINE CLIENT <name> FOR <audience>\".",
     inputSchema:{type:"object",properties:{name:{type:"string",minLength:1,maxLength:100},audience:{type:"string",maxLength:512},sealTo:{type:"object"},confirm:{type:"string"}},
       required:["name","audience","sealTo","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,readOnlyHint:false} }
 ]);
+
 export function isWriteTool(name) { return WRITE_TOOLS.some(t=>t.name===name); }
+
 export function requiredConfirm(name, input) {
   if(name==="nathan_scim_create")return "CONFIRM CREATE SCIM "+String(input.id);
+
   if(name==="nathan_scim_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE ":"DISABLE ")+String(input.id);
   if(name==="nathan_app_set_enabled")return "CONFIRM "+(input.enabled?"ENABLE ":"DISABLE ")+String(input.id);
   if(name==="nathan_client_set_disabled")return "CONFIRM "+(input.disabled?"DISABLE ":"ENABLE ")+String(input.clientId);
@@ -229,10 +252,20 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_app_rbac_sync")return "CONFIRM RBAC SYNC "+String(input.app);
   if(name==="nathan_role_grant")return "CONFIRM GRANT "+String(input.app)+"/"+String(input.role)+" "+(input.principalType==="group"?String(input.group):email);
   if(name==="nathan_role_revoke")return "CONFIRM REVOKE GRANT "+String(input.grantId);
+
   if(name==="nathan_mcp_resource_register")return (input.enabled===false?"CONFIRM REGISTER DISABLED MCP ":"CONFIRM REGISTER MCP ")+String(input.identifier);
+
+  if(name==="nathan_mcp_resource_set_registered_only")return (input.enabled?"CONFIRM REGISTERED CLIENTS ONLY ":"CONFIRM OPEN REGISTRATION ")+String(input.identifier);
+
+  if(name==="nathan_mcp_registered_client_create")return "CONFIRM REGISTER MCP CLIENT "+String(input.name??"").trim()+" FOR "+String(input.resource);
+
+  if(name==="nathan_mcp_registered_client_set_disabled")return "CONFIRM "+(input.disabled?"DISABLE":"ENABLE")+" MCP CLIENT "+String(input.clientId);
+
   if(name==="nathan_token_audience_register")return "CONFIRM REGISTER AUDIENCE "+String(input.identifier)+" FOR "+String(input.app);
+
   if(name==="nathan_directory_client_create")return "CONFIRM DIRECTORY CLIENT "+String(input.name??"").trim();
   if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
+
   if (name === "nathan_mcp_catalog_publish") {
     const effects = Object.values(input.tools ?? {}).map(tool => tool?.effect);
     const action = effects.includes("destructive") ? "DESTRUCTIVE WRITES" : effects.includes("write") ? "WRITES" : "READS";

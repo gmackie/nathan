@@ -1,3 +1,4 @@
+import { isText } from "../shared/security.mjs";
 import type { AuthEnv } from "./env";
 import { validateAudience } from "../shared/token-claims.mjs";
 import { MEMBER_GROUP_WRITE_SCOPE } from "../mcp/member-tools.mjs";
@@ -14,6 +15,7 @@ export const nathanMcpResources = (env: AuthEnv) => [legacyMcpResource(env), adm
 export const siteMcpEnabled = (env: AuthEnv) => env.NATHAN_MCP_SITE_ENABLED === "true";
 export const roleMcpEnabled = (env: AuthEnv) => !siteMcpEnabled(env) && env.NATHAN_MCP_BY_ROLE_ENABLED === "true";
 export const isSiteMcpResource = (env: AuthEnv, resource: string) => siteMcpEnabled(env) && resource === legacyMcpResource(env);
+
 export const mcpSensitiveScopes = (env: AuthEnv, resource: string): string[] =>
   isSiteMcpResource(env, resource) ? [MEMBER_GROUP_WRITE_SCOPE] : [];
 
@@ -24,7 +26,8 @@ export function ensureMcpClientLink(env: AuthEnv, clientId: string, resource: st
     .bind(crypto.randomUUID(), clientId, new Date().toISOString(), resource);
 }
 
-export function validateMcpAudience(env: AuthEnv, value: unknown): string {
-  if (typeof value === "string" && siteMcpEnabled(env) && value === legacyMcpResource(env)) return value;
+export function validateMcpAudience(env: AuthEnv, value: string): string {
+  if (isText(value) && siteMcpEnabled(env) && value === legacyMcpResource(env)) return value;
+
   return validateAudience(value, new URL(env.NATHAN_ISSUER).origin);
 }

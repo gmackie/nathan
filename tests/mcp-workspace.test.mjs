@@ -44,21 +44,28 @@ function setup(t) {
     nostep: { session: { id: "nostep" }, user: { id: "admin", email: "admin@example.test", emailVerified: true, role: "admin" } },
     person: { session: { id: "person-session" }, user: { id: "person", email: "person@example.test", emailVerified: true, role: "user" } }
   };
+
   const auth = { api: { getJwks: async () => jwks, getSession: async ({ headers }) => sessions[headers.get("Cookie")] ?? null } };
   const context = { actor: "admin", clientId: "client", sessionId: "session", expiresAt: Math.floor(Date.now() / 1000) + 300, scopes: ["nathan:read"] };
+
   const token = (claims = {}, path = "/mcp") => new SignJWT({ sub: "admin", client_id: "client", sid: "session", scope: "nathan:read", ...claims })
     .setProtectedHeader({ alg: "ES256", kid: "test-key" }).setIssuer(ISSUER).setAudience(ORIGIN + path)
     .setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
   return { db, run, user, env, auth, sessions, context, token };
 }
+
 const nameHeader = (method, params) => method === "tools/call" || method === "prompts/get" || method === "events/poll" ? params.name
   : method === "resources/read" ? params.uri : method.startsWith("tasks/") ? params.taskId : undefined;
+
 async function rpc(t, method, params = {}, options = {}) {
   const name = nameHeader(method, params);
+
   const headers = { "Content-Type": "application/json", Authorization: "Bearer " + await t.token(options.claims, options.audience),
     "MCP-Protocol-Version": MCP_VERSION, "Mcp-Method": method, ...(name ? { "Mcp-Name": name } : {}), ...options.headers };
+
   const body = { jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: {
     "io.modelcontextprotocol/protocolVersion": MCP_VERSION, "io.modelcontextprotocol/clientCapabilities": options.capabilities ?? {} } } };
+
   const response = await handleMcp(new Request(ORIGIN + (options.path ?? "/mcp"), { method: "POST", headers, body: JSON.stringify(body) }), t.env, t.auth);
   return { status: response.status, headers: response.headers, body: await response.json() };
 }

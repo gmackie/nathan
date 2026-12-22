@@ -15,12 +15,14 @@ export async function listScimConnections(env:AuthEnv){
     "last_sync_at AS lastSyncAt,last_error_at AS lastErrorAt,created_at AS createdAt,updated_at AS updatedAt "+
     "FROM nathan_scim_connections ORDER BY created_at DESC LIMIT 100"
   ).all();
+
   return result.results.map((r:any)=>({...r,enabled:r.enabled===1,linking:r.linking===1,jit:r.jit===1,
     lifecycle:r.linking===1?"linked":"directory-only",baseUrl:new URL(
     "/scim/v2/"+r.id,env.NATHAN_ISSUER).href}));
 }
+
 export async function createScimConnection(
-  env: AuthEnv, input: unknown, actor: string,
+  env: AuthEnv, input: { id?: string; domain?: string; organizationId?: string }, actor: string,
   deliver: (token: string, id: string) => Promise<Record<string, string>> = async bearerToken => ({ bearerToken })
 ) {
   if(!env.SCIM_DIRECTORY)throw Error("Transaction-backed SCIM directory binding is missing");

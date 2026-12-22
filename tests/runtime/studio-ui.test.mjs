@@ -39,9 +39,12 @@ test("the Studio shell renders under renderPage with one SRI-pinned island and n
   assert.match(html, /<title>People &amp; identity · Nathan<\/title>/);
   const props = JSON.parse(/data-nathan-island="studio"[^>]*data-props="([^"]+)"/.exec(html)[1].replaceAll("&quot;", '"'));
   assert.deepEqual(props, { email: "admin@example.test", issuerOrigin: ORIGIN });
+
   // Server-rendered on Home, with the seven areas as real links.
   for (const area of ["home", "people", "applications", "mcp", "sign-in", "activity", "settings"]) assert.ok(html.includes('href="#/' + area + '"'), area);
+
   for (const heading of ["Needs attention", "Start here"]) assert.ok(html.includes(heading), heading);
+
   // Every page of every area is in the bundle. One block per area: a change that rebuilds an area edits its own block.
   for (const [area, titles] of Object.entries(BUNDLE_TITLES)) for (const title of titles) assert.ok(code.includes(title), area + ": " + title);
   assert.doesNotMatch(code, /\/studio\/api\/(?!v1)[a-z]/, "the SPA uses only the v1 API");
@@ -109,20 +112,26 @@ test("a write with a stale step-up completes in place: Studio's client verifies 
     const method = init.method ?? "GET";
     calls.push(method + " " + path);
     const headers = { ...(init.headers ?? {}), Cookie: [...jar].map(([name, value]) => name + "=" + value).join("; ") };
+
     if (method !== "GET") Object.assign(headers, { Origin: ORIGIN, "Sec-Fetch-Site": "same-origin" });
     const response = await mf.dispatchFetch(ORIGIN + path, { method, headers, body: init.body, redirect: "manual" });
+
     for (const [name, cookie] of Object.entries(cookiesOf(response))) { if (cookie.value) jar.set(name, cookie.value); else jar.delete(name); }
+
     return response;
   };
+
   globalThis.window = { PublicKeyCredential: class {} };
   Object.defineProperty(globalThis.navigator, "credentials", { configurable: true, value: { async get({ publicKey }) {
     const assertion = passkey.assert(Buffer.from(publicKey.challenge).toString("base64url"), ORIGIN, publicKey.rpId ?? HOST, "admin-1");
     const bytes = value => Buffer.from(value, "base64url");
+
     return { id: assertion.id, rawId: bytes(assertion.rawId), type: "public-key", getClientExtensionResults: () => ({}),
       response: Object.fromEntries(Object.entries(assertion.response).map(([name, value]) => [name, bytes(value)])) };
   } } });
   const invite = email => api.apiPost("/admission", { op: "invite", email, days: 7 });
   let remove = () => {};
+
   try {
     // Without the step-up dialog the refusal is what the page shows, as before.
     await assert.rejects(invite("first@example.test"), error => error instanceof api.ApiError && error.code === "step_up_required" && error.status === 403);
@@ -130,7 +139,11 @@ test("a write with a stale step-up completes in place: Studio's client verifies 
 
     // With it: one question, the real passkey ceremony, and the same write goes through.
     const asked = [];
-    remove = api.setStepUpHandler(async request => { asked.push(request); await passkeyStepUp(); return true; });
+    remove = api.setStepUpHandler(async request => {
+      asked.push(request); await passkeyStepUp();
+
+      return true;
+    });
     calls.length = 0;
     await invite("second@example.test");
     assert.deepEqual(asked, [{ write: true }], "asked once");
@@ -148,9 +161,12 @@ test("a write with a stale step-up completes in place: Studio's client verifies 
   } finally {
     remove();
     globalThis.fetch = browser.fetch;
+
     if (browser.window === undefined) delete globalThis.window; else globalThis.window = browser.window;
+
     if (browser.credentials) Object.defineProperty(globalThis.navigator, "credentials", browser.credentials); else delete globalThis.navigator.credentials;
   }
+
   // The server recorded both writes and the verification; the refused attempt changed nothing.
   const invitations = await db.prepare("SELECT count(*) AS n FROM nathan_security_audit WHERE action LIKE '%invit%' AND outcome='succeeded'").first();
   assert.ok(invitations.n >= 2, "each applied invitation is audited");

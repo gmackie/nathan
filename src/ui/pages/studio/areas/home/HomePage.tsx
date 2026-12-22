@@ -41,11 +41,13 @@ export function HomePage({ email, notice, openPalette }: { email: string; notice
   const samlIdp = useLoad(() => apiGet("/saml-idp"));
   const sources = [bootstrap, groups, providers, saml, samlIdp];
   const checking = sources.some(s => s.loading && s.data === undefined && !s.error);
-  const errors = sources.map(s => s.error).filter((e): e is Error => Boolean(e));
+  const errors = sources.flatMap(s => s.error ? [s.error] : []);
   // One banner for a problem with the session itself; a check that merely failed is counted.
   const blocking = errors.find(e => e instanceof ApiError && ["step_up_required", "enrollment_incomplete", "unauthenticated", "network"].includes(e.code));
+
   const items = attentionItems({ bootstrap: bootstrap.data, groups: groups.data, providers: providers.data, saml: saml.data,
     samlIdp: samlIdp.data, admissionNotice: notice });
+
   const reload = () => { for (const s of sources) void s.reload(); };
   const b = bootstrap.data;
 

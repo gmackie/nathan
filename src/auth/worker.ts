@@ -28,6 +28,12 @@ import { proveInvitation } from "./fleet/enrollment-proof";
 import { isFleetOperator } from "./env";
 import { APPROVAL_PATH } from "./client-approval";
 import { handleClientApproval } from "./client-approval-page";
+import { handleProvisionApproval, PROVISION_PATH } from "./provision-approval.tsx";
+import { handleAgentApi, ENROLL_APPROVAL_PATH, PLAN_APPROVAL_PATH } from "./agents/api";
+import { handleMobile } from "./agents/mobile";
+import { mobileAssociation, ownsMobileAssociation } from "./agents/mobile-association";
+import { handleAgentApproval } from "./agents/approve";
+import { handleAgentsPage } from "./agents/manage";
 import { hasManagementIngress, managementIngress } from "./management-ingress";
 import { loadSocialCredentials, providerStatus, upsertSocialProvider, setSocialProviderEnabled } from "./provider-store";
 import { enabledProviderIds, providerLabels, beginProviderTest, completeProviderTest } from "./provider-store";
@@ -39,9 +45,14 @@ import {handleScim} from "./scim/gateway";
 import {listScimConnections,createScimConnection,setScimConnectionEnabled,rotateScimToken} from "./scim/admin";
 import { hasSsoConnection } from "./saml-policy.mjs";
 import {samlProtocolGate,handleSamlRoutes} from "./saml-routes";
+
+export { NathanGrantAuthority } from "./agents/grant-binding";
 export { NathanAppAuth } from "./app-auth";
 export {NathanScimDirectory} from "./scim/directory";
 export { NathanAppProvisioner } from "./app-provisioning";
+
+export { NathanRunwayOwner } from "../runway-owner";
+
 import { studioPage } from "../ui/pages/studio/StudioPage.tsx";
 import { signInPage, consentPage, hostedAppearance } from "./hosted-pages.tsx";
 import { securityPage } from "./security-ui";
@@ -109,15 +120,23 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
   if (url.pathname === "/healthz" || url.pathname === "/__nathan/healthz") return healthResponse(env);
   // NATH-32: hashed Kumo CSS and island modules, bundled into this Worker (src/ui/assets.ts).
   const uiAsset = serveUiAsset(request);
+
   if (uiAsset) return uiAsset;
+
   // The hosted installer uploads inactive code before it creates a public route.
   if (env.NATHAN_INSTALL_ACTIVE === "false") return reject(503, "Installation not active");
+
+  if (ownsMobileAssociation(env, url.pathname)) return mobileAssociation(request, env);
+
   if (url.pathname === MCP_PATH + "/server-card" || url.pathname === ADMIN_MCP_PATH + "/server-card") {
     if (!mayUseAdminSurface(env)) return reject(404, "MCP discovery unavailable");
     const endpoint = siteMcpEnabled(env) || url.pathname.startsWith(ADMIN_MCP_PATH) ? ADMIN_MCP_PATH : MCP_PATH;
+
     return mcpServerCardResponse(request, env.NATHAN_ISSUER, endpoint);
   }
+
   if (url.pathname === MCP_METADATA_PATH + ADMIN_MCP_PATH) return protectedResourceMetadata(env, ADMIN_MCP_PATH);
+
   if (url.pathname === MCP_METADATA_PATH || url.pathname === MCP_METADATA_PATH + MCP_PATH) {
     if (siteMcpEnabled(env)) return reject(404, "Site MCP metadata is served by the mounted application");
     return protectedResourceMetadata(env);
@@ -130,26 +149,51 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if (url.search && (!query || !await verifyOAuthQueryParams(query, env.BETTER_AUTH_SECRET))) return reject(400, "Invalid or expired sign-in request");
     return emailSignInPage(query ? normalizeEmail(new URLSearchParams(query).get("login_hint")) : null);
   }
+
   const socialProviders=await loadSocialCredentials(env);
   const auth = createAuth(env,socialProviders);
+
   if (url.pathname === "/security/fleet/start" || url.pathname === "/security/fleet/claim")
     return fleetOwner(request, env, auth, url.pathname.endsWith("/start"));
+
   if (url.pathname === managementPasswordPath) return managementPassword(request,env,auth);
+
   // NATH-14: authorization server for remote MCP servers, consent and MCP connections (src/auth/mcp-oauth.ts).
   if (isMcpOAuthPath(url.pathname)) return handleMcpOAuth(request, env, auth);
+
   if (url.pathname === MCP_PATH || url.pathname === ADMIN_MCP_PATH) return handleMcp(request,env,auth);
   // NATH-57: one-time pickup of a sealed client secret (opened only by `nathan.mjs client deliver`).
   if (url.pathname === "/mcp/handoff") return pickupHandoff(request,env);
+
   if (url.pathname.startsWith("/apps/v1/")) return handleAppEntitlements(request, env, auth);
   // NATH-68: a person approves, with a fresh passkey, enabling a client an agent asked for (./client-approval.ts).
   if (url.pathname.startsWith(APPROVAL_PATH)) return handleClientApproval(request,env,auth);
+
+  if (url.pathname.startsWith(PROVISION_PATH)) return handleProvisionApproval(request,env,auth);
+
+  // Agent principals and phone-approved plans (./agents/, docs/agents.md); off unless NATHAN_AGENTS_ENABLED=true.
+  if (url.pathname === "/agents/mobile" || url.pathname.startsWith("/agents/mobile/")) return handleMobile(request, env, auth);
+
+  if (url.pathname.startsWith("/agents/")) return handleAgentApi(request,env);
+
+  if (url.pathname === "/agents") return handleAgentsPage(request,env,auth);
+
+  if (url.pathname.startsWith(ENROLL_APPROVAL_PATH) || url.pathname.startsWith(PLAN_APPROVAL_PATH)) return handleAgentApproval(request,env,auth);
+
   if (url.pathname.startsWith("/directory/")) return handleDirectory(request,env,auth);
   if (url.pathname.startsWith("/people/v1/")) return handlePublishedPeopleApi(request,env,auth);
   // NATH-12: Nathan as a SAML IdP for downstream service providers (src/auth/saml-idp.ts).
   const samlIdp = await handleSamlIdp(request, env, auth, url);
   if (samlIdp) return samlIdp;
+
   // NATH-59: copy-back page for the first-party nathan-mcp client (./agent-callback.ts).
-  if (url.pathname === AGENT_CALLBACK_PATH) return agentCallbackPage(request);
+  if (url.pathname === AGENT_CALLBACK_PATH) {
+    if (env.NATHAN_MCP_REQUIRE_AGENT_PLANS === "true") return new Response(null, {
+      status: 410, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" }
+    });
+
+    return agentCallbackPage(request);
+  }
   if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/.well-known/")) {
     if(isRawManagementEndpoint(url.pathname))return reject(404,"Management route unavailable; use the protected Identity Studio");
     // NATH-59 / NATH-68: admin MCP clients, i.e. the first-party nathan-mcp client
@@ -159,11 +203,14 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     if (url.pathname === "/api/auth/oauth2/authorize") {
       const clientId = url.searchParams.get("client_id");
       const prompt = url.searchParams.get("prompt")?.split(" ") ?? [];
+
       if (request.method === "GET" && clientId && request.headers.has("Cookie") &&
           !prompt.includes("login") && !prompt.includes("select_account")) {
         const profile = await boundApp(env, clientId, "oidc");
+
         if (profile) {
           const session = await auth.api.getSession({ headers: request.headers });
+
           if (session?.user?.id && !await canAuthorizeBoundApp(env, profile.app_id, session.user.id))
             return reject(403, "Your account cannot use this application.");
         }
@@ -217,6 +264,7 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const query = signedOAuthQuery(url.search);
     const emailHref = !studioSignIn && emailEnabled(env) ? "/sign-in/email" + (query ? "?" + query : "") : undefined;
     const showSso = env.ENTERPRISE_SSO === "true" && await hasSsoConnection(env.DB);
+
     return signInPage(providers, env.ENABLE_PASSWORD === "true", showSso,
       { issuer: issuer.host, error: url.searchParams.get("error"), emailHref, labels: providerLabels(socialProviders),
         appearance: await hostedAppearance(env, url.search),
@@ -230,18 +278,23 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
     const clientId = url.searchParams.get("client_id") ?? "Application";
     const scope = url.searchParams.get("scope") ?? "";
     const scopes = consentScopes(scope, url.searchParams.getAll("resource"));
-    const current = verified && (scopes.admin || scopes.group)
+
+    const current = verified && (scopes.admin || scopes.group || scopes.mobile)
       ? await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers })) : null;
+
     if (current && !await consentSubject(env, url.searchParams, current.user.id, true))
       return reject(403, "Account changed. Restart authorization with the original account.");
     const check = verified ? await consentCheck(env, current, scopes) : null;
+
     if (check?.owner === "claim" && (clientId !== NATHAN_MCP_CLIENT_ID ||
         !parseCookie(request.headers.get("Cookie"), fleetOwnerCookie))) check.owner = "restart";
+
     return consentPage(Boolean(verified), clientId, scope,
       { issuer: issuer.host, check, account: current?.user?.email, appearance: await hostedAppearance(env, url.search),
         // NATH-59: say plainly that this is administrator access and where the code will go.
         ...(verified && clientId === NATHAN_MCP_CLIENT_ID && scopes.admin
-          ? { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } } : {}) });
+          && { adminAgent: { redirectUri: url.searchParams.get("redirect_uri") ?? "" } }) });
+
   }
   // NATH-67: the people directory (org chart, profiles, status, celebrations) for members.
   if (url.pathname.startsWith("/people/api/")) {
@@ -327,14 +380,20 @@ async function handle(request: Request, env: AuthEnv, ctx: ExecutionContext): Pr
       return Response.redirect(issuer.origin + "/sign-in?setup=admin", 302);
     if (!await isAdmin(session, env)) {
       if (session && await isBootstrapOwner(session.user, env)) return Response.redirect(issuer.origin + "/security?setup=admin", 302);
+
       return reject(403, "Admin session required");
     }
+
     if (!await mayAdminister(env,session!.user.id,session!.session.id)) return Response.redirect(issuer.origin+"/security?setup=admin",302);
+
     if (url.pathname === "/studio/users") {
       const query = (url.searchParams.get("q") ?? "").trim();
+
       if (query.length > 254) return reject(400, "Invalid directory search");
       const destination = new URL("/studio#/people/directory", issuer);
+
       if (query) destination.searchParams.set("q", query);
+
       return Response.redirect(destination.href, 302);
     }
     return studioPage(session!.user.email, new URL(env.NATHAN_ISSUER).origin, {
@@ -939,9 +998,11 @@ export class NathanVerifier extends WorkerEntrypoint<AuthEnv, BindingProps> {
    * may call now. `gate` and `seen` are the SDK gate's check-in (its version, and tool names it saw
    * the application serve); they are bookkeeping for Identity Studio and never change the answer.
    */
-  async mcpGrant(input: { token: string; resource: string; gate?: unknown; seen?: unknown }) {
+  async mcpGrant(input: { token: string; resource: string; gate?: string | number; seen?: string | string[] }) {
     const scope = scopedApplication(this.ctx.props, undefined);
+
     if (!scope.ok || this.env.NATHAN_INSTALL_ACTIVE === "false" || !input || typeof input.token !== "string" || typeof input.resource !== "string") return { active: false };
+
     return mcpGrantStatus(this.env, createAuth(this.env, await loadSocialCredentials(this.env)), input.token, input.resource, scope.app,
       { gate: input.gate, seen: input.seen });
   }
@@ -965,11 +1026,15 @@ async function adminMcpAuthorization(request: Request, url: URL, env: AuthEnv): 
       if (typeof json?.client_id === "string") ids.add(json.client_id);
     } catch { /* not JSON */ }
   }
+
   if (mentionsFirstParty) ids.add(NATHAN_MCP_CLIENT_ID);
   const named = [...ids].filter(Boolean);
+
   if (!named.length) return null;
+
   // Better Auth reads one client_id; more than a few, or an oversized one, is not a real request.
   if (named.length > 5 || named.some(id => id.length > 200)) return "invalid";
+
   const linked = await env.DB.prepare('SELECT DISTINCT "clientId" AS id FROM "oauthClientResource" WHERE "resourceId" IN (?,?) AND "clientId" IN (' +
     named.map(() => "?").join(",") + ")").bind(...nathanMcpResources(env), ...named).all<{ id: string }>();
   const found = new Set((linked.results ?? []).map(r => r.id));

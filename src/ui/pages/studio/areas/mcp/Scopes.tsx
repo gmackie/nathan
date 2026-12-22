@@ -12,10 +12,12 @@ import { ConsentPreview, type ConsentDraft } from "./ConsentPreview.tsx";
 import { editedFields, selectedScopes, type McpDetail, type McpScope } from "./model.ts";
 
 const validScope = (value: string) => isPermissionKey(value) && !isReservedScope(value);
+
 const scopeMetadata = ({ scope, label, description, group, requires, sensitive, adminOnly }: McpScope) =>
   ({ label: label === scope ? "" : label, description, group, requires, sensitive, adminOnly });
 
 interface Alias { name: string; scopes: string[] }
+
 type Editor = { kind: "scope"; scope?: McpScope } | { kind: "alias"; alias?: Alias } | { kind: "full" };
 
 export function Scopes({ detail, onChange }: { detail: McpDetail; onChange: () => void }) {
@@ -24,18 +26,23 @@ export function Scopes({ detail, onChange }: { detail: McpDetail; onChange: () =
   const action = useAction();
   const busy = action.outcome.kind === "busy";
   const closeEditor = () => setEditor(null);
+
   const remove = async (scope: McpScope) => {
     const overview = await apiGet<{ roles: { key: string; permissions: string[] }[] }>("/rbac", { app: server.app }).catch(() => null);
     const roles = overview?.roles.filter(role => role.permissions.includes(scope.scope)).map(role => role.key);
     const count = (items: string[]) => items.length ? `${items.length} (${items.slice(0, 8).join(", ")}${items.length > 8 ? ", …" : ""})` : "0";
+
     const impact = [roles ? "Application roles using this scope: " + count(roles) : "Affected application roles could not be listed.",
       "Tools on this server using this scope: " + count(scope.tools) + ". Tools on other servers for this application may also be affected."].join("\n");
+
     type DeletedScope = { roles: string[]; toolsBlocked: { server: string; tool: string }[] };
+
     await action.run(confirm => apiPost<DeletedScope>("/mcp/servers/scopes", { op: "scope.delete", identifier: server.identifier, scope: scope.scope, confirm }),
       { confirm: mcp.scopeDelete(server.identifier, scope.scope, impact), message: "Scope deleted", after: onChange,
         details: result => <Facts label="Scope deletion impact" value={{ roles: result.roles, toolsAffected: result.toolsBlocked.map(tool => tool.tool + " on " + tool.server) }}
           empty="No roles or tools were using this scope." /> });
   };
+
   const removeAlias = (alias: Alias) => action.run(confirm => apiPost("/mcp/servers/scopes", { op: "alias.remove", identifier: server.identifier, alias: alias.name, confirm }),
     { confirm: mcp.aliasRemove(server.identifier, alias.name), message: "Alias deleted", after: onChange });
 
@@ -81,8 +88,10 @@ interface EditorProps { detail: McpDetail; onClose: () => void; onChange: () => 
 
 function ScopeEditor({ current, detail, onClose, onChange }: EditorProps & { current?: McpScope }) {
   const { identifier } = detail.server;
+
   const fields = useFields({ scope: current?.scope ?? "", label: current?.label === current?.scope ? "" : current?.label ?? "",
     description: current?.description ?? "", group: current?.group ?? "", sensitive: current?.sensitive ?? false, adminOnly: current?.adminOnly ?? false });
+
   const [requires, setRequires] = useState<PickedScope[]>(() => selectedScopes(current?.requires ?? [], detail.scopes));
   const action = useAction();
   const scope = fields.values.scope.trim();
@@ -93,17 +102,21 @@ function ScopeEditor({ current, detail, onClose, onChange }: EditorProps & { cur
   const alwaysSensitive = detail.limits.sensitiveScopes?.includes(scope) ?? false;
   const sensitive = alwaysSensitive || fields.values.sensitive || adminOnly;
   const metadata = { label, description, group, sensitive, adminOnly, requires: requires.map(r => r.scope) };
+
   const valid = (current || validScope(scope) && !detail.scopes.some(s => s.scope === scope)) && label.length <= 80 && description.length <= 300
     && /^[a-z][a-z0-9_-]{0,39}$/.test(group) && requires.length <= 20;
+
   const changed = current ? editedFields(scopeMetadata(current), metadata) : metadata;
+
   const save = () => {
     const relaxed = (current?.sensitive && !sensitive) || (current?.adminOnly && !adminOnly);
     void action.run(confirm => apiPost("/mcp/servers/scopes", { op: current ? "scope.update" : "scope.create", identifier, scope, ...changed,
-      ...(relaxed ? { confirm } : {}) }), { confirm: relaxed ? mcp.scopeRelax(identifier, scope) : undefined,
+      ...(relaxed && { confirm }) }), { confirm: relaxed ? mcp.scopeRelax(identifier, scope) : undefined,
       message: current ? "Scope updated" : "Scope created", after: () => { onChange(); onClose(); } });
   };
+
   const draft: ConsentDraft = { scopes: { ...Object.fromEntries(detail.scopes.filter(s => s.hasMetadata).map(s => [s.scope, scopeMetadata(s)])),
-    [scope]: metadata }, ...(current ? {} : { permissions: { [scope]: "" } }) };
+    [scope]: metadata }, ...(!current && { permissions: { [scope]: "" } }) };
 
   return <CatalogDialog title={current ? "Edit scope" : "Add scope"} description={current ? scope : "Create an application permission and its consent text."}
     busy={action.outcome.kind === "busy"} valid={Boolean(valid) && Object.keys(changed).length > 0} onClose={onClose} onSubmit={save}>
@@ -129,6 +142,7 @@ function AliasEditor({ current, detail, onClose, onChange }: EditorProps & { cur
   const identifier = detail.server.identifier;
   const alias = name.trim();
   const valid = Boolean(current) || validScope(alias) && !Object.hasOwn(detail.aliases, alias) && alias !== detail.full && !detail.scopes.some(s => s.scope === alias);
+
   return <CatalogDialog title={current ? "Edit alias" : "Add alias"} description={current?.name ?? "Group the scopes a client can request together."}
     busy={action.outcome.kind === "busy"} valid={valid && selected.length > 0} onClose={onClose}
     onSubmit={() => void action.run(() => apiPost("/mcp/servers/scopes", { op: "alias.set", identifier, alias, scopes: selected.map(s => s.scope) }),
@@ -145,9 +159,10 @@ function FullAccessEditor({ detail, onClose, onChange }: EditorProps) {
   const identifier = detail.server.identifier;
   const full = value.trim() || null;
   const valid = full !== detail.full && (full === null || validScope(full) && !Object.hasOwn(detail.aliases, full) && !detail.scopes.some(s => s.scope === full));
+
   return <CatalogDialog title="Full access marker" description="Choose a new scope name. Clear the field to remove the existing marker."
     busy={action.outcome.kind === "busy"} valid={valid} onClose={onClose}
-    onSubmit={() => void action.run(confirm => apiPost("/mcp/servers/scopes", { op: "full.set", identifier, full, ...(detail.full ? { confirm } : {}) }),
+    onSubmit={() => void action.run(confirm => apiPost("/mcp/servers/scopes", { op: "full.set", identifier, full, ...(detail.full && { confirm }) }),
       { confirm: detail.full ? mcp.fullChange(identifier) : undefined, message: "Full access marker updated", after: () => { onChange(); onClose(); } })}>
     <TextField label="Marker" placeholder="notes:full" value={value} onChange={setValue} />
     {action.view}

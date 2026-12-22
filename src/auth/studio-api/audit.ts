@@ -11,7 +11,7 @@ import { noInput } from "./schemas";
 import { auditSearchQuery, auditRecordQuery, auditExportInput } from "./schemas-account";
 
 /** A filter the service refused is a validation failure; its message never repeats the submitted value. */
-const refusal = (error: unknown) => error instanceof AuditQueryError
+const refusal: NonNullable<StudioRoute["refusal"]> = error => error instanceof AuditQueryError
   ? studioError(400, "validation_failed", error.message) : rejected("Audit log unavailable");
 
 export const routes: StudioRoute[] = [

@@ -44,9 +44,11 @@ async function seedUser(id, { emailVerified = 1, banned = 0, name = "User " + id
 }
 const grant = (appId, userId, role = "viewer") =>
   run("INSERT INTO nathan_rbac_grants(id,app_id,role_key,principal_type,principal_id,created_by) VALUES (?,?,?,'user',?,'admin-1')", crypto.randomUUID(), appId, role, userId);
+
 const studio = (body, cookie = admin, now) => studioPost({
   fetch(url, init) {
     if (now !== undefined) init.headers["X-Test-Now"] = String(now);
+
     return dispatch(url, init);
   }
 }, ORIGIN, "/studio/api/saml-idp", body, cookie);
@@ -140,13 +142,22 @@ function confirmPost(resume, session, token, action = "continue", headers = {}) 
   return dispatch(ORIGIN + "/saml/idp/continue", { method: "POST", redirect: "manual", body: "confirm=" + token + "&action=" + action,
     headers: { Cookie: resume + (session ? "; " + session : ""), Origin: ORIGIN, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/x-www-form-urlencoded", ...headers } });
 }
+
+/** Up to 300 characters of a response body for a failure message; never throws. */
+async function bodySnippet(response) {
+  try { return (await response.text()).slice(0, 300); } catch (error) { return "(body unreadable: " + error.message + ")"; }
+}
+
 /**
  * Follows Nathan's 303 to /saml/idp/continue with the browser's cookies; returns the page. An
  * unsigned request answered with a session that already existed shows the confirmation page: the
  * user presses Continue unless `confirm` is false (then the confirmation page itself is returned).
  */
 async function continueWith(response, session, { confirm = true } = {}) {
-  assert.equal(response.status, 303, (await response.clone().text()).slice(0, 300));
+  // The body is read only to explain a failure, never on success: building the message eagerly
+  // cloned the response on every call, and under full-suite load that clone could throw "Body has
+  // already been consumed" and hide the real status.
+  if (response.status !== 303) assert.fail("expected 303, got " + response.status + " " + await bodySnippet(response));
   assert.equal(response.headers.get("location"), ORIGIN + "/saml/idp/continue");
   const resume = resumeCookie(response);
   const page = await dispatch(ORIGIN + "/saml/idp/continue", { redirect: "manual", headers: { Cookie: resume + (session ? "; " + session : "") } });
@@ -835,18 +846,26 @@ test("hostile display name, email and RelayState are escaped end to end; two SPs
 });
 
 test("rate limit (429) and size limits (413, 414) at runtime", async () => {
-  // 120 SSO requests per client IP and minute. Start early in a minute so the window does not roll over mid-test.
-  const ms = Date.now() % 60_000;
-  if (ms > 45_000) await new Promise(r => setTimeout(r, 60_000 - ms + 50));
-  const ip = "10.250.0." + Math.floor(Math.random() * 250);
+  // Hold the burst at the last millisecond of one window, then cross the boundary explicitly.
+  const nextMinute = (Math.floor(Date.now() / 60_000) + 1) * 60_000;
+  const ip = "10.250.0.1";
+
+  const request = (client, at = nextMinute - 1) => dispatch(SSO + "?RelayState=x", {
+    headers: { "cf-connecting-ip": client, "X-Test-Now": String(at) }
+  });
+
   for (let i = 0; i < 120; i++) {
-    const r = await dispatch(SSO + "?RelayState=x", { headers: { "cf-connecting-ip": ip } });
+    const r = await request(ip);
     assert.equal(r.status, 400, "request " + i + " is answered, not limited");
   }
-  await refused(await dispatch(SSO + "?RelayState=x", { headers: { "cf-connecting-ip": ip } }), "121st request", "saml_rate_limited");
-  const limited = await dispatch(SSO + "?RelayState=x", { headers: { "cf-connecting-ip": ip } });
+
+  await refused(await request(ip), "121st request", "saml_rate_limited");
+  const limited = await request(ip);
+
   assert.equal(limited.status, 429);
-  assert.equal((await dispatch(SSO + "?RelayState=x", { headers: { "cf-connecting-ip": ip + "1" } })).status, 400, "other clients are not affected");
+  assert.equal((await request("10.250.0.2")).status, 400, "other clients are not affected");
+  assert.equal((await request(ip, nextMinute)).status, 400, "the next minute has its own budget");
+
   const s = await freshSp();
   const long = await redirectLogin(manual(s.entity, "", undefined, "&RelayState=" + "a".repeat(17_000)));
   await refused(long, "query over 16 KiB", "saml_unreadable");

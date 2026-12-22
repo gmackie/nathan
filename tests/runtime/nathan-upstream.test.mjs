@@ -509,11 +509,14 @@ test("S3: the session Better Auth issues when a parent session verifies its firs
 test("Kanbanger's issuer projects child roles after parent sign-in and reserves admin for child-local identities", async () => {
   const app = "kanbanger";
   const callback = "https://tracker.example.test/api/auth/oauth2/callback/nathan";
+
   const post = async (path, body) => {
     const response = await studioPost(via(child), CHILD, "/studio/api/v1/" + path, body, childAdmin.cookie);
     assert.equal(response.status, 200, await response.clone().text());
+
     return (await response.json()).data;
   };
+
   await childSql("INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES (?,'tracker.example.test','[]',1)", app);
   await post("app-tenants", { app, op: "kanbanger.configure", tenantCreation: "admins", accountInvitations: true, confirm: "CONFIRM KANBANGER kanbanger" });
   const oidc = await post("clients", { kind: "external", name: "Kanbanger", redirectUri: callback });
@@ -531,27 +534,33 @@ test("Kanbanger's issuer projects child roles after parent sign-in and reserves 
   async function appToken(cookie) {
     const verifier = randomKey();
     const nonce = randomKey();
+
     const query = new URLSearchParams({ client_id: oidc.client_id, redirect_uri: callback,
       response_type: "code", scope: "openid email profile", nonce,
       state: randomKey(), code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+
     const auth = await child.dispatchFetch(CHILD + "/api/auth/oauth2/authorize?" + query, {
       headers: { Cookie: cookie, Accept: "text/html", "Sec-Fetch-Mode": "navigate" }, redirect: "manual"
     });
+
     const location = auth.headers.get("Location") ?? (auth.ok ? (await auth.json()).url : null);
     assert.ok(location);
     const code = new URL(location).searchParams.get("code");
     assert.ok(code);
+
     const response = await child.dispatchFetch(CHILD + "/api/auth/oauth2/token", {
       method: "POST", headers: {
         Authorization: "Basic " + Buffer.from(oidc.client_id + ":" + oidc.client_secret).toString("base64"),
         "Content-Type": "application/x-www-form-urlencoded"
       }, body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: callback, code_verifier: verifier }).toString()
     });
+
     assert.equal(response.status, 200, await response.clone().text());
     const payload = decodeJwt((await response.json()).id_token);
     assert.equal(payload.iss, CHILD + "/api/auth");
     assert.equal(payload.aud, oidc.client_id);
     assert.equal(payload.nonce, nonce);
+
     return payload;
   }
 

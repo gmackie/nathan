@@ -7,6 +7,7 @@ import { defaultKeyDir, deliver, makeKey, secureKeyDir } from "./client-command.
 import { openApproval } from "./fleet-oauth.mjs";
 
 export class FleetStop extends Error {}
+
 export function check(condition, reason) {
   if (!condition) throw new FleetStop(reason);
 }
@@ -14,23 +15,28 @@ export function check(condition, reason) {
 async function receipt(keyDir, binding) {
   await secureKeyDir(keyDir);
   const path = join(keyDir, createHash("sha256").update(JSON.stringify(binding)).digest("hex") + ".json");
+
   const data = await readFile(path, "utf8")
     .then(JSON.parse)
     .catch((error) => {
       if (error.code !== "ENOENT") throw error;
+
       return {};
     });
+
   const save = async () => {
     const temp = path + "." + randomUUID();
     await writeFile(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
     await rename(temp, path);
   };
+
   return { data, save };
 }
 
 export async function deliveredClient(spec, subject, destination, keyDir = defaultKeyDir()) {
   const { data } = await receipt(keyDir, [spec, subject, destination.id]);
   check(data.delivered && data.clientId, "prepare_before_verification");
+
   return data.clientId;
 }
 
@@ -45,22 +51,28 @@ export async function prepareClient(
   const { issuer, app, stage, redirectUri, name, t3 = false } = spec;
   const { data, save } = await receipt(keyDir, [spec, admin.subject, destination?.id]);
   check(!resumeOnly || data.delivered, "prepare_before_activation");
+
   if (!t3 && !data.delivered) await destination.preflight?.(data);
+
   const write = async (tool, args) => {
     signal?.throwIfAborted();
+
     return admin.call(tool, { ...args, confirm: requiredConfirm(tool, args) });
   };
+
   check(
     ["nathan_client_register", "nathan_client_set_disabled", "nathan_client_approval_status"].every((tool) =>
       admin.tools.includes(tool)
     ),
     "write_permissions_required"
   );
+
   if (!t3 && !data.sealTo) {
     const { sealTo, keyThumbprint } = await makeKey({ keyDir });
     Object.assign(data, { sealTo, keyThumbprint });
     await save();
   }
+
   const args = {
     app,
     stage,
@@ -69,6 +81,7 @@ export async function prepareClient(
     requirePasskeyApproval: true,
     ...(t3 ? { purpose: "admin-mcp" } : { sealTo: data.sealTo })
   };
+
   const status = async () => {
     const current = await admin.call("nathan_client_approval_status", { clientId: data.clientId });
     check(
@@ -78,9 +91,12 @@ export async function prepareClient(
         current.tokenEndpointAuthMethod === (t3 ? "none" : "client_secret_basic"),
       "registration_conflict"
     );
+
     return current;
   };
+
   if (data.clientId) await status();
+
   if (!data.delivered) {
     const client = await write("nathan_client_register", args);
     check(
@@ -93,6 +109,7 @@ export async function prepareClient(
       "registration_conflict"
     );
     const clientId = client.clientId;
+
     if (t3) {
       Object.assign(data, { clientId, delivered: true });
       await save();
@@ -129,21 +146,28 @@ export async function prepareClient(
       );
     }
   }
+
   const clientId = data.clientId;
+
   if (!t3) check(await destination.present(), "delivery_unverified");
+
   const activate = async ({ open, retry = false, pollMs = 2000 } = {}) => {
     let current = await status();
+
     if (current.enabled) return;
     check(current.needsPerson, "passkey_approval_unavailable");
+
     if (current.state !== "pending" || retry) {
       check(retry || current.lastDecision?.outcome !== "denied", "approval_denied");
       const result = await write("nathan_client_set_disabled", { clientId, disabled: false });
       check(result.approvalRequired === true, "passkey_approval_unavailable");
       await openApproval(issuer, result.approvalUrl, open, signal);
     }
+
     for (;;) {
       signal?.throwIfAborted();
       current = await status();
+
       if (current.enabled) break;
       check(
         current.state === "pending",
@@ -153,5 +177,6 @@ export async function prepareClient(
       await delay(pollMs, undefined, { signal });
     }
   };
+
   return { clientId, activate, status };
 }

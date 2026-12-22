@@ -294,7 +294,9 @@ export const mcpScopeCatalog = z.record(z.string().max(200), mcpScopeEntry.omit(
 export const mcpInput = z.discriminatedUnion("op", [
   z.looseObject({ op: z.enum(["resource.register", "resource.registerDisabled"]), identifier: resourceIdentifier, app: appId, name: text(200).optional(),
     full: text(200).nullable().optional(), aliases: z.record(z.string(), z.unknown()).optional(),
-    scopes: z.union([mcpScopeCatalog, z.array(mcpScopeEntry).max(200)]).optional() }),
+    scopes: z.union([mcpScopeCatalog, z.array(mcpScopeEntry).max(200)]).optional(),
+    // Migration 0066: the application's permissions this server's catalog never contains.
+    excludedScopes: z.array(text(200)).max(64).optional() }),
   z.looseObject({ op: z.literal("resource.status"), identifier: resourceIdentifier, enabled: z.boolean(), confirm }),
   z.looseObject({ op: z.literal("resource.remove"), identifier: resourceIdentifier, confirm }),
   z.looseObject({ op: z.literal("grant.revoke"), grantId: text(100), confirm })
@@ -302,7 +304,16 @@ export const mcpInput = z.discriminatedUnion("op", [
 
 // ---- Admission and invitations --------------------------------------------------------------------
 
+export const appAdmissionInput = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("app-policy"), app: appId, mode: z.enum(["open", "invite", "approved-domains"]),
+    domains: z.array(text(253)).max(32), confirm: text(3200) }),
+  z.strictObject({ op: z.literal("app-restrict-role"), app: appId, role: text(63), confirm }),
+  z.strictObject({ op: z.literal("app-invite"), app: appId, email: emailAddress, days: z.number().int().min(1).max(30), confirm }),
+  z.strictObject({ op: z.literal("app-revoke"), app: appId, id: z.uuid(), confirm })
+]);
+
 export const admissionInput = z.discriminatedUnion("op", [
+  ...appAdmissionInput.options,
   z.looseObject({ op: z.literal("mode"), mode: z.enum(["invitation-only", "self-service"]), confirm }),
   z.looseObject({ op: z.literal("invite"), email: emailAddress, days: z.number().int().min(1).max(30).optional() }),
   z.looseObject({ op: z.literal("reissue"), email: emailAddress, days: z.number().int().min(1).max(30).optional(), confirm }),

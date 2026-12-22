@@ -7,20 +7,26 @@ import { stripJsonc } from "./lib/wrangler.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profile = process.argv[2];
+
 if (!/^(?:(?:classcheck|insure)-)?(?:staging|production)$/.test(profile ?? "")) {
   throw new Error("Select a managed Nathan authentication profile");
 }
 
 const source = join(root, "deploy", profile, "wrangler.auth.jsonc");
 const config = JSON.parse(stripJsonc(await readFile(source, "utf8")));
+
 config.main = relative(root, resolve(dirname(source), config.main));
+
 delete config.$schema;
+
 delete config.build;
+
 for (const database of config.d1_databases ?? []) {
   delete database.migrations_dir;
 }
 
 const scratch = await mkdtemp(join(tmpdir(), "nathan-cf-migrate-"));
+
 try {
   await symlink(join(root, "node_modules"), join(scratch, "node_modules"), "junction");
   await copyFile(join(root, "package.json"), join(scratch, "package.json"));

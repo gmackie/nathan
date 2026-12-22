@@ -34,7 +34,7 @@ import type { AuthEnv } from "../env";
 import { revokeUserSessions } from "../session-revocation.ts";
 import { changeStatement, auditStatement } from "../../shared/rbac-store.mjs";
 import { replaceSourceValues, clearSourceValues, refreshReportsOf } from "../../shared/directory-profile.mjs";
-import { admissionMode, openInvitation, claimInvitationStatement } from "../admission-policy.mjs";
+import { admissionMode, openInvitation, claimInvitationStatement, signUpEligible } from "../admission-policy.mjs";
 
 type Statement = { sql: string; params: unknown[] };
 export type ConnectionPolicy = {
@@ -143,9 +143,12 @@ export async function adminProtection(env: AuthEnv, userId: string): Promise<str
   if (truthy(u.owner)) return "the bootstrap owner";
   if (truthy(u.granted)) return "an administrator grant";
   if (String(u.role ?? "").split(",").map(r => r.trim()).includes("admin")) return "the global admin role";
+
   if (adminEmails(env).includes(String(u.email).toLowerCase())) return "an administrator email in NATHAN_ADMIN_EMAILS";
+
   return null;
 }
+
 /** SQL counting administrators other than `userId` who are not banned (bootstrap owner or enabled admin grant).
  * Exported so an administrator's block (src/auth/account-admin.ts) applies the same rule inside its own batch. */
 export function otherActiveAdminsCount(env: AuthEnv, userId: string): Statement {
@@ -227,6 +230,9 @@ export async function admitJustInTime(env: AuthEnv, policy: ConnectionPolicy, em
   if (!policy.jit) return { admitted: false, reason: "No verified Nathan user with this email; just-in-time creation is off" };
   const method = "scim:" + policy.id;
   try {
+    if (!await signUpEligible(env.DB, env, email))
+      return { admitted: false, reason: "Application admission policy refused just-in-time creation" };
+
     if (await admissionMode(env.DB) === "self-service")
       return { admitted: true, statements: [auditStatement(actorOf(policy.id), "account_admission", method, "admitted_self_service")] };
     const invitation = await openInvitation(env.DB, email);

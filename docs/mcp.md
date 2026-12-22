@@ -2,6 +2,8 @@
 
 For same-owner parent, child and app onboarding, start with [the local fleet MCP server](fleet-mcp.md). The individual CLI and manual steps below remain available for recovery and other configurations.
 
+For agents with their own identity whose changes a person approves on their phone with a passkey, see [Agent principals and phone-approved plans](agents.md).
+
 For the new **Tools, Tasks, Events, Resources, Prompts, and Capabilities** workspace, People/approval read tools, and current extensions, see [MCP workspace](mcp-workspace.md). Open it in Studio at `#/mcp-server`.
 
 This page covers Nathan's own administration endpoint. To protect **your** application's MCP server (`<application root>/mcp`) with per-scope consent and a tool catalog that Nathan's SDK enforces inside the application, see [remote-mcp.md](remote-mcp.md). The admin endpoint deliberately stays on administrator-registered clients and session-bound step-up checks ([why](remote-mcp.md#design-decisions)).
@@ -13,6 +15,29 @@ MCP clients use a JWT access token issued to the exact endpoint. For `/admin/mcp
 When `NATHAN_MCP_BY_ROLE_ENABLED="true"`, `/mcp` also accepts `nathan:member` for the member directory and own-group tools. A group owner must explicitly consent to `nathan:groups.manage` and use a live session with a recent passkey to change membership. Administrator clients can keep their administrator scopes or migrate to `/admin/mcp`, which advertises those scopes during discovery. Apply the identity migrations before connecting existing registered clients to the new address.
 
 When a [mounted application](embedded-worker.md#serve-the-applications-mcp-at-mcp) opts into site mode, the site's OAuth and catalog serve `/mcp` and administrator tools use `/admin/mcp`. Use the appropriate audience when reconnecting.
+
+## Device-bound agent MCP
+
+When `NATHAN_AGENTS_ENABLED=true`, an enrolled agent can use the same MCP endpoints with its own proof of possession. Follow [agent enrollment](agents.md) first. The CLI uses `/admin/mcp`. For an integration that uses `/mcp`, sign that exact URL instead. Mounted sites reserve `/mcp` for the site.
+
+1. Sign the client assertion for `POST /agents/token`. Its `aud` is the issuer origin plus `/agents/token`. Include a `resource` claim containing the full, exact MCP URL. Omitting it selects the REST API under `/agents`, whose tokens cannot be used on MCP.
+2. Check the response for `token_type: "DPoP"`, the chosen `resource`, `principal_kind: "agent"`, `sub` equal to the agent ID and `act.sub` equal to the owner ID. Send `Authorization: DPoP <access_token>` and a fresh `DPoP` proof including `htm: "POST"`, the exact endpoint in `htu`, and the token hash in `ath`. No browser cookie is needed. Both MCP wire versions use the same proof checks.
+3. Call `nathan_agent_status` with `{}` to check the enrolled identity. Call `nathan_plan_submit` with `{summary, steps}`, including the exact confirmation string on each nested write. A single ordinary change covered by a current Steward grant returns a result directly. Otherwise only the submission response carries the approval URL. The approver checks the request on their phone and signs the decision with a passkey.
+4. Poll `nathan_plan_status` with `{planId}` to see that agent's own step receipts. Refresh the five-minute token with a fresh signed assertion when needed. The CLI handles the proofs automatically.
+
+5. For [conditional onboarding](agents.md#provision-commons-ai-after-release), include the plan-only `nathan_client_activate_registered` final step. Deliver at `awaiting_readiness` and call `nathan_plan_resume` with only `{planId}`. REST callers use `POST /agents/plans/<planId>/resume` with `{}` and the agent REST audience. The release service independently checks delivery and readiness. Retry the same plan ID with fresh proofs through completion.
+
+The agent catalog contains these four tools. It omits submission and resume when writes are disabled. Agent tokens have no human session, directory, resource, approval or direct administrator write permissions. Every request checks the current owner, enrolled key, activation and exact audience. Suspending an agent invalidates its tokens. Restoring the same key starts a new activation.
+
+### Optional migration from session-based writes
+
+**Defer cutover.** Leave `NATHAN_MCP_REQUIRE_AGENT_PLANS` unset or false. The [registered-client workflow](remote-mcp.md) still requires the administrator MCP tools `nathan_mcp_resource_set_registered_only`, `nathan_mcp_registered_client_create` and `nathan_mcp_registered_client_set_disabled`. Agent plans cannot call them. Studio cannot replace that workflow. Keep the existing administrator session checks and dedicated passkey approvals for setting changes and activation.
+
+Before retiring bearer writes, verify a replacement for all three operations, including disabled creation, immediate revocation and request-bound human approval. Migrate all agents and announce retirement one release in advance.
+
+Setting `NATHAN_MCP_REQUIRE_AGENT_PLANS=true` retires the built-in `nathan-mcp` sign-in, returns HTTP 410 at `/oauth/agent-callback`, and refuses administrator writes from all bearer sessions, including tokens issued before cutover. Registered OAuth clients retain their authorized reads. The member and Studio permissions are unchanged. This switch is off by default and does not enable agent access or writes. Keep both `NATHAN_AGENTS_ENABLED` and `NATHAN_MCP_WRITE_ENABLED` enabled for plan submission.
+
+The following sections describe the legacy client and bearer administrator workflow before cutover.
 
 ## The nathan-mcp client (NATH-59)
 
@@ -113,9 +138,12 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
   | \`nathan_app_rbac_sync\` (`manifest` as in Studio's Permissions and roles as code; `dryRun`; `prune` also needs `confirmPrune` \`CONFIRM PRUNE <app>\`; `accessMode: any_signed_in` is refused, set it in Studio) | \`CONFIRM RBAC SYNC <app>\` |
   | \`nathan_role_grant\` (`principalType` user with `email`, or group with `group`) | \`CONFIRM GRANT <app>/<role> <email or group>\` |
   | \`nathan_role_revoke\` (`grantId` from \`nathan_app_access_get\`) | \`CONFIRM REVOKE GRANT <grantId>\` |
-  | `nathan_mcp_resource_register` with `identifier`, `app`, `name` and optional `scopes`, `aliases`, `full`. New servers start enabled. Replacing a catalog preserves the current status, requires `confirmUpdate` set to `CONFIRM UPDATE MCP <identifier>` and returns the previous catalog. | `CONFIRM REGISTER MCP <identifier>` |
+  | `nathan_mcp_resource_register` with `identifier`, `app`, `name` and optional `scopes`, `aliases`, `full`, `excludedScopes` (permissions never granted to MCP clients, see [remote-mcp.md](remote-mcp.md#permissions-a-server-never-grants)). New servers start disabled. Use a separate `nathan_mcp_resource_set_enabled` operation after review. Replacing a catalog preserves the current status, requires `confirmUpdate` set to `CONFIRM UPDATE MCP <identifier>` and returns the previous catalog. | `CONFIRM REGISTER MCP <identifier>` |
   | `nathan_mcp_resource_register` with the same fields and `enabled: false` creates a **new** server with token issuance disabled. Existing identifiers are refused, even with `confirmUpdate`. | `CONFIRM REGISTER DISABLED MCP <identifier>` |
   | \`nathan_mcp_resource_set_enabled\` | \`CONFIRM ENABLE MCP <identifier>\` or \`CONFIRM DISABLE MCP <identifier>\` |
+  | \`nathan_mcp_resource_set_registered_only\` (`identifier`, `enabled`; either direction returns a passkey approval link and never switches it itself; approving "on" revokes every self-registered connection to the server for good; see [remote-mcp.md](remote-mcp.md#administrator-registered-clients-only)) | \`CONFIRM REGISTERED CLIENTS ONLY <identifier>\` (on) or \`CONFIRM OPEN REGISTRATION <identifier>\` (off) |
+  | \`nathan_mcp_registered_client_create\` (`resource`, `name`, `redirectUris`; public, S256 PKCE, bound to that one server, created disabled, never expires) | \`CONFIRM REGISTER MCP CLIENT <name> FOR <resource>\` |
+  | \`nathan_mcp_registered_client_set_disabled\` (`disabled: true` disables at once; `disabled: false` returns a passkey `approvalUrl`, as \`nathan_client_set_disabled\` does for Studio-only clients; follow it with \`nathan_client_approval_status\`) | \`CONFIRM DISABLE MCP CLIENT <clientId>\` or \`CONFIRM ENABLE MCP CLIENT <clientId>\` |
   | \`nathan_token_audience_register\` (`identifier`, `app`; a plain audience for machine clients, not an MCP server) | \`CONFIRM REGISTER AUDIENCE <identifier> FOR <app>\` |
   | \`nathan_machine_client_create\` (`name`, `audience`, `sealTo`; the secret is sealed for one pickup at `/mcp/handoff`, as for \`nathan_client_register\`) | \`CONFIRM MACHINE CLIENT <name> FOR <audience>\` |
   | `nathan_directory_client_create` (`name`, `sealTo`) | `CONFIRM DIRECTORY CLIENT <name>` |
@@ -135,11 +163,11 @@ By default, the server **does not advertise write tools**. To opt in, deploy the
 
   Check `created: true` and `enabled: false` in the result. Read back the owner, disabled status and scope with `nathan_mcp_resources_list`. This overview is capped. In Studio, check the exact server’s connections at `GET /studio/api/v1/mcp/servers/connections?identifier=<encoded URL>` and require `total: 0`. On a timeout, missing result or existing identifier, inspect the exact server before retrying. Never fall back to enabled registration. Enabling the server later requires separate approval and `nathan_mcp_resource_set_enabled`. Application status and role grants are independent.
 
-  A directory reader can read this issuer’s entire directory, including group membership and application roles. Use a separate name and one-time public P-256 key for each consumer and environment. Nathan fixes the grant to `client_credentials`, the scope to `nathan:directory.read` and the audience to the issuer origin plus `/directory`. Only a stepped-up administrator with MCP writes enabled can issue it. The client starts disabled and becomes active in the same transaction that stores the encrypted handoff. This uses the existing reservations and trigger in migrations 0037 and 0056.
+  A directory reader can read this issuer’s entire directory, including group membership and application roles. Use a separate name and one-time public P-256 key for each consumer and environment. Nathan fixes the grant to `client_credentials`, the scope to `nathan:directory.read` and the audience to the issuer origin plus `/directory`. Issuance requires enabled MCP writes with a verified administrator or an approved agent plan. Directory and machine clients remain disabled after sealed delivery. Submit a separate passkey-approved plan with `nathan_client_set_disabled` and `disabled: false` for the exact client ID. Newly registered MCP resources also require explicit activation.
 
   For automation, `deliverDirectoryClient` in [scripts/lib/directory-client.mjs](../scripts/lib/directory-client.mjs) takes a pinned issuer, a client name, the current tool names, an authenticated MCP call function and a protected delivery callback. The callback receives the client ID and secret in memory and must acknowledge the matching ID after storage. The helper returns only the ID and delivery status.
 
-  The result contains `clientId`, `name`, `tokenRequest` and `handoff`. Pick up the JWE once at the expected issuer origin’s `/mcp/handoff`. Validate its key thumbprint, issuer, client ID, handoff ID, expiry and `registration: "directory"` before delivering directly to protected storage. Never log the response or copy the secret through chat. After an uncertain result, reconcile the client and delivery receipt before retrying. A retry can reclaim an unlinked reservation after one hour only if no client has its name or registration marker. Nathan audits the recovery. Existing clients, including renamed clients, retain their reservations. Disable a lost or superseded client in Studio and verify the directory rejects its access token. Delete the retired client in Studio before reusing the name. Switching off the tool prevents future registrations and leaves existing clients unchanged.
+  The result contains `clientId`, `name`, `tokenRequest` and `handoff`. Pick up the JWE once at the receipt’s issuer-bound endpoint. With Llavero, use the agent helper and DPoP at `/agents/handoff`. Validate its key thumbprint, issuer, client ID, handoff ID, expiry and `registration: "directory"` before delivering directly to protected storage. Never log the response or copy the secret through chat. After an uncertain result, reconcile the client and delivery receipt before retrying. A retry can reclaim an unlinked reservation after one hour only if no client has its name or registration marker. Nathan audits the recovery. Existing clients, including renamed clients, retain their reservations. Disable a lost or superseded client in Studio and verify the directory rejects its access token. Delete the retired client in Studio before reusing the name. Switching off the tool prevents future registrations and leaves existing clients unchanged.
 
 
   These are narrower than Studio: \`nathan_app_register\` never changes an existing application's hostname, any-signed-in access is Studio-only, an identifier whose trailing-slash twin is registered is refused, remote MCP servers and audiences are never moved to another application, and removing a server or revoking a user's MCP connection stays in Studio.
@@ -205,7 +233,7 @@ These tools let an agent put an app on a Nathan issuer without anyone clicking t
 
 | Tool | Confirm string | What it does |
 | --- | --- | --- |
-| `nathan_client_register` | `CONFIRM REGISTER <app>/<stage>` | Creates an OIDC client for one app and stage. It starts **disabled**. Confidential web apps (default; `client_secret_basic` or `client_secret_post`) or public PKCE clients (`clientType: "public"`). A retry for the same app and stage returns the existing client with `created: false` and issues nothing. With `purpose: "admin-mcp"` the confirm is `CONFIRM REGISTER ADMIN MCP <app>/<stage>` and it creates a public client for this server instead ([T3 Code](#adding-nathan-to-t3-code-nath-68)). |
+| `nathan_client_register` | `CONFIRM REGISTER <app>/<stage>` | Creates an OIDC client for one app and stage. It starts **disabled**. With `requirePasskeyApproval: true` its first enable also needs a person's [passkey approval](#write-tools) (an existing restriction is never lowered). Confidential web apps (default; `client_secret_basic` or `client_secret_post`) or public PKCE clients (`clientType: "public"`). A retry for the same app and stage returns the existing client with `created: false` and issues nothing. With `purpose: "admin-mcp"` the confirm is `CONFIRM REGISTER ADMIN MCP <app>/<stage>` and it creates a public client for this server instead ([T3 Code](#adding-nathan-to-t3-code-nath-68)). |
 | `nathan_client_update_redirects` | `CONFIRM REDIRECTS <clientId>` | Replaces the redirect URI list. |
 | `nathan_client_rotate_secret` | `CONFIRM ROTATE <clientId>` | Replaces the secret. The old one stops working at once. |
 | `nathan_client_set_disabled` | `CONFIRM ENABLE <clientId>` | Brings the client online once the app is deployed (or `DISABLE`). For a client only a person may enable (below), returns a passkey approval link instead. |
@@ -249,7 +277,7 @@ node scripts/nathan.mjs client key
 ```
 
 1. Pass `sealTo` to `nathan_client_register` (or `nathan_client_rotate_secret`). The private key stays in the 0600 key file and never goes through a tool call; a `sealTo` that contains `d` is refused.
-2. Nathan encrypts `{issuer, client_id, client_secret, registration, handoff}` as a compact JWE (`ECDH-ES`, `A256GCM`) and keeps it for 10 minutes for one pickup at `POST /mcp/handoff`. The result returns only `clientId`, the handoff ID, the key thumbprint and a ready-made `deliver` command.
+2. Nathan encrypts `{issuer, client_id, client_secret, registration, handoff}` as a compact JWE (`ECDH-ES`, `A256GCM`) for a single pickup within 10 minutes. Conditional onboarding always uses agent DPoP at `POST /agents/handoff`, including local custody. Send `{handoff,checkOnly:true}` to verify the stage-bound recipient without consuming the envelope. Other standalone handoffs use `POST /mcp/handoff`. With Llavero configured, agent plans deposit the JWE in Llavero and require the enrolled agent at `POST /agents/handoff`. The result returns only `clientId`, the handoff ID, the key thumbprint and a ready-made `deliver` command.
 3. Run the `deliver` command from the result:
 
 ```sh

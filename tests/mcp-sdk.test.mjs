@@ -1,3 +1,4 @@
+import { isText } from "../src/shared/security.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { nathanMcp } from "../src/sdk/mcp.mjs";
@@ -100,8 +101,9 @@ test("without a binding: a JWKS outage answers 503 (retry), a bad token 401", as
       iat: now, exp: now + 300, jti: "j" + n++, ...claims }).setProtectedHeader({ alg: "EdDSA", typ: "at+jwt", kid }).sign(key);
   };
   const real = globalThis.fetch;
+
   /** Each case gets its own issuer so the SDK's per-issuer key set cache never carries over. */
-  async function run(jwks, claims = {}, key, kid) {
+  async function run(jwks, claims = {}, key, kid, binding) {
     const host = "login" + n++ + ".example.com";
     const iss = "https://" + host + "/api/auth";
     const calls = [];
@@ -113,7 +115,7 @@ test("without a binding: a JWKS outage answers 503 (retry), a bad token 401", as
       throw Error("unexpected fetch " + url);
     };
     try {
-      const mcp = nathanMcp({ NATHAN_ISSUER: iss }, { resource: RESOURCE, cacheSeconds: 0 });
+      const mcp = nathanMcp({ NATHAN_ISSUER: iss, NATHAN: binding }, { resource: RESOURCE, cacheSeconds: 0 });
       const token = await sign({ iss, ...claims }, key, kid);
       const response = await mcp.handle(bearer(token), user => Response.json({ sub: user.sub }));
       return { status: response.status, calls, challenge: response.headers.get("WWW-Authenticate") };
@@ -124,6 +126,19 @@ test("without a binding: a JWKS outage answers 503 (retry), a bad token 401", as
   const ok = await run(keys);
   assert.equal(ok.status, 200, "a good token passes the local check and the grant check over HTTPS");
   assert.equal(ok.calls.length, 2);
+
+  const pinned = async () => { throw new TypeError("RPC unavailable"); };
+
+  Object.defineProperty(pinned, "name", { get() { throw new TypeError("metadata unavailable"); } });
+  const bindingError = await run(keys, {}, undefined, undefined, { mcpGrant: pinned });
+  assert.equal(bindingError.status, 503);
+  assert.deepEqual(bindingError.calls, [], "an inaccessible callable cannot fall back to HTTPS");
+
+  for (const misconfigured of [{}, { mcpGrant: true }, { mcpGrant: null }]) {
+    const unavailable = await run(keys, {}, undefined, undefined, misconfigured);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(unavailable.calls, []);
+  }
 
   for (const [what, jwks] of [
     ["non-200 key set", () => new Response("upstream down", { status: 502 })],
@@ -154,30 +169,44 @@ test("without a binding: a JWKS outage answers 503 (retry), a bad token 401", as
 // ---- the gate: mcp.handle() enforces the tool catalog Nathan reports --------------------------------
 
 let gateIssuers = 0;
+
 /** A gate with its own issuer, so the per-isolate record of served names never carries over between tests. */
 function gate(tools, { scopes = ["notes:read"], options = {} } = {}) {
   const exp = Math.floor(Date.now() / 1000) + 300;
   const state = { tools };
-  const NATHAN = binding(() => ({ active: true, sub: "u-alice", clientId: "nmcp_x", grantId: "g", scopes, exp, ...(state.tools ? { tools: state.tools } : {}) }));
+  const NATHAN = binding(() => ({ active: true, sub: "u-alice", clientId: "nmcp_x", grantId: "g", scopes, exp, ...(state.tools && { tools: state.tools }) }));
   const mcp = nathanMcp({ NATHAN_ISSUER: "https://gate" + gateIssuers++ + ".example.com/api/auth", NATHAN }, { resource: RESOURCE, cacheSeconds: 0, ...options });
+
   return { mcp, NATHAN, state };
 }
+
 const ENFORCED = { enforced: true, allowed: ["notes_list"], needScopes: { notes_write: ["notes:read", "notes:write"] } };
-const rpc = (body, headers = {}) => new Request(RESOURCE, { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body),
+
+const rpc = (body, headers = {}) => new Request(RESOURCE, { method: "POST", body: isText(body) ? body : JSON.stringify(body),
   headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json", ...headers } });
+
 const callOf = (name, id = 1) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
 const LIST = { jsonrpc: "2.0", id: 7, method: "tools/list" };
 const TOOLS = [{ name: "notes_list", description: "List" }, { name: "notes_write", description: "Write" }, { name: "notes_export" }, { name: "whoami" }];
 const listed = (tools = TOOLS, id = 7) => Response.json({ jsonrpc: "2.0", id, result: { tools } });
+
 /** Runs a request through the gate and records whether the application's handler ran. */
 async function through(mcp, request, respond = () => Response.json({ jsonrpc: "2.0", id: 1, result: { ok: true } })) {
   let ran = 0, seenBody;
-  const response = await mcp.handle(request, async user => { ran++; seenBody = await request.clone().text(); return respond(user); });
+
+  const response = await mcp.handle(request, async user => {
+    ran++; seenBody = await request.clone().text();
+
+    return respond(user);
+  });
+
   return { response, ran, seenBody };
 }
+
 function stream(chunks, headers = { "Content-Type": "text/event-stream" }) {
   const encoder = new TextEncoder();
-  return new Response(new ReadableStream({ start(controller) { for (const c of chunks) controller.enqueue(typeof c === "string" ? encoder.encode(c) : c); controller.close(); } }), { headers });
+
+  return new Response(new ReadableStream({ start(controller) { for (const c of chunks) controller.enqueue(isText(c) ? encoder.encode(c) : c); controller.close(); } }), { headers });
 }
 
 test("the SDK and the catalog agree on what a tool name is", async () => {
@@ -201,6 +230,7 @@ test("user.canCall and user.tools mirror the gate: no opinion while enforcement 
     assert.deepEqual({ enforced: user.tools.enforced, allowed: [...user.tools.allowed], list: user.canCall("notes_list"), other: user.canCall("notes_export") }, expected, JSON.stringify(tools));
     assert.ok(Object.isFrozen(user.tools) && Object.isFrozen(user.tools.allowed));
   }
+
   const signedOut = await gate(ENFORCED).mcp.authenticate(new Request(RESOURCE));
   assert.equal(signedOut.canCall("notes_list"), false);
 });
@@ -208,25 +238,42 @@ test("user.canCall and user.tools mirror the gate: no opinion while enforcement 
 test("while enforcement is off the gate does not interfere", async () => {
   for (const tools of [undefined, { enforced: false, allowed: [], needScopes: {} }]) {
     const { mcp } = gate(tools);
+
     for (const name of ["notes_list", "notes_export", "not in any catalog", 7]) {
       const { ran, response, seenBody } = await through(mcp, rpc(callOf(name)));
       assert.equal(ran, 1, String(name));
       assert.equal(response.status, 200);
       assert.equal(JSON.parse(seenBody).params.name, name, "the handler reads the body the client sent");
     }
+
     const original = listed();
     const list = await through(mcp, rpc(LIST), () => original);
     assert.equal(list.response, original, "the handler's own response object goes out");
     assert.deepEqual((await list.response.json()).result.tools.map(t => t.name), TOOLS.map(t => t.name));
+
     for (const body of ["not json", "[]", "7", "x".repeat(2_000_000)]) assert.equal((await through(mcp, rpc(body))).ran, 1, body.slice(0, 20));
     // Only a JSON body is looked at, and only its first few kilobytes: nothing else is read at all.
     let pulled = 0;
+
     // highWaterMark 0: the stream produces a chunk only when someone reads it.
-    const upload = () => new ReadableStream({ pull(controller) { pulled += 1024; if (pulled > 64 * 1024) controller.close(); else controller.enqueue(new Uint8Array(1024).fill(32)); } }, { highWaterMark: 0 });
+    const upload = () => new ReadableStream({ pull(controller) {
+      pulled += 1024;
+
+      if (pulled > 64 * 1024) controller.close(); else controller.enqueue(new Uint8Array(1024).fill(32));
+    } }, { highWaterMark: 0 });
+
     const streamed = type => new Request(RESOURCE, { method: "POST", body: upload(), duplex: "half", headers: { Authorization: "Bearer " + TOKEN, "Content-Type": type } });
     let ran = 0;
-    await mcp.handle(streamed("application/octet-stream"), () => { ran++; assert.equal(pulled, 0, "not a JSON request: the gate read nothing"); return new Response("ok"); });
-    await mcp.handle(streamed("application/json"), () => { ran++; assert.ok(pulled > 0 && pulled <= 16 * 1024, "at most a few kilobytes (" + pulled + ")"); return new Response("ok"); });
+    await mcp.handle(streamed("application/octet-stream"), () => {
+      ran++; assert.equal(pulled, 0, "not a JSON request: the gate read nothing");
+
+      return new Response("ok");
+    });
+    await mcp.handle(streamed("application/json"), () => {
+      ran++; assert.ok(pulled > 0 && pulled <= 16 * 1024, "at most a few kilobytes (" + pulled + ")");
+
+      return new Response("ok");
+    });
     assert.equal(ran, 2);
     assert.equal((await through(mcp, rpc([callOf("a"), callOf("b", 2)]))).ran, 1, "batches pass");
     assert.equal((await through(mcp, new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
@@ -235,6 +282,7 @@ test("while enforcement is off the gate does not interfere", async () => {
 
 test("enforced: a call of a tool that is off, unmapped or not in the catalog is refused before the handler runs", async () => {
   const { mcp } = gate(ENFORCED);
+
   for (const name of ["notes_export", "whoami", "not_in_catalog", "", "bad name", "x".repeat(300)]) {
     const { ran, response } = await through(mcp, rpc(callOf(name, "call-1")));
     assert.equal(ran, 0, name.slice(0, 20));
@@ -245,11 +293,13 @@ test("enforced: a call of a tool that is off, unmapped or not in the catalog is 
     assert.match(body.error.message, /^Tool not available: /);
     assert.doesNotMatch(body.error.message, /bad name|xxxx/, "a name that cannot be in a catalog is not echoed");
   }
+
   for (const params of [undefined, null, {}, { name: 7 }, { name: ["notes_list"] }, "notes_list", ["notes_list"]]) {
     const { ran, response } = await through(mcp, rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params }));
     assert.equal(ran, 0, JSON.stringify(params));
     assert.equal((await response.json()).error.code, -32602);
   }
+
   // However a careless dispatcher might read the method, the gate reads it as a call.
   for (const method of ["tools/call", " tools/call", "Tools/Call", "TOOLS/CALL\n"])
     assert.equal((await through(mcp, rpc({ jsonrpc: "2.0", id: 1, method, params: { name: "notes_export" } }))).ran, 0, JSON.stringify(method));
@@ -274,6 +324,7 @@ test("enforced: a tool the token lacks a scope for gets an insufficient_scope ch
     'resource_metadata="https://notes.example.com/.well-known/oauth-protected-resource/mcp"');
   assert.deepEqual(await response.json(), { jsonrpc: "2.0", id: 9, error: { code: -32003, message: "Insufficient scope for tool notes_write",
     data: { error: "insufficient_scope", scope: "notes:read notes:write" } } });
+
   // A malformed needScopes entry never becomes a challenge.
   for (const needScopes of [{ notes_write: "notes:write" }, { notes_write: [] }, { notes_write: ['a" , evil="1'] }, { notes_write: [7] }, "x", null]) {
     const refused = await through(gate({ enforced: true, allowed: [], needScopes }).mcp, rpc(callOf("notes_write")));
@@ -314,12 +365,14 @@ test("enforced: what the gate cannot inspect is refused, within a bound", async 
   const streamed = await through(mcp, new Request(RESOURCE, { method: "POST", body: endless, duplex: "half", headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" } }));
   assert.equal(streamed.response.status, 413);
   assert.ok(pulled <= 16 * 1024, "stopped reading at the bound (" + pulled + ")");
+
   for (const [body, status, code] of [["not json", 400, -32700], ["{\"method\":\"tools/call\"", 400, -32700], ["7", 400, -32600], ["[]", 400, -32600], ["[1]", 400, -32600], ["\"tools/call\"", 400, -32600]]) {
     const refused = await through(mcp, rpc(body));
     assert.equal(refused.ran, 0, body);
     assert.equal(refused.response.status, status, body);
     assert.equal((await refused.response.json()).error.code, code, body);
   }
+
   const used = rpc(callOf("notes_list"));
   await used.text();
   const late = await mcp.handle(used, () => assert.fail("must not run"));
@@ -328,15 +381,21 @@ test("enforced: what the gate cannot inspect is refused, within a bound", async 
   assert.equal((await through(mcp, new Request(RESOURCE, { method: "POST", headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
   assert.equal((await through(mcp, new Request(RESOURCE, { method: "DELETE", headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
   assert.equal((await through(mcp, new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN } }))).ran, 1);
+
   // The method does not matter: a body that carries a disallowed call is refused however it is sent.
   for (const method of ["PUT", "PATCH", "DELETE"]) {
     const sent = await through(mcp, new Request(RESOURCE, { method, body: JSON.stringify(callOf("notes_export")), headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json" } }));
     assert.equal(sent.ran, 0, method);
     assert.equal((await sent.response.json()).error.code, -32602, method);
   }
+
   // A route that does not serve MCP opts out, and then nothing is inspected.
   let ran = 0;
-  await mcp.handle(rpc("not json"), () => { ran++; return new Response("ok"); }, { gate: false });
+  await mcp.handle(rpc("not json"), () => {
+    ran++;
+
+    return new Response("ok");
+  }, { gate: false });
   assert.equal(ran, 1);
 });
 
@@ -374,9 +433,11 @@ test("enforced: tools/list results are filtered to the allowed tools; other meth
 test("enforced: catalog rules also filter tool lists on a resumed MCP stream", async () => {
   const { mcp } = gate({ enforced: true, allowed: ["notes_list"], needScopes: {} });
   const get = new Request(RESOURCE, { headers: { Authorization: "Bearer " + TOKEN, Accept: "text/event-stream" } });
+
   const { response } = await through(mcp, get, () => stream([
     "data: " + JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: TOOLS } }) + "\n\n"
   ], { "Content-Type": "text/event-stream", "Cache-Control": "public, s-maxage=3600", ETag: "\"upstream\"" }));
+
   assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.equal(response.headers.has("ETag"), false);
   const line = (await response.text()).trim();
@@ -385,6 +446,7 @@ test("enforced: catalog rules also filter tool lists on a resumed MCP stream", a
 
 test("enforced: a tools/list answer the gate cannot read is withheld, never passed on", async () => {
   const { mcp } = gate({ enforced: true, allowed: ["whoami"], needScopes: {} });
+
   for (const [what, respond] of [
     ["not JSON", () => new Response("<html>" + JSON.stringify(TOOLS), { headers: { "Content-Type": "application/json" } })],
     ["another content type", () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: TOOLS } }), { headers: { "Content-Type": "text/plain" } })],
@@ -403,14 +465,18 @@ test("enforced: a tools/list answer the gate cannot read is withheld, never pass
 test("enforced: event-stream tools/list answers are filtered event by event", async () => {
   const { mcp } = gate({ enforced: true, allowed: ["notes_list", "whoami"], needScopes: {} });
   const message = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: TOOLS } });
+
   const names = async response => {
     const text = await response.text();
     const data = [...text.matchAll(/^data: (.*)$/gm)].map(m => JSON.parse(m[1]));
+
     return { text, tools: data.flatMap(d => (Array.isArray(d) ? d : [d]).flatMap(m => m.result?.tools?.map(t => t.name) ?? [])), data };
   };
+
   // One event, however the bytes are cut, with every line ending.
   for (const ending of ["\n", "\r\n", "\r"]) {
     const whole = ": keep-alive" + ending + ending + "event: message" + ending + "id: e1" + ending + "data: " + message + ending + ending;
+
     for (const cut of [1, 7, whole.indexOf("data:") + 2, whole.length - 1, whole.length]) {
       const { response } = await through(mcp, rpc(LIST), () => stream([whole.slice(0, cut), whole.slice(cut)]));
       assert.equal(response.headers.get("Content-Type"), "text/event-stream");
@@ -420,15 +486,18 @@ test("enforced: event-stream tools/list answers are filtered event by event", as
       assert.match(out.text, /^: keep-alive/, "comments pass");
     }
   }
+
   // Byte by byte, including a multi-byte character split across chunks.
   const unicode = "data: " + JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: [{ name: "whoami", description: "héllo ✓" }, { name: "notes_export" }] } }) + "\n\n";
   const bytes = new TextEncoder().encode(unicode);
   const slow = await names((await through(mcp, rpc(LIST), () => stream(Array.from(bytes, b => new Uint8Array([b]))))).response);
   assert.deepEqual(slow.data[0].result.tools, [{ name: "whoami", description: "héllo ✓" }]);
+
   // Data over several lines, other messages on the stream, and a batch in one event.
   const lines = "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\"result\":{\"tools\":[{\"name\":\"notes_export\"},\ndata:{\"name\":\"whoami\"}]}}\n\n" +
     "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"notes_export\"}}\n\n" +
     "data: [{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"notes_write\"},{\"name\":\"notes_list\"}]}}]\n\n";
+
   const multi = await names((await through(mcp, rpc(LIST), () => stream([lines]))).response);
   assert.deepEqual(multi.tools, ["whoami", "notes_list"]);
   assert.equal(multi.data[1].method, "notifications/message", "other messages pass as they are");
@@ -484,7 +553,9 @@ test("the gate tells Nathan which tool names it saw served, once, with the grant
   const many = gate({ enforced: true, allowed: [], needScopes: {} });
   await through(many.mcp, rpc(LIST), () => listed(Array.from({ length: 500 }, (_, i) => ({ name: "tool_" + String(i).padStart(3, "0") + "_" + "n".repeat(20) }))));
   const reports = [];
+
   for (let i = 0; i < 12; i++) { await through(many.mcp, rpc(callOf("x"))); reports.push(many.NATHAN.calls.at(-1).seen ?? []); }
+
   assert.ok(reports.every(r => r.length <= 50 && r.join(" ").length <= 900));
   assert.equal(new Set(reports.flat()).size, 200);
   assert.equal(reports.flat().length, 200, "each name once");
@@ -501,25 +572,38 @@ test("without a binding the check-in travels with the HTTPS grant check", async 
   const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "EdDSA", use: "sig" };
   const iss = "https://gate" + gateIssuers++ + ".example.com/api/auth";
   const now = Math.floor(Date.now() / 1000);
+
   const token = await new SignJWT({ principal_kind: "agent", nathan_grant: "g", client_id: "c", scope: "notes:read", sub: "u-alice", aud: RESOURCE, iat: now, exp: now + 300, jti: "j", iss })
     .setProtectedHeader({ alg: "EdDSA", typ: "at+jwt", kid: "k1" }).sign(privateKey);
+
   const real = globalThis.fetch, bodies = [];
   globalThis.fetch = async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
+
     if (url === iss + "/jwks") return Response.json({ keys: [jwk] });
+
     if (url === new URL(iss).origin + "/mcp-oauth/grant") {
       bodies.push(Object.fromEntries(new URLSearchParams(init.body)));
+
       return Response.json({ active: true, sub: "u-alice", clientId: "c", grantId: "g", scopes: ["notes:read"], exp: now + 300, tools: { enforced: true, allowed: ["notes_list"], needScopes: {} } });
     }
+
     throw Error("unexpected fetch " + url);
   };
+
   try {
     const mcp = nathanMcp({ NATHAN_ISSUER: iss }, { resource: RESOURCE, cacheSeconds: 0 });
     const request = body => new Request(RESOURCE, { method: "POST", body: JSON.stringify(body), headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" } });
     const list = await mcp.handle(request(LIST), () => listed());
     assert.deepEqual((await list.json()).result.tools.map(t => t.name), ["notes_list"]);
     let ran = 0;
-    const refused = await mcp.handle(request(callOf("notes_export")), () => { ran++; return new Response("ran"); });
+
+    const refused = await mcp.handle(request(callOf("notes_export")), () => {
+      ran++;
+
+      return new Response("ran");
+    });
+
     assert.equal(ran, 0);
     assert.equal((await refused.json()).error.code, -32602);
     assert.deepEqual(bodies, [{ resource: RESOURCE, gate: "1" }, { resource: RESOURCE, gate: "1", seen: "notes_list notes_write notes_export whoami" }]);

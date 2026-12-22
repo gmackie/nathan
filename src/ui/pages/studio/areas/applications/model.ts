@@ -4,11 +4,15 @@ import { routeHref } from "../../routing.ts";
 export const ALL_APPLICATIONS = "@all";
 
 export interface Page { offset: number; limit: number; total: number; nextOffset: number | null }
+
 export interface AppIdentity { id: string; name: string | null }
+
 export interface Application extends AppIdentity { hostname: string; enabled: boolean; accessMode: "approved" | "any_signed_in" }
+
 export interface ApplicationRow extends Application {
   counts: { clients: number; audiences: number; mcpServers: number; samlServiceProviders: number; roles: number; grants: number };
 }
+
 export interface ApplicationPage { applications: ApplicationRow[]; page: Page; unlinkedClients: number }
 
 export interface ClientRow {
@@ -25,9 +29,13 @@ export interface ClientRow {
   linkable: boolean;
   public: boolean;
 }
+
 export interface ClientPage { clients: ClientRow[]; page: Page }
+
 export type ClientOperation = "rename" | "redirects" | "logout" | "rotate" | "delete" | "appearance" | "link";
+
 export type Capability = { allowed: boolean; reason?: string };
+
 export interface ClientImpact {
   consents: number;
   refreshTokens: number;
@@ -37,6 +45,7 @@ export interface ClientImpact {
   confirm: Record<"redirects" | "rotate" | "delete", string>;
   note: string;
 }
+
 export interface ClientDetails extends Omit<ClientRow, "linkable"> {
   gateway: boolean;
   native: boolean;
@@ -49,6 +58,7 @@ export interface ClientDetails extends Omit<ClientRow, "linkable"> {
   backchannelLogoutUri: string | null;
   appearance: unknown;
 }
+
 export interface ClientDetail { client: ClientDetails; capabilities: Record<ClientOperation, Capability>; impact: ClientImpact }
 
 export interface Audience {
@@ -57,8 +67,11 @@ export interface Audience {
   disabled: boolean;
   clients: { id: string; name: string | null; application: string | null }[];
 }
+
 export interface McpSummary { identifier: string; name: string; enabled: boolean; clients: number; connections: number }
+
 export interface SamlSummary { id: string; name: string; entityId: string; enabled: boolean; nameIdFormat: string; requirePasskey: boolean }
+
 export interface ApplicationDetail {
   application: Application;
   clients: ClientRow[];
@@ -72,6 +85,7 @@ export interface ApplicationDetail {
 export function applicationHref(id?: string, tab?: string) {
   return routeHref({ area: "applications", page: "protected", id, tab });
 }
+
 export function clientHref(id?: string, tab?: string) {
   return routeHref({ area: "applications", page: "clients", id, tab });
 }

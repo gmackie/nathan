@@ -79,9 +79,9 @@ const managementPaths = new Set([
   "/api/auth/two-factor/enable", "/api/auth/two-factor/verify-totp"
 ]);
 function managementPath(path: string) {
-  // NATH-68: /approve/oauth-client/<token>, the passkey approval page for a client an agent asked to enable.
+  // Each passkey decision endpoint is still subject to verified ingress and the current custodian check.
   return managementPaths.has(path) || path.startsWith("/studio/") || path.startsWith("/security/api/") || path.startsWith("/__nathan/ui/") ||
-    /^\/approve\/oauth-client\/[A-Za-z0-9_-]{43}$/.test(path) ||
+    /^\/approve\/(?:oauth-client|provision)\/[A-Za-z0-9_-]{43}$/.test(path) ||
     /^\/api\/auth\/(?:callback|sso\/callback|sso\/saml2\/sp\/acs)\/[A-Za-z0-9_-]{1,128}$/.test(path);
 }
 

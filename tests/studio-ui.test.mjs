@@ -86,11 +86,14 @@ test("the Studio shell renders under renderPage: one island with SRI, nonce'd sc
   assert.deepEqual(sidebar, ["#/home", "#/people", "#/applications", "#/mcp", "#/sign-in", "#/activity", "#/settings"]);
   assert.deepEqual(ui.STUDIO_AREAS.map(a => a.label), ["Home", "People", "Applications", "MCP", "Sign-in", "Activity", "Settings"]);
   assert.equal(all.filter(t => t.attrs["aria-current"] === "page" && t.attrs.href === "#/home").length >= 1, true, "Home is the landing page");
+
   for (const heading of ["Needs attention", "Start here", "Your administrator setup"]) assert.ok(html.includes(heading), heading);
+
   for (const start of ui.START_HERE) {
     assert.ok(all.some(t => t.name === "a" && t.attrs.href === start.href), "start-here link " + start.href);
     assert.ok(ui.studioRoute(start.href), start.label + " goes to a real page");
   }
+
   assert.match(html, /<noscript>.*Turn on JavaScript to use Identity Studio\./);
   assert.match(html, /Nathan/);
   assert.match(html, /People &amp; identity/);
@@ -117,6 +120,7 @@ test("member surfaces use the public issuer when Studio is on a separate managem
     assert.equal(new URL(href, managementOrigin).origin, issuerOrigin);
     assert.ok(!hrefs.includes(path), "does not navigate to the management-only host");
   }
+
   assert.ok(hrefs.includes("#/people/directory"), "account administration opens in the Studio directory");
   assert.deepEqual(hrefs.filter(href => href.startsWith("/")), ["/security", "/sign-in"]);
   const html = await ui.studioPage("admin@example.com", issuerOrigin).text();
@@ -193,6 +197,7 @@ test("every hash Studio used before the seven areas still opens its page", () =>
     assert.deepEqual(ui.studioRoute(hash + "/"), expected, hash + " with a trailing slash");
     assert.deepEqual(ui.studioRoute(ui.canonicalHash(expected)), expected, hash + " has a canonical address that resolves to itself");
   }
+
   // Each area declares the aliases it took over, and every one of them is covered above.
   for (const area of ui.STUDIO_AREAS) for (const alias of area.legacy ?? [])
     assert.ok((LEGACY[area.id] ?? []).some(([hash]) => hash === "#/" + alias.hash), area.id + " alias #/" + alias.hash + " is tested");
@@ -202,10 +207,13 @@ test("routes resolve only to declared pages, and anything else changes nothing",
   assert.deepEqual(ui.studioRoute("#/"), route("home", "start"));
   assert.deepEqual(ui.studioRoute("#/home"), route("home", "start"));
   assert.equal(ui.canonicalHash(route("home", "start")), "#/home", "an area with one page is just #/area");
+
   for (const area of ui.STUDIO_AREAS) {
     assert.deepEqual(ui.studioRoute("#/" + area.id), route(area.id, area.pages[0].id), area.id + " opens its first page");
+
     for (const page of area.pages) assert.deepEqual(ui.studioRoute("#/" + area.id + "/" + page.id), route(area.id, page.id));
   }
+
   for (const hash of ["#/nope", "#adm-mode", "#/../../x", "#/people/directory/x/y/z", "#/settings/instance/some-id", "#/activity/audit/x",
     "#/People", "#/people//x", "#/people?x=1", "#/mcp/servers/nathan/Tools", "#/mcp/servers/nathan/../x"])
     assert.equal(ui.studioRoute(hash), null, hash);
@@ -237,6 +245,7 @@ test("record IDs are opaque: encoded once in a link and decoded once from it, in
   // An ID that contains an encoded slash stays what it was: one decode, never two.
   const tricky = "a%2Fb";
   assert.deepEqual(ui.studioRoute(ui.routeHref({ area: "people", page: "directory", id: tricky })), route("people", "directory", tricky));
+
   for (const hash of ["#/people/directory/%", "#/people/directory/%00x", "#/people/directory/..", "#/people/directory/%2e%2e", "#/people/%",
     "#/scim/secret", "#/people/a/b", "#/nope/id", "#/mcp/servers/" + "x".repeat(513)])
     assert.equal(ui.studioRoute(hash), null, hash);
@@ -248,6 +257,7 @@ test("record IDs are opaque: encoded once in a link and decoded once from it, in
 
 test("every page of every area can be reached by name from the command palette", () => {
   const items = ui.pageItems(ui.STUDIO_AREAS, { fleet: true, fleetChild: true });
+
   for (const area of ui.STUDIO_AREAS) for (const page of area.pages) {
     const item = items.find(i => i.href === ui.canonicalHash(route(area.id, page.id)) || i.href === "#/" + area.id + "/" + page.id);
     assert.ok(item, area.id + "/" + page.id + " is in the palette");
@@ -255,6 +265,7 @@ test("every page of every area can be reached by name from the command palette",
     assert.ok(ui.matchesQuery(item.words, page.label), "found by its own name: " + page.label);
     assert.ok(ui.studioRoute(item.href), item.href + " opens a page");
   }
+
   assert.equal(new Set(items.map(i => i.id)).size, items.length);
   // Old panel names still find their page.
   const find = query => items.filter(i => ui.matchesQuery(i.words, query)).map(i => i.href);
@@ -280,6 +291,7 @@ test("Home lists what needs attention from reads Studio already makes, and nothi
     providers: { providers: [{ id: "github", name: "GitHub", unavailable: null }] }, saml: { connections: [{ providerId: "okta", warnings: [] }] },
     samlIdp: { serviceProviders: [], warnings: ["No active signing key: generate one before enabling service providers."] } }), [],
   "an unused SAML IdP has nothing to warn about");
+
   const items = ui.attentionItems({
     bootstrap: { configured: true, state: "complete", ready: false },
     groups: { summary: { frozen: 2, attestationDue: 1, withoutOwner: 0, orphaned: 3 } },
@@ -288,11 +300,13 @@ test("Home lists what needs attention from reads Studio already makes, and nothi
     samlIdp: { serviceProviders: [{}], warnings: ["The active signing certificate expires in 12 days: generate the next key now."] },
     admissionNotice: "This installation now requires an invitation."
   });
+
   assert.deepEqual(items.map(i => i.key), ["setup", "admission", "groups-frozen", "groups-attestation", "groups-orphaned", "provider-github", "saml-acme-okta-0", "saml-idp-0"]);
   assert.equal(items.find(i => i.key === "groups-frozen").title, "2 groups are frozen");
   assert.equal(items.find(i => i.key === "groups-attestation").title, "1 group is due for attestation");
   assert.match(items.find(i => i.key === "provider-github").title, /GitHub sign-in is unavailable/);
   assert.doesNotMatch(JSON.stringify(items), /decrypt_failed/, "the internal reason code is not shown");
+
   for (const item of items) {
     assert.ok(item.title && item.detail && item.action, item.key);
     assert.ok(item.href.startsWith("/security") || ui.studioRoute(item.href), item.key + " links to a real page");
@@ -302,6 +316,7 @@ test("Home lists what needs attention from reads Studio already makes, and nothi
 test("administrators list the installer's first administrator, who has no revoke action, then every grant", () => {
   const rows = ui.adminRows({ owner: { id: "u1", email: "owner@example.com", state: "complete" },
     grants: [{ id: "u2", email: "a@example.com", enabled: true, grantedBy: "u1", createdAt: 1767225600 }, { id: "u3", email: "b@example.com", enabled: false }] });
+
   assert.deepEqual(rows.map(r => [r.id, r.owner, r.enabled, r.state]), [["u1", true, true, "complete"], ["u2", false, true, "Enabled"], ["u3", false, false, "Revoked"]]);
   assert.deepEqual(ui.adminRows({ owner: null, grants: [] }), []);
   const page = readFileSync("src/ui/pages/studio/areas/settings/Administrators.tsx", "utf8");
@@ -335,10 +350,12 @@ test("the SPA calls only the typed API v1 and never logs, stores or injects HTML
 test("no Studio page prints an API response as JSON; a result is a toast, labelled facts, or the one-time secret view", () => {
   for (const { file, text } of studioSources()) {
     if (file.replaceAll("\\", "/").endsWith("kit/base.tsx")) continue;
+
     // JSON Schemas and advertised protocol capabilities are JSON documents; they are the only JSON views left.
     for (const [, value] of text.matchAll(/<JsonView value=\{([^}]*(?:\{[^}]*\}[^}]*)*)\}/g))
       assert.match(value, /Schema|annotations|capabilities/, file + " prints " + value + " as JSON");
   }
+
   const base = readFileSync("src/ui/pages/studio/kit/base.tsx", "utf8");
   const view = /export function OutcomeView[\s\S]*?\n\}/.exec(base)[0];
   assert.doesNotMatch(view, /JsonView/, "a successful change is never printed as JSON");
@@ -373,6 +390,7 @@ test("client confirmations distinguish grant revocation from secret rotation", (
   const impact = { consents: 3, refreshTokens: 2, accessTokens: 1, people: 3, pendingHandoffs: 1,
     confirm: { redirects: "CONFIRM REDIRECTS c1", rotate: "CONFIRM ROTATE c1", delete: "CONFIRM DELETE c1" },
     note: "Issued JWTs stay usable until they expire." };
+
   for (const op of ["redirects", "delete"]) {
     const confirmation = ui.confirmations.clients.impact(op, "c1", impact);
     assert.equal(confirmation.phrase, impact.confirm[op]);
@@ -380,6 +398,7 @@ test("client confirmations distinguish grant revocation from secret rotation", (
     assert.match(confirmation.question, /3 consents, 2 refresh tokens and 1 stored access token/);
     assert.match(confirmation.question, /Issued JWTs stay usable/);
   }
+
   const rotation = ui.confirmations.clients.impact("rotate", "c1", impact);
   assert.equal(rotation.phrase, impact.confirm.rotate);
   assert.match(rotation.question, /Consents and tokens are kept/);

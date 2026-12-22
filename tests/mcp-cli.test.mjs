@@ -12,6 +12,7 @@ import { syncMcpTools, validateMcpManifest, parseMcpArguments, requiredWords } f
 
 const ORIGIN = "https://login.example.com";
 const R = "https://notes.example.com/mcp";
+
 const MANIFEST = {
   id: "notes", hostname: "notes.example.com",
   rbac: { permissions: { "notes:read": "Read notes" }, roles: {} },
@@ -29,27 +30,42 @@ const MANIFEST = {
 function fakeApi() {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
+
   for (const file of readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort()) db.exec(readFileSync("migrations/" + file, "utf8"));
   db.exec("INSERT INTO nathan_applications(id,hostname,enabled) VALUES ('notes','notes.example.com',1)");
+
   for (const key of ["notes:read", "notes:write", "notes:export"]) db.prepare("INSERT INTO nathan_rbac_permissions(app_id,key) VALUES ('notes',?)").run(key);
   db.prepare("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,?,?)").run(R, "notes", "test");
   db.prepare("INSERT INTO nathan_mcp_resources(identifier,app_id,name,created_by) VALUES (?,?,?,?)").run(R, "notes", "Notes", "test");
   const queries = [];
   const check = (sql, params) => assert.ok(sql.length <= 5000 && params.length <= 10, "within the D1 REST helper's limits");
+
   return {
     db, queries,
-    async queryDatabase(_id, sql, params = []) { check(sql, params); queries.push(sql); return db.prepare(sql).all(...params); },
+    async queryDatabase(_id, sql, params = []) {
+      check(sql, params); queries.push(sql);
+
+      return db.prepare(sql).all(...params);
+    },
     /** One transaction, as D1 runs a batch. */
     async batchDatabase(_id, statements) {
       db.exec("BEGIN");
+
       try {
-        const out = statements.map(s => { check(s.sql, s.params); queries.push(s.sql); return db.prepare(s.sql).all(...s.params); });
+        const out = statements.map(s => {
+          check(s.sql, s.params); queries.push(s.sql);
+
+          return db.prepare(s.sql).all(...s.params);
+        });
+
         db.exec("COMMIT");
+
         return out;
       } catch (error) { db.exec("ROLLBACK"); throw error; }
     }
   };
 }
+
 const run = (api, extra = {}) => syncMcpTools({ api, databaseId: "db", manifest: MANIFEST, issuerOrigin: ORIGIN, actor: "cli:acct", apply: false, ...extra });
 const catalog = api => api.db.prepare("SELECT name, title, effect, scopes, enabled, source, created_by FROM nathan_mcp_tools WHERE resource=? ORDER BY name").all(R).map(r => ({ ...r }));
 const audits = api => api.db.prepare("SELECT outcome, target FROM nathan_security_audit WHERE actor='cli:acct' AND action='mcp_tools_sync' ORDER BY rowid").all().map(r => ({ ...r }));
@@ -103,8 +119,10 @@ test("plan reports where the manifest and the catalog differ, and sync leaves St
   const relaxed = await run(api, { removeScopes: true, enable: true });
   assert.deepEqual(relaxed.servers[0].ops.map(o => [o.name, o.changes]), [["notes_list", ["scope-notes:write", "on"]]]);
   assert.deepEqual(requiredWords(relaxed.servers), ["RELAX"]);
+
   const pruning = await syncMcpTools({ api, databaseId: "db", issuerOrigin: ORIGIN, actor: "cli:acct", apply: false, prune: true,
     manifest: { ...MANIFEST, mcp: [{ identifier: R, tools: { notes_list: MANIFEST.mcp[0].tools.notes_list } }] } });
+
   assert.deepEqual(pruning.servers[0].ops.map(o => o.op + ":" + o.name), ["tool.delete:notes_export"], "only tools the import created and still owns");
   assert.deepEqual(requiredWords(pruning.servers), ["PRUNE"]);
   assert.deepEqual(requiredWords((await run(api)).servers), []);
@@ -126,6 +144,7 @@ test("a sync whose batch fails is audited attempted then failed, changes nothing
   const api = fakeApi();
   const batch = api.batchDatabase;
   api.batchDatabase = async () => { throw Error("Cloudflare D1 batch failed"); };
+
   await assert.rejects(run(api, { apply: true, confirm: async () => true }), /batch failed/);
   assert.deepEqual(audits(api), [{ outcome: "attempted", target: R }, { outcome: "failed", target: R }]);
   assert.deepEqual(catalog(api), []);
@@ -150,6 +169,7 @@ test("a manifest is refused when its server is not registered, belongs to anothe
   // A server without `tools` is left alone, and says so.
   const skipped = await syncMcpTools({ ...withServer({ identifier: R }), apply: false });
   assert.deepEqual([skipped.servers, skipped.skipped], [[], [R]]);
+
   for (const [bad, message] of [
     [null, /expected an object/], [{ mcp: [] }, /mcp must list/], [{ mcp: [{ identifier: R, tools: {} }], grants: [] }, /grants are never part of a manifest/],
     [{ mcp: [{ identifier: R, tools: {} }], surprise: 1 }, /unsupported field surprise/], [{ id: "Bad Id", mcp: [{ identifier: R }] }, /id must be/],
@@ -165,6 +185,7 @@ test("the command line: one manifest, the IdP config by flag, no unknown flags",
     { sub: "plan", manifest: "app.manifest.json", config: "nathan.config.json", prune: false, removeScopes: false, enable: false });
   assert.deepEqual(parseMcpArguments(["sync", "app.json", "--apply", "--prune", "--config", "idp.json", "--remove-scopes", "--enable"]),
     { sub: "sync", manifest: "app.json", config: "idp.json", prune: true, removeScopes: true, enable: true });
+
   for (const bad of [[], ["plan"], ["apply", "a.json"], ["plan", "a.json", "b.json"], ["sync", "a.json", "--force"], ["plan", "a.json", "--config"]])
     assert.equal(parseMcpArguments(bad), null, JSON.stringify(bad));
   const help = execFileSync(process.execPath, ["scripts/nathan.mjs", "mcp"], { encoding: "utf8" });

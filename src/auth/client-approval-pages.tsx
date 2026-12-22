@@ -103,6 +103,44 @@ export function approvalDetailsPage(v: ClientApprovalView, csrf: string, action:
   );
 }
 
+/** Migration 0066: a request to switch a server's registered-clients-only setting. */
+export type SettingApprovalView = {
+  identifier: string; appId: string; current: boolean; next: boolean;
+  selfRegisteredGrants: number; selfRegisteredPending: number; registeredClients: number;
+  requestedBy: string; requestedAt: number; expiresAt: number; approverEmail: string; requesterClientId: string | null;
+};
+
+export function approvalSettingPage(v: SettingApprovalView, csrf: string, action: string): Response {
+  const title = v.next ? "Allow only registered clients?" : "Allow self-registered clients again?";
+
+  return renderPage(
+    <AuthLayout title={title}>
+      {v.next
+        ? <Banner variant="error" icon={<NathanIcon name="warning" />}
+          description={"Approving permanently revokes " + v.selfRegisteredGrants + " connection(s) of self-registered clients to this server, " +
+            "with their refresh tokens, and " + v.selfRegisteredPending + " pending sign-in(s). Turning the setting off later does not bring them back: " +
+            "those people must connect again with a client an administrator registered."} />
+        : <Banner variant="alert" icon={<NathanIcon name="warning" />}
+          description="Approving lets any client that registers itself ask people to connect it to this server again. Connections revoked when the setting was switched on stay revoked." />}
+      <p className="nathan-text">MCP server <Code>{v.identifier}</Code></p>
+      <p className="nathan-text">Application <Code>{v.appId}</Code></p>
+      <p className="nathan-text">{"Registered clients only: " + (v.current ? "on" : "off") + " → " + (v.next ? "on" : "off")}</p>
+      <p className="nathan-muted">{v.registeredClients + " administrator-registered client(s) for this server are not affected."}</p>
+      <p className="nathan-muted">{"Requested by " + v.requestedBy + " at " + time(v.requestedAt) + ". This link expires at " + time(v.expiresAt) + "."}</p>
+      <p className="nathan-text">{"Asked through MCP client "}{v.requesterClientId ? <Code>{v.requesterClientId}</Code> : "(not recorded)"}</p>
+      <form className="nathan-form" method="post" action={action}>
+        <input type="hidden" name="csrf" value={csrf} />
+        <p className="nathan-muted">{"Signed in as " + v.approverEmail + ". Approving changes the setting now and is recorded in the security audit."}</p>
+        <div className="nathan-actions">
+          <Button type="submit" name="decision" value="approve" variant="primary" size="lg">{v.next ? "Approve and revoke" : "Approve"}</Button>
+          <Button type="submit" name="decision" value="deny" variant="secondary" size="lg">Deny</Button>
+        </div>
+      </form>
+    </AuthLayout>,
+    { title }
+  );
+}
+
 export function approvalOutcomePage(title: string, message: string, ok: boolean, status = 200): Response {
   return renderPage(
     <AuthLayout title={title}>

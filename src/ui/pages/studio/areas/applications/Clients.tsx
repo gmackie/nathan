@@ -9,6 +9,7 @@ import { AreaField, Code, CopyField, Panel, Prose, RefreshButton, ResourceList, 
 import { applicationHref, clientHref, displayName, enabledStatus, uriLines, type AppIdentity, type ClientPage, type ClientRow } from "./model.ts";
 
 const LINKS = { unlinked: "Unlinked", linked: "Linked", all: "All clients" } as const;
+
 type LinkFilter = keyof typeof LINKS;
 
 export function ClientIndex({ issuerOrigin }: { issuerOrigin: string }) {
@@ -24,8 +25,10 @@ export function ClientList({ app, issuerOrigin, onChange }: { app?: AppIdentity;
   const list = useLoad(() => apiGet<ClientPage>("/clients", { app: app?.id, link: app || link === "all" ? undefined : link, q: query, offset, limit: 25 }), [app?.id, link, query, offset]);
   const action = useAction();
   const changed = () => { void list.reload(); onChange?.(); };
+
   const setDisabled = (row: ClientRow) => action.run(() => apiPost("/clients/status", { clientId: row.id, disabled: !row.disabled }),
     { confirm: actions.status(row.id, !row.disabled), message: row.disabled ? "Client enabled" : "Client disabled", after: changed });
+
   return <Section title={app ? "Linked sign-in clients" : "Client registrations"}>
     {!app ? <SelectField label="Show clients" options={LINKS} value={link} onChange={filter => { setOffset(0); setLink(filter); }} /> : null}
     <ResourceList label="OIDC clients" rows={list.data?.clients} error={list.error} rowKey={row => row.id} rowHref={row => clientHref(row.id)}
@@ -50,6 +53,7 @@ export function ClientList({ app, issuerOrigin, onChange }: { app?: AppIdentity;
     {action.view}
     {creating ? <ClientWizard app={app} issuerOrigin={issuerOrigin} onClose={created => {
       setCreating(false);
+
       if (created) location.hash = clientHref(created);
     }} /> : null}
     {linking && app ? <ClientChooser title="Link existing client" unlinked close={() => setLinking(false)} choose={async row => {
@@ -69,11 +73,13 @@ export function ClientChooser({ title, unlinked, excluded, choose, close }: {
   const action = useAction();
   const list = useLoad(() => apiGet<ClientPage>("/clients", { q: query, link: unlinked ? "unlinked" : undefined, offset, limit: 20 }), [query, offset, unlinked]);
   const rows = list.data?.clients.filter(row => (!unlinked || row.linkable) && !excluded?.includes(row.id));
+
   const select = (row: ClientRow) => {
     if (pending) return;
     setPending(true);
     void action.run(() => choose(row), { message: "Client linked", after: close }).finally(() => setPending(false));
   };
+
   return <Dialog.Root open onOpenChange={open => { if (!open && !pending) close(); }}>
     <Dialog size="lg" className="nathan-studio-dialog">
       <Dialog.Title>{title}</Dialog.Title>
@@ -91,22 +97,27 @@ export function ClientChooser({ title, unlinked, excluded, choose, close }: {
 
 const ORDINARY = { external: "Web application", spa: "Single-page application", native: "Native application", worker: "Cloudflare Worker", gateway: "Nathan gateway" } as const;
 const ALL = { ...ORDINARY, mcp: "Nathan administrator MCP client (public)" } as const;
+
 type ClientKind = keyof typeof ALL;
+
+const isClientKind = (value: string): value is ClientKind => Object.hasOwn(ALL, value);
+
 interface CreatedClient { id: string; secret?: string; applicationNote?: string }
 
 export function ClientWizard({ app, issuerOrigin, onClose, initialKind = "external" }: {
   app?: AppIdentity; issuerOrigin: string; onClose: (id?: string) => void; initialKind?: Exclude<ClientKind, "mcp">;
 }) {
-  const f = useFields({ name: "", kind: initialKind as ClientKind, redirects: "" });
+  const f = useFields<{ name: string; kind: ClientKind; redirects: string }>({ name: "", kind: initialKind, redirects: "" });
   const [created, setCreated] = useState<string>();
   const { name, kind, redirects } = f.values;
   const publicClient = kind === "spa" || kind === "native" || kind === "mcp";
   const redirectUris = uriLines(redirects);
   const issuer = issuerOrigin + "/api/auth";
+
   return <Wizard open title="Register OAuth client" resultTitle="Client registered (disabled)" doneLabel="Open client"
     onClose={saved => onClose(saved ? created : undefined)} submitLabel="Register disabled client" steps={[
       { id: "kind", title: "Client type", valid: name.trim().length > 0 && name.trim().length <= 100, render: () => <>
-        <SelectField<string> label="Client type" options={app ? ORDINARY : ALL} value={kind} onChange={v => f.set("kind", v as ClientKind)} />
+        <SelectField<string> label="Client type" options={app ? ORDINARY : ALL} value={kind} onChange={v => { if (isClientKind(v)) f.set("kind", v); }} />
         <TextField label="Client name" placeholder={app ? displayName(app) : "My application"} {...f.text("name")} />
       </> },
       { id: "redirects", title: "Redirect URIs", valid: redirectUris.length >= 1 && redirectUris.length <= (kind === "gateway" ? 1 : 5),
@@ -120,12 +131,14 @@ export function ClientWizard({ app, issuerOrigin, onClose, initialKind = "extern
       </> }
     ]} onSubmit={async () => {
       const result = kind === "mcp"
-        ? await apiPost<{ clientId: string }>("/clients/admin-mcp", { name: name.trim(), redirectUris }).then(r => ({ id: r.clientId }))
+        ? await apiPost<{ clientId: string }>("/clients/admin-mcp", { name: name.trim(), redirectUris }).then((r): CreatedClient => ({ id: r.clientId }))
         : await apiPost<{ client_id: string; client_secret?: string; applicationNote?: string }>("/clients", { name: name.trim(),
-          kind: kind === "spa" ? "external" : kind, redirectUris, publicClient, startDisabled: true, ...(app ? { application: app.id } : {}) })
+          kind: kind === "spa" ? "external" : kind, redirectUris, publicClient, startDisabled: true, ...(app && { application: app.id }) })
           .then((r): CreatedClient => ({ id: r.client_id, secret: r.client_secret, applicationNote: r.applicationNote }));
+
       setCreated(result.id);
-      return result as CreatedClient;
+
+      return result;
     }} result={result => <>
       <CopyField label="Client ID" value={result.id} />
       {result.secret ? <CopyField label="Client secret (shown once)" value={result.secret} /> : null}

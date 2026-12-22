@@ -4,9 +4,11 @@ import { observeNathanRequest } from "../src/auth/dataflare.ts";
 
 test("Dataflare receives only coarse request telemetry and cannot change the auth response", async t => {
   const issuer = "https://id.gmac.io";
+
   const request = new Request(issuer + "/api/auth/callback/github?code=private-code", {
     headers: { Cookie: "session=private-session", Authorization: "Bearer private-token" }
   });
+
   const mock = t.mock.method(globalThis, "fetch", async () => { throw Error("Unavailable"); });
   const response = new Response("private-content", { status: 403 });
   let work;
@@ -36,13 +38,16 @@ test("both administrator MCP paths share a fixed telemetry label", async t => {
   const groups = [];
   t.mock.method(globalThis, "fetch", async (_, options) => {
     groups.push(JSON.parse(options.body).resourceSpans[0].scopeSpans[0].spans[0].name);
+
     return new Response(null, { status: 204 });
   });
   const env = { NATHAN_ISSUER: origin, NATHAN_DATAFLARE_PROJECT: "test", NATHAN_DATAFLARE_SERVER_KEY: "fixture" };
+
   for (const path of ["/mcp", "/admin/mcp", "/admin/mcp/other"]) {
     let sent;
     await observeNathanRequest(new Request(origin + path), env, { waitUntil(p) { sent = p; } }, async () => new Response());
     await sent;
   }
+
   assert.deepEqual(groups, ["admin-mcp", "admin-mcp", "other"]);
 });

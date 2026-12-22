@@ -1,3 +1,4 @@
+import { isText } from "../../src/shared/security.mjs";
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,6 +43,7 @@ export function configuration(env) {
     parentIssuer: env.NATHAN_FLEET_PARENT_ISSUER,
     accountId: env.CLOUDFLARE_ACCOUNT_ID
   });
+
   const cwd = env.NATHAN_FLEET_APP_DIR;
   const forgeServer = env.NATHAN_FLEET_FORGE_SERVER ?? "https://forgegraf.com";
   const forgeAppId = env.NATHAN_FLEET_FORGE_APP_ID;
@@ -58,10 +60,12 @@ export function configuration(env) {
       /^[^@\s,]+@[^@\s,]+$/.test(ownerEmail ?? ""),
     "operator_configuration_required"
   );
+
   const redirectUri = gmackoRedirectUri({
     appUrl: "https://" + plan.appHost,
     betterAuth: env.NATHAN_FLEET_BETTER_AUTH
   });
+
   return {
     plan,
     cwd,
@@ -82,6 +86,7 @@ export function applicationDestination({ cwd, plan, forgeServer, forgeAppId }, e
     const project = parse(await readFile(join(cwd, ".forgegraph.yaml"), "utf8"), { maxAliasCount: 0 });
     check(project?.app === plan.app && project.server === forgeServer, "forge_project_mismatch");
     const dir = await mkdtemp(join(tmpdir(), "nathan-forge-"));
+
     try {
       await writeFile(join(dir, ".forgegraph.yaml"), JSON.stringify({ app: plan.app, server: forgeServer }), {
         mode: 0o600, flag: "wx"
@@ -90,19 +95,25 @@ export function applicationDestination({ cwd, plan, forgeServer, forgeAppId }, e
       const app = JSON.parse(await command(["app", "show", plan.app, "--json"], { capture: true }));
       check(app.slug === plan.app && app.id === forgeAppId, "forge_project_mismatch");
       signal?.throwIfAborted();
+
       if (args) return await command(args, options);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   };
+
   const keys = ["NATHAN_ISSUER", "NATHAN_CLIENT_ID", "NATHAN_CLIENT_SECRET"];
+
   const inventory = async () => {
     const rows = JSON.parse(
       await verified(["secret", "list", "--stage", plan.stage, "--json"], { capture: true })
     );
-    check(Array.isArray(rows) && rows.every((row) => typeof row.key === "string"), "secret_inventory_unavailable");
+
+    check(Array.isArray(rows) && rows.every((row) => isText(row.key)), "secret_inventory_unavailable");
+
     return new Set(rows.map((row) => row.key));
   };
+
   return {
     id: [forgeServer, forgeAppId, plan.app, plan.stage, cwd],
     validate: () => verified(),
@@ -115,18 +126,21 @@ export function applicationDestination({ cwd, plan, forgeServer, forgeAppId }, e
     },
     present: async () => {
       const names = await inventory();
+
       return keys.every((key) => names.has(key));
     },
     async install(entries, data, save) {
       data.installed ??= [];
+
       for (const [key, value] of entries) {
         const names = await inventory();
         check(
           keys.every((k) => !names.has(k) || data.installed.includes(k)),
           "existing_app_secrets"
         );
+
         if (names.has(key)) continue;
-        check(typeof value === "string" && value.length && !/[\r\n]/.test(value), "invalid_credential");
+        check(isText(value) && value.length && !/[\r\n]/.test(value), "invalid_credential");
         signal?.throwIfAborted();
         await verified(["secret", "set", key, "--stage", plan.stage, "--stdin"], { input: value });
         data.installed.push(key);
@@ -155,23 +169,29 @@ export async function runFleet(
   const { plan, ownerEmail, redirectUri } = config;
   const { app, stage, issuer, parentIssuer, hostname, workerName, accountId, instanceName } = plan;
   api ??= new CloudflareClient(process.env.CLOUDFLARE_API_TOKEN, accountId);
+
   const step = (phase) => {
     signal.throwIfAborted();
     report(phase);
   };
+
   step("inventory");
   const destination = applicationDestination(config, execute, signal);
   await destination.validate();
   let manifest = await manifestFor(plan);
+
   const inspect = async () => {
     const snapshot = await readInventory(api, plan, manifest);
     const state = assessInventory(plan, snapshot);
     check(!state.conflicts.length, "inventory_conflict");
+
     return { ...state, settings: snapshot.workerSettings };
   };
+
   const state = await inspect();
   const parent = await locateParent(api, parentIssuer);
   await discovery(parentIssuer);
+
   const [parentOwner] = await api.queryDatabase(
     parent.databaseId,
     "SELECT u.id FROM nathan_bootstrap_status b JOIN user u ON u.id=b.admin_user_id " +
@@ -179,8 +199,10 @@ export async function runFleet(
       "AND u.emailVerified=1 AND u.role='admin' AND COALESCE(u.banned,0)=0",
     [ownerEmail]
   );
+
   check(parentOwner?.id, "parent_owner_mismatch");
   const appSpec = { issuer, app, stage, name: instanceName, redirectUri };
+
   if (action === "plan")
     return {
       phase: "planned",
@@ -195,7 +217,9 @@ export async function runFleet(
       t3: config.t3,
       scopes: ["nathan:read", "nathan:admin"]
     };
+
   if (action !== "verify") check(config.writes, "operator_writes_disabled");
+
   if (!state.attached) {
     check(config.provision && action === "prepare", "provisioning_required");
     await destination.preflight({});
@@ -209,10 +233,12 @@ export async function runFleet(
       confirm: async () => true,
       run: (...args) => {
         signal.throwIfAborted();
+
         return execute(...args);
       }
     }));
   }
+
   const owned = async () => {
     const child = await inspect();
     check(
@@ -225,23 +251,29 @@ export async function runFleet(
     );
     await checkChildHost(api, hostname, { workerName });
   };
+
   await owned();
   await verify(plan);
   await discovery(issuer);
   const db = (sql, params = []) => api.queryDatabase(manifest.databaseId, sql, params);
   const seed = "cli:" + accountId;
+
   const [owner] = await db(
     "SELECT state,admin_user_id FROM nathan_bootstrap_status WHERE id='primary' AND admin_email=? AND cloudflare_user_id=?",
     [ownerEmail, seed]
   );
+
   check(owner, "owner_reservation_mismatch");
+
   if (action === "verify") {
     check(owner.state === "complete" && owner.admin_user_id, "owner_incomplete");
     const id = await deliveredClient(appSpec, owner.admin_user_id, destination);
     check(await destination.present(), "delivery_unverified");
     const exchanged = await recentExchange(db, id, owner.admin_user_id, redirectUri);
+
     return { phase: exchanged ? "owner_code_exchanged" : "awaiting_owner_app_sign_in", appSessionVerified: false };
   }
+
   if (owner.state !== "complete") {
     check(action === "prepare", "prepare_before_activation");
     check(
@@ -250,6 +282,7 @@ export async function runFleet(
     );
     await destination.preflight({});
   }
+
   const upstream = {
     id: [accountId, workerName, manifest.databaseId],
     present: async () => (await api.workerSecretNames(workerName)).includes(UPSTREAM_SECRET),
@@ -259,11 +292,13 @@ export async function runFleet(
     async install(entries) {
       await owned();
       check(!(await this.present()), "existing_upstream");
+
       const bundle = upstreamBundle(manifest, {
         clientId: entries[1][1],
         clientSecret: entries[2][1],
         sameOwner: true
       });
+
       signal.throwIfAborted();
       await api.request("/accounts/" + accountId + "/workers/scripts/" + workerName + "/secrets", {
         method: "PUT",
@@ -271,13 +306,16 @@ export async function runFleet(
       });
     }
   };
+
   if (action === "prepare") {
     if (!(await upstream.present()) || owner.state !== "complete") {
       step("parent_consent");
       const admin = await login(parentIssuer, { signal });
+
       try {
         check(admin.subject === parentOwner.id, "wrong_parent_owner");
         step("parent_registration");
+
         const registration = await connect(
           admin,
           {
@@ -290,19 +328,23 @@ export async function runFleet(
           upstream,
           { signal }
         );
+
         step("parent_approval");
         await registration.activate({ retry });
       } finally {
         await admin.close();
       }
     }
+
     step("registry");
     await owned();
     signal.throwIfAborted();
     await registerChild(api, manifest);
   }
+
   check(await upstream.present(), "upstream_required");
   let armed;
+
   const arm =
     owner.state === "complete"
       ? undefined
@@ -313,7 +355,9 @@ export async function runFleet(
             armOwnerStart({ digest, issuer, parentIssuer, subject: parentOwner.id, ownerEmail, seed }));
           armed = digest;
         };
+
   let admin;
+
   try {
     step("child_consent");
     admin = await login(issuer, { signal, arm });
@@ -329,12 +373,15 @@ export async function runFleet(
     await owned();
     step("app_registration");
     const registration = await connect(admin, appSpec, destination, { signal, resumeOnly: action === "activate" });
+
     if (action === "prepare" && !(await registration.status()).enabled) return { phase: "awaiting_app_deployment" };
     step("app_approval");
     await registration.activate({ retry });
     let t3;
+
     if (config.t3) {
       step("t3_approval");
+
       const desktop = await connect(
         admin,
         {
@@ -348,15 +395,19 @@ export async function runFleet(
         null,
         { signal }
       );
+
       await desktop.activate({ retry });
       t3 = { url: plan.origin + "/admin/mcp", oauth: { clientId: desktop.clientId } };
     }
+
     step("verification");
     await verify(plan);
     check((await registration.status()).enabled, "activation_unverified");
+
     return { phase: "clients_enabled", issuer, t3, appSignInVerified: false };
   } finally {
     await admin?.close().catch(() => {});
+
     if (armed) {
       await api.batchDatabase(manifest.databaseId, cancelOwnerStart(armed, issuer, seed));
     }
@@ -411,5 +462,6 @@ export async function recentExchange(db, id, owner, redirect) {
     AND unixepoch(a.expiresAt,'auto')>unixepoch() AND unixepoch(s.expiresAt,'auto')>unixepoch() LIMIT 1`,
     [id, owner, redirect]
   );
+
   return rows.length === 1;
 }

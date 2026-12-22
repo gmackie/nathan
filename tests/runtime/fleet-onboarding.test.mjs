@@ -17,6 +17,7 @@ import { passkeyRegister, passkeySignIn, softwarePasskey } from "./passkey-authe
 const host = "id.app.example.test",
   origin = "https://" + host,
   issuer = origin + "/api/auth";
+
 const parent = "https://id.example.test/api/auth";
 const secret = randomKey() + randomKey();
 
@@ -25,6 +26,7 @@ const cookieJar = (response) =>
     .filter(([, item]) => item.value)
     .map(([name, item]) => name + "=" + item.value)
     .join("; ");
+
 const target = async (response, base) => new URL(response.headers.get("Location") ?? (await response.json()).url, base);
 
 async function approveAt(worker, base, key, userId, entry, redirect) {
@@ -33,6 +35,7 @@ async function approveAt(worker, base, key, userId, entry, redirect) {
   const html = await (await worker.dispatchFetch(approval, { headers: { Cookie: cookie } })).text();
   const csrf = /name="csrf" value="([^"]+)"/.exec(html)?.[1];
   assert.ok(csrf && html.includes(redirect));
+
   const approved = await worker.dispatchFetch(approval, {
     method: "POST",
     headers: {
@@ -43,7 +46,9 @@ async function approveAt(worker, base, key, userId, entry, redirect) {
     },
     body: new URLSearchParams({ decision: "approve", csrf }).toString()
   });
+
   assert.equal(approved.status, 200);
+
   return cookie;
 }
 
@@ -59,14 +64,18 @@ async function parentFixture(t, keyDir) {
     .prepare("UPDATE passkey SET publicKey=?,credentialID=? WHERE userId='parent-sub'")
     .bind(key.publicKey, key.credentialId)
     .run();
+
   const route = (url, init = {}) => {
     assert.equal(new URL(url).origin, base);
+
     return worker.dispatchFetch(url.toString(), { ...init, redirect: "manual" });
   };
+
   const consent = async (url) => {
     const page = await target(await route(url, { headers: { Cookie: cookie } }), base);
     assert.equal(page.pathname, "/consent");
     await (await route(page, { headers: { Cookie: cookie } })).text();
+
     const accepted = await studioPost(
       { fetch: route },
       base,
@@ -74,9 +83,12 @@ async function parentFixture(t, keyDir) {
       { accept: true, oauth_query: page.search.slice(1) },
       cookie
     );
+
     assert.equal(accepted.status, 200);
+
     return new URL((await accepted.json()).url);
   };
+
   const admin = await authorize(parent, {
     fetchImpl: route,
     open: async (entry) => {
@@ -86,8 +98,10 @@ async function parentFixture(t, keyDir) {
       assert.equal((await fetch(callback)).status, 200);
     }
   });
+
   let bundle;
   const redirectUri = issuer + "/callback/nathan";
+
   try {
     const registration = await prepareClient(
       admin,
@@ -104,6 +118,7 @@ async function parentFixture(t, keyDir) {
       },
       { fetchImpl: route, keyDir }
     );
+
     await registration.activate({
       open: async (entry) => {
         cookie = await approveAt(worker, base, key, "parent-sub", entry, redirectUri);
@@ -112,14 +127,17 @@ async function parentFixture(t, keyDir) {
   } finally {
     await admin.close();
   }
+
   const outboundService = async (request) => {
     const result = await route(request.url, {
       method: request.method,
       headers: Object.fromEntries(request.headers),
       body: request.method === "GET" ? undefined : await request.arrayBuffer()
     });
+
     return new Response(await result.arrayBuffer(), { status: result.status, headers: result.headers });
   };
+
   return { bundle, consent, outboundService };
 }
 
@@ -130,17 +148,22 @@ async function verifyApp(config, route, cookie, owner) {
   const previous = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
+
     if (request.method === "POST") assert.ok(request.headers.get("Authorization")?.startsWith("Basic "));
+
     const response = await route(request.url, {
       method: request.method,
       headers: Object.fromEntries(request.headers),
       body: request.method === "GET" ? undefined : await request.arrayBuffer()
     });
+
     return new Response(await response.arrayBuffer(), { status: response.status, headers: response.headers });
   };
+
   try {
     const kit = gmackoSignIn(config);
     const storage = { user: [], account: [], session: [], verification: [] };
+
     const auth = betterAuth(
       withGmacko(
         {
@@ -153,6 +176,7 @@ async function verifyApp(config, route, cookie, owner) {
         kit
       )
     );
+
     const start = await auth.handler(
       new Request(app + "/api/auth/sign-in/social", {
         method: "POST",
@@ -160,12 +184,14 @@ async function verifyApp(config, route, cookie, owner) {
         body: JSON.stringify({ provider: "nathan", callbackURL: "/done" })
       })
     );
+
     assert.equal(start.status, 200);
     const request = new URL((await start.json()).url);
     assert.equal(request.searchParams.get("code_challenge_method"), "S256");
     assert.ok(request.searchParams.get("nonce"));
     const consent = await target(await route(request, { headers: { Cookie: cookie } }), origin);
     assert.equal(consent.pathname, "/consent");
+
     const accepted = await studioPost(
       { fetch: route },
       origin,
@@ -173,6 +199,7 @@ async function verifyApp(config, route, cookie, owner) {
       { accept: true, oauth_query: consent.search.slice(1) },
       cookie
     );
+
     const callback = new URL((await accepted.json()).url);
     assert.equal(callback.origin + callback.pathname, app + "/api/auth/callback/nathan");
     const result = await auth.handler(new Request(callback, { headers: { Cookie: cookieJar(start) } }));
@@ -190,6 +217,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
   const keyDir = await mkdtemp(join(tmpdir(), "nathan-fleet-"));
   t.after(() => rm(keyDir, { recursive: true, force: true }));
   const upstream = await parentFixture(t, keyDir);
+
   const mf = await authWorker(
     host,
     {
@@ -202,37 +230,49 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
     },
     { outboundService: upstream.outboundService }
   );
+
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
+
   const run = (sql, ...values) =>
     db
       .prepare(sql)
       .bind(...values)
       .run();
+
   await run(
     "INSERT INTO nathan_bootstrap_status(id,cloudflare_user_id,admin_email,state) VALUES ('primary','cli:test','admin@example.test','pending')"
   );
   const key = softwarePasskey();
+
   let cookie = "",
     owner,
     signedIn;
+
   const route = (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : input);
     assert.equal(url.origin, origin);
+
     return mf.dispatchFetch(url.href, { ...init, redirect: "manual" });
   };
+
   const post = (path, body, session = cookie) => studioPost({ fetch: route }, origin, path, body, session);
   let armed;
   const batch = (statements) => db.batch(statements.map(({ sql, params }) => db.prepare(sql).bind(...params)));
+
   const arm = (digest) => {
     armed = digest;
+
     return batch(armOwnerStart({ digest, issuer, parentIssuer: parent, subject: "parent-sub",
       ownerEmail: "admin@example.test", seed: "cli:test" }));
   };
+
   const cancel = (digest) => batch(cancelOwnerStart(digest, issuer, "cli:test"));
+
   const outcomes = async () => (await db.prepare(
     "SELECT outcome FROM nathan_security_audit WHERE action IN ('fleet_owner_start','fleet_owner_claim') AND actor='cli:test' ORDER BY rowid"
   ).all()).results.map(row => row.outcome);
+
   const old = "a".repeat(64), replacement = "b".repeat(64);
   await arm(old);
   await arm(replacement);
@@ -241,13 +281,16 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
   await cancel(replacement);
   await cancel(replacement);
   assert.deepEqual(await outcomes(), ["armed", "superseded", "armed", "disarmed"]);
+
   const open = async (url) => {
     const hop = await fetch(url, { redirect: "manual" });
     let authorization = hop.headers.get("Location");
+
     if (hop.status === 200) {
       const form = await hop.text();
       const proof = /name="proof" value="([^"]+)"/.exec(form)[1];
       const query = /name="query" value="([^"]+)"/.exec(form)[1].replaceAll("&amp;", "&");
+
       const start = (value) =>
         route(origin + "/security/fleet/start", {
           method: "POST",
@@ -257,6 +300,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
           },
           body: new URLSearchParams({ proof: value, query }).toString()
         });
+
       assert.equal((await start(randomKey())).status, 403);
       const started = await start(proof);
       assert.equal(started.status, 303);
@@ -264,16 +308,20 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       assert.ok(!authorization.includes(proof));
       cookie += "; __Host-nathan-fleet-start=" + cookiesOf(started)["__Host-nathan-fleet-start"].value;
     }
+
     const response = await route(authorization, { headers: { Cookie: cookie } });
     let consent = await target(response, origin);
+
     if (hop.status === 200) {
       assert.equal(consent.pathname, "/sign-in");
+
       const social = await post("/api/auth/sign-in/social", {
         provider: "nathan",
         callbackURL: "/",
         errorCallbackURL: "/sign-in",
         oauth_query: consent.search.slice(1)
       });
+
       assert.equal(social.status, 200);
       const back = await upstream.consent((await social.json()).url);
       assert.equal(back.origin + back.pathname, issuer + "/callback/nathan");
@@ -284,10 +332,12 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       owner = (await db.prepare("SELECT id FROM user WHERE email='admin@example.test'").first()).id;
       assert.equal((await passkeyRegister(mf, origin, key, cookie)).options.status, 403);
     }
+
     assert.equal(consent.pathname, "/consent");
     const page = async () => (await route(consent, { headers: { Cookie: cookie } })).text();
     const query = consent.search.slice(1);
     const decision = () => post("/api/auth/oauth2/consent", { accept: true, oauth_query: query });
+
     if (hop.status === 200) {
       assert.ok((await page()).includes('data-owner-action="claim"'));
       assert.equal((await decision()).status, 403);
@@ -324,6 +374,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       assert.ok((await page()).includes("data-passkey-step-up"));
       cookie = (await passkeySignIn(mf, origin, key, owner)).cookie;
     }
+
     const html = await page();
     assert.ok(!html.includes("data-owner-action") && html.includes('data-consent="allow"'));
     const accepted = await decision();
@@ -332,9 +383,11 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
     assert.equal(callback.origin, new URL(url).origin);
     assert.equal((await fetch(callback)).status, 200);
   };
+
   let installed,
     attempts = 0,
     deliveries = 0;
+
   const destination = {
     id: "app-fixture",
     present: async () => installed,
@@ -346,6 +399,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       deliveries++;
     }
   };
+
   const spec = {
     issuer,
     app: "example",
@@ -353,15 +407,20 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
     name: "Example",
     redirectUri: "https://app.example.test/api/auth/callback/nathan"
   };
+
   const options = { keyDir, fetchImpl: route };
+
   const approve = async (entry) => {
     cookie = await approveAt(mf, origin, key, owner, entry, spec.redirectUri);
   };
+
   for (const prepare of [arm, undefined]) {
     const admin = await authorize(issuer, { fetchImpl: route, arm: prepare, open });
+
     try {
       assert.ok(admin.tools.includes("nathan_client_register"));
       assert.equal((await admin.call("nathan_status")).resource, origin + "/admin/mcp");
+
       if (prepare) {
         // Lose the registration response. Only the same recipient may resume pickup.
         const disconnected = {
@@ -371,6 +430,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
             throw Error("reply lost");
           }
         };
+
         await assert.rejects(prepareClient(disconnected, spec, destination, options), /reply lost/);
         assert.equal((await db.prepare("SELECT count(*) n FROM nathan_mcp_secret_handoffs").first()).n, 1);
         // The app loses a delivery attempt after picking up the envelope.
@@ -385,6 +445,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
         assert.equal((await again.status()).enabled, true);
         assert.equal(deliveries, 1);
         await verifyApp(installed, route, cookie, owner);
+
         const lookup = async (sql, params) =>
           (
             await db
@@ -392,6 +453,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
               .bind(...params)
               .all()
           ).results;
+
         assert.ok(await recentExchange(lookup, installed.clientId, owner, spec.redirectUri));
         assert.ok(!(await recentExchange(lookup, installed.clientId, "another-account", spec.redirectUri)));
         assert.equal((await db.prepare("SELECT COUNT(*) n FROM nathan_mcp_client_registrations").first()).n, 1);
@@ -404,6 +466,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
           t3: true,
           redirectUri: "http://127.0.0.1:3773/oauth/mcp-client/callback"
         };
+
         const publicClient = await prepareClient(admin, desktop, null, options);
         await publicClient.activate({
           pollMs: 1,
@@ -412,6 +475,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
           }
         });
         assert.ok((await publicClient.status()).enabled);
+
         if (process.env.T3_SERVER_DIR) {
           const { t3Grant } = await import("./fixtures/t3.mjs");
           await t3Grant({
@@ -423,19 +487,24 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
             consent: async (url) => {
               const follow = async (request) => target(await route(request, { headers: { Cookie: cookie } }), origin);
               let page = await follow(url);
+
               if (page.pathname === "/api/auth/oauth2/authorize") {
                 assert.equal(page.searchParams.get("prompt"), "consent");
                 page = await follow(page);
               }
+
               assert.equal(page.pathname, "/consent");
               assert.ok(page.searchParams.get("client_id") === publicClient.clientId);
               await (await route(page, { headers: { Cookie: cookie } })).text();
+
               const result = await post("/api/auth/oauth2/consent", {
                 accept: true,
                 oauth_query: page.search.slice(1)
               });
+
               const back = new URL((await result.json()).url);
               assert.ok(back.origin + back.pathname === desktop.redirectUri);
+
               return back;
             }
           });
@@ -445,6 +514,7 @@ test("the operator starts a fresh owner on hosted consent, then the SDK reconnec
       await admin.close();
     }
   }
+
   assert.equal((await db.prepare("SELECT COUNT(*) n FROM passkey").first()).n, 1);
   assert.equal(
     (

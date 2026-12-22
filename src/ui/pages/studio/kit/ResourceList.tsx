@@ -25,6 +25,7 @@
  * and with `onRowClick` a button, so the row is reachable by keyboard; a mouse click anywhere on
  * the row does the same. Cell values are rendered as text unless a column has `render`.
  */
+import { isBoolean } from "../../../../shared/security.mjs";
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Pagination } from "@cloudflare/kumo/components/pagination";
@@ -82,16 +83,27 @@ export interface ResourceListProps<T> {
   empty: { title: string; description?: string; action?: ReactNode; icon?: ReactNode };
 }
 
-const text = (value: unknown): ReactNode => {
+function columnValue<T extends object>(row: T, key: string) {
+  const hasKey = (name: string): name is keyof T & string => Object.hasOwn(row, name);
+
+  return hasKey(key) ? row[key] : undefined;
+}
+
+function text<T extends object>(row: T, key: string): ReactNode {
+  const value = columnValue(row, key);
+
   if (value === null || value === undefined || value === "") return <span className="nathan-studio-muted">—</span>;
-  if (typeof value === "boolean") return value ? "Yes" : "No";
+
+  if (isBoolean(value)) return value ? "Yes" : "No";
+
   if (Array.isArray(value)) return value.join(", ");
+
   return String(value);
-};
+}
 
 const INTERACTIVE = "a,button,input,select,textarea,label,[role=menuitem],[role=menu]";
 
-export function ResourceList<T>(props: ResourceListProps<T>) {
+export function ResourceList<T extends object>(props: ResourceListProps<T>) {
   const { label, columns, rows, rowKey, error, filter, onQueryChange, pageSize = 25, paging, rowHref, onRowClick, rowMenu, actions, empty } = props;
   const serverSearch = Boolean(onQueryChange);
   const [typed, setTyped] = useState(props.query ?? "");
@@ -100,38 +112,57 @@ export function ResourceList<T>(props: ResourceListProps<T>) {
   notify.current = onQueryChange;
   const first = useRef(true);
   useEffect(() => {
-    if (first.current) { first.current = false; return; }
-    if (!serverSearch) { setPage(0); return; }
+    if (first.current) {
+      first.current = false;
+
+      return;
+    }
+
+    if (!serverSearch) {
+      setPage(0);
+
+      return;
+    }
+
     const timer = setTimeout(() => notify.current?.(typed.trim()), 250);
+
     return () => clearTimeout(timer);
   }, [typed, serverSearch]);
 
   const needle = typed.trim().toLowerCase();
+
   const matching = useMemo(
     () => !rows ? undefined : serverSearch || !filter || !needle ? rows : rows.filter(row => filter(row, needle)),
     [rows, serverSearch, filter, needle]);
+
   const pages = matching && !paging ? Math.max(1, Math.ceil(matching.length / pageSize)) : 1;
   const current = Math.min(page, pages - 1);
   const shown = !matching ? undefined : paging ? matching : matching.slice(current * pageSize, (current + 1) * pageSize);
   const searchable = serverSearch || Boolean(filter);
   const searching = serverSearch ? Boolean(props.query) || Boolean(needle) : Boolean(needle);
   const hasMenu = Boolean(rowMenu);
-  const nameOf = (row: T): string => props.rowLabel?.(row) ?? String((row as Record<string, unknown>)[columns[0]?.key] ?? rowKey(row));
+  const nameOf = (row: T): string => props.rowLabel?.(row) ?? String(columnValue(row, columns[0]?.key) ?? rowKey(row));
 
   const open = (row: T, event: MouseEvent) => {
-    if ((event.target as Element).closest(INTERACTIVE)) return;
+    if (event.target instanceof Element && event.target.closest(INTERACTIVE)) return;
     const href = rowHref?.(row);
+
     if (href?.startsWith("#")) location.hash = href;
     else if (href) location.assign(href);
     else onRowClick?.(row);
   };
+
   const clickable = Boolean(rowHref || onRowClick);
 
   return (
     <div className="nathan-stack nathan-studio-resources">
       {searchable || actions ? (
         <div className="nathan-studio-resources-bar">
-          {searchable ? <form role="search" className="nathan-studio-resources-search" onSubmit={e => { e.preventDefault(); if (serverSearch) onQueryChange?.(typed.trim()); }}>
+          {searchable ? <form role="search" className="nathan-studio-resources-search" onSubmit={e => {
+            e.preventDefault();
+
+            if (serverSearch) onQueryChange?.(typed.trim());
+          }}>
             <Input type="search" label={props.searchLabel ?? "Search " + label.toLowerCase()} placeholder={props.searchPlaceholder}
               value={typed} maxLength={200} autoComplete="off" spellCheck={false} onChange={e => setTyped(e.target.value)} />
           </form> : null}
@@ -155,10 +186,12 @@ export function ResourceList<T>(props: ResourceListProps<T>) {
                 <Table.Body>
                   {shown.map(row => {
                     const href = rowHref?.(row);
+
                     return (
                       <Table.Row key={rowKey(row)} className={clickable ? "nathan-studio-resources-row" : undefined} onClick={clickable ? e => open(row, e) : undefined}>
                         {columns.map((c, i) => {
-                          const content = c.render ? c.render(row) : text((row as Record<string, unknown>)[c.key]);
+                          const content = c.render ? c.render(row) : text(row, c.key);
+
                           return <Table.Cell key={c.key}>{i !== 0 ? content
                             : href ? <a className="nathan-studio-resources-name" href={href}>{content}</a>
                               : onRowClick ? <button type="button" className="nathan-workspace-record-link" onClick={() => onRowClick(row)}>{content}</button>

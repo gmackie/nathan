@@ -120,3 +120,63 @@ test("the Kanbanger manifest registers the profile and scopes the workspace role
   assert.deepEqual(sync(db, template.rbac), []);
   assert.throws(() => validateManifest({ ...template.rbac, claim: { ...template.rbac.claim, adminRole: "owner" } }), /Invalid RBAC manifest/);
 });
+
+test("a Kanbanger claim refuses account invitations unless workspace creation is limited to administrators", async () => {
+  const { claimProfileUpsert } = await import("../src/shared/app-claim.mjs");
+  const template = JSON.parse(readFileSync(new URL("../templates/apps/kanbanger.json", import.meta.url), "utf8")).rbac;
+  const manifest = claim => ({ ...template, claim: { ...template.claim, ...claim } });
+
+  assert.throws(() => validateManifest(manifest({ tenantCreation: "any_user", accountInvitations: true })), /tenantCreation "admins"/);
+  assert.equal(validateManifest(manifest({ accountInvitations: true, tenantCreation: undefined })).claim.tenantCreation, "admins",
+    "a missing tenantCreation defaults to admins, which allows account invitations");
+  assert.equal(validateManifest(manifest({ tenantCreation: "admins", accountInvitations: true })).claim.accountInvitations, true);
+  assert.equal(validateManifest(manifest({ tenantCreation: "any_user", accountInvitations: false })).claim.tenantCreation, "any_user");
+  assert.throws(() => claimProfileUpsert("kanbanger", "any_user", true, "cli:test"), /tenantCreation "admins"/, "the shared statement builder refuses too (CLI, sync, Studio)");
+  assert.ok(claimProfileUpsert("kanbanger", "admins", true, "cli:test").at(-1).sql.startsWith("INSERT INTO nathan_app_claim_profiles"));
+});
+
+test("repairing a legacy profile cannot revive old or detached admissions or revoke independent ones", async t => {
+  const { claimInvitation, openInvitation } = await import("../src/auth/admission-policy.mjs");
+  const db = database();
+  t.after(() => db.close());
+  const { rbac } = JSON.parse(readFileSync("templates/apps/kanbanger.json", "utf8"));
+  sync(db, rbac);
+  db.exec(`
+    UPDATE nathan_app_claim_profiles SET tenant_creation='any_user',account_invitations=1 WHERE app_id='billing';
+    INSERT INTO nathan_applications(id,hostname,enabled) VALUES ('other','other.example.test',1);
+    INSERT INTO nathan_app_claim_profiles SELECT 'other',claim_name,tenants_field,admin_role,tenant_role_order,'admins',1
+      FROM nathan_app_claim_profiles WHERE app_id='billing';
+    INSERT INTO nathan_rbac_roles(app_id,key,description,scope) VALUES ('other','member','Member','tenant');
+    INSERT INTO nathan_app_tenants(app_id,key,name,created_by) VALUES ('billing','acme','Acme','test'),('other','acme','Acme','test');
+  `);
+  const insert = db.prepare("INSERT INTO nathan_invitations(id,email,created_by,expires_at,tenant_managed) VALUES (?,?,'test',unixepoch()+600,?)");
+
+  const link = db.prepare("INSERT INTO nathan_app_tenant_invitations(app_id,tenant_key,email,role_key,expires_at,admission_id,created_by) " +
+    "VALUES (?,'acme',?,'member',unixepoch()+600,?,'test')");
+
+  const email = id => id + "@example.test";
+
+  for (const id of ["legacy", "detached", "shared", "direct"]) {
+    insert.run(id, email(id), Number(id !== "direct"));
+    link.run("billing", email(id), ["legacy", "shared"].includes(id) ? id : null);
+  }
+
+  link.run("other", email("shared"), "shared");
+  const d1 = { prepare: sql => ({ bind: (...args) => ({ first: () => db.prepare(sql).get(...args) ?? null }) }) };
+  assert.equal(await openInvitation(d1, email("legacy")), null);
+  const repair = { ...rbac, claim: { ...rbac.claim, tenantCreation: "admins", accountInvitations: true } };
+  sync(db, repair);
+  assert.equal(await openInvitation(d1, email("legacy")), null);
+  assert.equal(await claimInvitation(d1, email("legacy"), "password"), null);
+  assert.deepEqual(db.prepare("SELECT id FROM nathan_invitations WHERE revoked_at IS NOT NULL ORDER BY id").all().map(r => r.id),
+    ["detached", "legacy"]);
+  const audit = db.prepare("SELECT actor,target FROM nathan_security_audit WHERE action='tenant_admission_revoked'").all();
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].actor, "cli:test");
+  assert.match(audit[0].target, /^billing admissions=2 /);
+  assert.equal((await openInvitation(d1, email("direct"))).id, "direct");
+  assert.equal((await openInvitation(d1, email("shared"))).id, "shared");
+  db.exec("DELETE FROM nathan_app_tenant_invitations WHERE app_id='other'");
+  assert.equal(await openInvitation(d1, email("shared")), null, "the repaired profile cannot inherit another app's admission");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM nathan_app_tenant_invitations WHERE app_id='billing'").get().n, 4);
+});

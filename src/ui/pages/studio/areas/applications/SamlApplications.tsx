@@ -1,3 +1,4 @@
+import type { JsonObject } from "../../../../../shared/json";
 import { useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -12,18 +13,23 @@ import { applicationHref, displayName, enabledStatus, uriLines, type AppIdentity
 
 const BITS = { "2048": "RSA 2048", "3072": "RSA 3072", "4096": "RSA 4096" } as const;
 const NAMEID = { persistent: "Persistent app-specific identifier", email: "Verified email address" } as const;
+
 interface SigningKey { id: string; status: string; sha256: string; bits: number; notAfter: string; activatableAt?: number }
+
 interface SamlProvider {
   id: string; name: string; appId: string; entityId: string; acsUrls: string[]; acsIndexes: number[];
   nameIdFormat: keyof typeof NAMEID; attributes: { name: string; source: string }[];
   certificates: { sha256: string; notAfter: string }[]; requirePasskey: boolean; wantRequestsSigned: boolean; signResponse: boolean;
   allowIdpInitiated: boolean; defaultRelayState: string | null; enabled: boolean;
 }
+
 interface IdpOverview { idp: { entityId: string; ssoUrl: string; metadataUrl: string }; keys: SigningKey[]; serviceProviders: SamlProvider[]; warnings: string[] }
+
 interface ImportedMetadata {
   entityId: string; acsUrls: string[]; acsIndexes: number[]; nameIdFormat: keyof typeof NAMEID;
   wantRequestsSigned: boolean; certificates: string[]; warnings: string[];
 }
+
 const href = (id?: string, tab?: string) => routeHref({ area: "applications", page: "saml", id, tab });
 const load = () => apiGet<IdpOverview>("/saml-idp");
 
@@ -37,6 +43,7 @@ export function SamlApplications({ app }: { app?: AppIdentity }) {
   const action = useAction();
   const after = () => { void state.reload(); };
   const providers = state.data?.serviceProviders.filter(sp => !app || sp.appId === app.id);
+
   return <>
     <Section title="Service providers">
       <ResourceList label="SAML service providers" rows={providers} error={state.error} rowKey={row => row.id}
@@ -63,8 +70,10 @@ export function SamlRecord({ id, tab }: { id: string; tab: string | null }) {
   const sp = state.data?.serviceProviders.find(row => row.id === id);
   const action = useAction();
   const after = () => { void state.reload(); };
+
   const toggle = () => sp && action.run(confirm => apiPost("/saml-idp", { op: "sp.status", id, enabled: !sp.enabled, confirm }),
     { confirm: confirmations.status(id, !sp.enabled), message: sp.enabled ? "Service provider disabled" : "Service provider enabled", after });
+
   return <RecordPage route={{ area: "applications", page: "saml", id }} tab={tab} title={sp ? displayName(sp) : id}
     status={sp ? enabledStatus(sp.enabled) : undefined} breadcrumbs={[
       { label: "Applications", href: applicationHref() }, { label: "SAML applications", href: href() }
@@ -96,8 +105,10 @@ export function SamlRecord({ id, tab }: { id: string; tab: string | null }) {
 function IdpKeys({ data, after }: { data: IdpOverview; after: () => void }) {
   const [bits, setBits] = useState<keyof typeof BITS>("2048");
   const action = useAction();
-  const mutate = (body: Record<string, unknown>, confirmation: Confirmation) => action.run(confirm => apiPost("/saml-idp", { ...body, confirm }),
+
+  const mutate = (body: JsonObject, confirmation: Confirmation) => action.run(confirm => apiPost("/saml-idp", { ...body, confirm }),
     { confirm: confirmation, message: "Signing keys updated", after });
+
   return <Section title="Identity provider and signing keys">
     {data.warnings.length ? <Notice title="Signing keys need attention" tone="alert"><ul className="nathan-studio-list">
       {data.warnings.map(warning => <li key={warning}>{warning}</li>)}
@@ -127,35 +138,46 @@ function IdpKeys({ data, after }: { data: IdpOverview; after: () => void }) {
 
 function ServiceProviderEditor({ app, sp, after }: { app?: AppIdentity; sp?: SamlProvider; after: (id: string) => void }) {
   const [bound, setBound] = useState<PickedApplication | null>(sp ? { id: sp.appId, hostname: "", enabled: false } : null);
+
   const f = useFields({ id: sp?.id ?? "", name: sp?.name ?? "", entity: sp?.entityId ?? "",
     acs: sp?.acsUrls.map((url, i) => `${sp.acsIndexes[i]} ${url}`).join("\n") ?? "",
-    nameId: sp?.nameIdFormat ?? "persistent" as keyof typeof NAMEID,
+    nameId: sp?.nameIdFormat ?? "persistent",
     attrs: sp?.attributes.map(attr => `${attr.name}=${attr.source}`).join("\n") ?? "", certificates: "",
     signed: sp?.wantRequestsSigned ?? false, signResponse: sp?.signResponse ?? false, passkey: sp?.requirePasskey ?? false,
     idpInit: sp?.allowIdpInitiated ?? false, relay: sp?.defaultRelayState ?? "", xml: "", url: "" });
+
   const action = useAction();
+
   const preview = () => action.run(() => apiPost<ImportedMetadata>("/saml-idp", { op: "sp.preview", metadataUrl: f.values.url.trim() || undefined, metadataXml: f.values.xml.trim() || undefined }),
     { message: "Metadata loaded into the form", details: result => result.warnings.length ? <ul className="nathan-studio-list">
       {result.warnings.map(warning => <li key={warning}>{warning}</li>)}
     </ul> : undefined, after: r => f.setValues(existing => ({ ...existing, entity: r.entityId,
       acs: r.acsUrls.map((url, i) => `${r.acsIndexes[i]} ${url}`).join("\n"), nameId: r.nameIdFormat, signed: r.wantRequestsSigned,
       certificates: r.certificates.map(c => `-----BEGIN CERTIFICATE-----\n${c}\n-----END CERTIFICATE-----`).join("\n") })) });
+
   const [replaceCertificates, setReplaceCertificates] = useState(false);
   const v = f.values;
   const id = v.id.trim();
   const appId = app?.id ?? bound?.id;
   const mustReplace = Boolean(sp?.certificates.length && !v.certificates.trim() && !replaceCertificates);
+
   const save = () => {
     if (!id || !appId || mustReplace) return;
+
     const entries = uriLines(v.acs).map(line => {
       const pair = /^(\d{1,5})\s+(\S+)$/.exec(line);
+
       return pair ? { index: Number(pair[1]), url: pair[2] } : { index: null, url: line };
     });
+
     const certificates = v.certificates.split("-----END CERTIFICATE-----").map(c => c.trim()).filter(Boolean).map(c => `${c}\n-----END CERTIFICATE-----`);
+
     const attributes = uriLines(v.attrs).map(value => {
       const i = value.lastIndexOf("=");
+
       return { name: value.slice(0, i).trim(), source: value.slice(i + 1).trim() };
     });
+
     void action.run(confirm => apiPost("/saml-idp", { op: sp ? "sp.update" : "sp.create", confirm, id, name: v.name.trim(), appId,
       entityId: v.entity.trim(), acsUrls: entries.map(entry => entry.url), acsIndexes: entries.some(entry => entry.index !== null) ? entries.map(entry => entry.index) : undefined,
       nameIdFormat: v.nameId, certificates, attributes, wantRequestsSigned: v.signed, signResponse: v.signResponse, requirePasskey: v.passkey,
@@ -163,6 +185,7 @@ function ServiceProviderEditor({ app, sp, after }: { app?: AppIdentity; sp?: Sam
       confirm: sp ? confirmations.update(id) : confirmations.create(id), message: sp ? "Service provider updated" : "Service provider registered (disabled)", after: () => after(id)
     });
   };
+
   return <Section title={sp ? "Edit service provider" : "Register service provider"}>
     <Form onSubmit={() => void preview()}>
       <TextField label="Service provider metadata URL (HTTPS)" {...f.text("url")} />

@@ -65,19 +65,37 @@ export function Wizard<R>({ open, onClose, title, steps, onSubmit, submitLabel =
   const finished = created !== null;
   const moved = useRef(false);
   useEffect(() => {
-    if (!open) { moved.current = false; return; }
-    if (!moved.current) { moved.current = true; return; }
+    if (!open) {
+      moved.current = false;
+
+      return;
+    }
+
+    if (!moved.current) {
+      moved.current = true;
+
+      return;
+    }
+
     const next = body.current?.querySelector<HTMLElement>("input:not([type=hidden]), select, textarea") ?? body.current?.querySelector<HTMLElement>("button");
     next?.focus();
   }, [open, index, finished]);
 
   const step = steps[Math.min(index, steps.length - 1)];
   const last = index >= steps.length - 1;
+
   const forward = async () => {
     if (!step || step.valid === false || busy) return;
     setError(null);
-    if (!last) { setIndex(index + 1); return; }
+
+    if (!last) {
+      setIndex(index + 1);
+
+      return;
+    }
+
     setBusy(true);
+
     try { setCreated({ value: await onSubmit() }); }
     catch (e) { setError(e instanceof Error ? e : new Error("Request failed")); }
     finally { setBusy(false); }

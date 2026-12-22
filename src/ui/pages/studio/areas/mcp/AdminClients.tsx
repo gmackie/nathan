@@ -5,6 +5,7 @@ import { apiGet, apiPost } from "../../api.ts";
 import { AreaField, Code, CopyField, Loaded, Notice, Prose, RefreshButton, ResourceList, Section, TextField, Wizard, useAction, useFields, useLoad } from "../../kit.tsx";
 
 interface AdminClient { id: string; name: string; disabled: boolean; firstParty: boolean; redirectUris: string[] }
+
 interface AdminClientList {
   resource: string;
   adminEndpoint?: string;
@@ -12,20 +13,24 @@ interface AdminClientList {
   clients: AdminClient[];
   available: boolean;
 }
+
 interface CreatedClient { clientId: string; resource: string; adminEndpoint?: string; redirectUris: string[]; scopes: string[] }
 
 export function AdminClients() {
   const data = useLoad(() => apiGet<AdminClientList>("/clients/admin-mcp"));
   const action = useAction();
   const [adding, setAdding] = useState(false);
+
   const update = (client: AdminClient) => {
     const disabled = !client.disabled;
+
     return action.run(() => apiPost("/clients/status", { clientId: client.id, disabled }), {
       confirm: { title: disabled ? "Disable client" : "Enable client", destructive: disabled,
         question: disabled ? `Disable ${client.name || client.id} for Nathan’s MCP server?` : `Allow ${client.name || client.id} to sign in to Nathan’s MCP server? Every sign-in requires consent.` },
       message: disabled ? "MCP client disabled" : "MCP client enabled", after: () => { void data.reload(); }
     });
   };
+
   return <Section title="Nathan’s MCP clients" description="Registered public clients use exact redirect URLs, PKCE and consent on each sign-in.">
     <Loaded state={data}>{registry => <>
       {!registry.available ? <Notice title="MCP client registration is unavailable for this deployment" tone="alert">The administrator MCP server is unavailable on this issuer.</Notice> : null}
@@ -45,7 +50,11 @@ export function AdminClients() {
         empty={{ title: "No registered clients", description: "Register a public client to connect it to Nathan’s MCP server." }} />
     </>}</Loaded>
     {action.view}
-    {adding ? <RegisterAdminClient onClose={created => { setAdding(false); if (created) void data.reload(); }} /> : null}
+    {adding ? <RegisterAdminClient onClose={created => {
+      setAdding(false);
+
+      if (created) void data.reload();
+    }} /> : null}
   </Section>;
 }
 
@@ -53,6 +62,7 @@ function RegisterAdminClient({ onClose }: { onClose: (created: boolean) => void 
   const fields = useFields({ name: "", redirects: "" });
   const name = fields.values.name.trim();
   const redirectUris = fields.values.redirects.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+
   return <Wizard open title="Register Nathan MCP client" submitLabel="Register client" resultTitle="MCP client registered" doneLabel="View client list" onClose={onClose}
     steps={[
       { id: "client", title: "Client details", valid: Boolean(name) && name.length <= 100 && redirectUris.length >= 1 && redirectUris.length <= 5,

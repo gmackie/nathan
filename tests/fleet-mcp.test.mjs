@@ -34,8 +34,10 @@ test("stdio discovery works without credentials and a caller cannot opt into wri
     "fleet_status",
     "fleet_verify"
   ]);
+
   const call = async (name, args = {}) =>
     JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+
   assert.deepEqual(
     await call("fleet_prepare", {
       confirm: "CONFIRM SAME OWNER AND PREPARE app/beta id.app.example.test",
@@ -52,6 +54,7 @@ async function checkout(t, overrides = {}) {
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const config = configuration({ ...env, NATHAN_FLEET_APP_DIR: cwd, ...overrides });
   await writeFile(join(cwd, ".forgegraph.yaml"), "app: app\nserver: " + config.forgeServer + "\n");
+
   return config;
 }
 
@@ -62,15 +65,20 @@ test("Forge rechecks the project and immutable app before every write and on res
   const file = join(config.cwd, ".forgegraph.yaml");
   const original = await readFile(file, "utf8");
   let id = config.forgeAppId, writes = 0, lists = 0;
+
   const execute = async (_, args) => {
     if (args[0] === "app") return JSON.stringify({ slug: "app", id });
+
     if (args[1] === "list") {
       lists++;
       await writeFile(file, original.replace("app: app", "app: other"));
+
       return "[]";
     }
+
     writes++;
   };
+
   const dest = applicationDestination(config, execute);
   await dest.validate();
   await assert.rejects(dest.install([["NATHAN_ISSUER", "fixture"]], {}, async () => {}), /forge_project_mismatch/);
@@ -91,19 +99,23 @@ test("Forge inventory refuses existing keys and resumes only recorded writes ove
   const config = await checkout(t);
   const names = new Set(["NATHAN_CLIENT_SECRET"]);
   const writes = [];
+
   const destination = applicationDestination(config, async (cmd, args, { cwd, input }) => {
     assert.equal(cmd, "forge");
     assert.notEqual(cwd, config.cwd);
     assert.deepEqual(JSON.parse(await readFile(join(cwd, ".forgegraph.yaml"), "utf8")), { app: "app", server: config.forgeServer });
     assert.deepEqual(args.slice(-2), ["--server", config.forgeServer]);
+
     if (args[0] === "app") return JSON.stringify({ id: config.forgeAppId, slug: "app" });
     assert.ok(!args.includes("fixture-value") && args.includes("beta"));
+
     if (args[1] === "list") return JSON.stringify([...names].map((key) => ({ key })));
     assert.equal(input, "fixture-value");
     assert.ok(args.includes("--stdin"));
     writes.push(args[2]);
     names.add(args[2]);
   });
+
   const data = {};
   await assert.rejects(destination.preflight(data), /existing_app_secrets/);
   names.clear();
@@ -121,8 +133,10 @@ test("Forge inventory refuses existing keys and resumes only recorded writes ove
 test("loopback ignores wrong state, rejects a different issuer and aborts without token exchange", async () => {
   const issuer = env.NATHAN_FLEET_PARENT_ISSUER;
   const resource = new URL(issuer).origin + "/admin/mcp";
+
   const fetchImpl = async (url) => {
     assert.ok(url.includes("/.well-known/"));
+
     return Response.json({
       resource,
       authorization_servers: [issuer],
@@ -135,8 +149,10 @@ test("loopback ignores wrong state, rejects a different issuer and aborts withou
       authorization_response_iss_parameter_supported: true
     });
   };
+
   for (const abort of [false, true]) {
     const controller = new AbortController();
+
     const open = async (entry) => {
       const response = await fetch(entry, { redirect: "manual" });
       const params = new URL(response.headers.get("Location")).searchParams;
@@ -144,10 +160,12 @@ test("loopback ignores wrong state, rejects a different issuer and aborts withou
       assert.equal((await fetch(entry, { redirect: "manual" })).status, 404);
       callback.search = new URLSearchParams({ state: "invalid", code: "synthetic", iss: "https://other.example.test" });
       assert.equal((await fetch(callback)).status, 404);
+
       if (abort) return controller.abort();
       callback.searchParams.set("state", params.get("state"));
       await fetch(callback);
     };
+
     await assert.rejects(
       authorize(issuer, { signal: controller.signal, open, fetchImpl }),
       abort ? /Authorization stopped/ : /OAuth validation failed/
@@ -158,12 +176,17 @@ test("loopback ignores wrong state, rejects a different issuer and aborts withou
 test("an attached child resumes without re-provisioning, refuses the wrong owner, and cleans up an interrupted start", async (t) => {
   const config = await checkout(t, { NATHAN_FLEET_WRITE: "true" });
   const { plan } = config;
+
   const parent = "a".repeat(36),
     child = "b".repeat(36);
+
   const manifest = manifestFor(plan, child);
+
   let complete = true,
     wrong = false;
+
   const writes = [];
+
   const api = {
     zones: async () => [{ id: "zone", name: "example.test", status: "active" }],
     workers: async () => [{ id: plan.workerName }],
@@ -189,17 +212,22 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
     workerSecretNames: async () => ["NATHAN_PROVIDER_NATHAN"],
     queryDatabase: async (id, sql, params) => {
       if (id === parent) return [{ id: "parent" }];
+
       if (sql.startsWith("SELECT state"))
         return [{ state: complete ? "complete" : "pending", admin_user_id: complete ? "owner" : null }];
+
       if (sql.startsWith("SELECT 1")) return params[0] === "owner" ? [{}] : [];
       writes.push(sql.split(" ")[0]);
+
       return [];
     },
     batchDatabase: async (id, statements) => {
       if (id === child && statements[0].sql.includes("nathan_fleet_owner_start")) {
         writes.push(...statements.map(({ sql }) => sql.split(" ")[0]));
+
         return statements.map(() => []);
       }
+
       return statements.length === 1
         ? [[{}]]
         : [
@@ -223,6 +251,7 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
           ];
     }
   };
+
   const deps = {
     api,
     manifestFor: async () => manifest,
@@ -233,14 +262,17 @@ test("an attached child resumes without re-provisioning, refuses the wrong owner
     report() {},
     login: async (issuer, { arm }) => {
       if (issuer === plan.parentIssuer) return { subject: "parent", close: async () => {} };
+
       if (arm) {
         await arm("0".repeat(64));
         throw Error("cancelled");
       }
+
       return { subject: wrong ? "other" : "owner", close: async () => {} };
     },
     connect: async () => ({ activate: async () => {}, status: async () => ({ enabled: false }) })
   };
+
   assert.equal((await runFleet(config, "prepare", deps)).phase, "awaiting_app_deployment");
   wrong = true;
   await assert.rejects(runFleet(config, "prepare", deps), /wrong_owner/);

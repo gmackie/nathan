@@ -158,9 +158,11 @@ test("the dedicated admin MCP uses its own resource metadata, consent and token 
   const endpoint = ORIGIN + "/admin/mcp";
   const metadata = await fetchIt(ORIGIN + "/.well-known/oauth-protected-resource/admin/mcp");
   assert.deepEqual((await metadata.json()).resource, endpoint);
+
   const request = token => fetchIt(endpoint, { method: "POST", headers: {
     "Content-Type": "application/json", Authorization: "Bearer " + token, "MCP-Protocol-Version": "2025-11-25"
   }, body: JSON.stringify({ jsonrpc: "2.0", id: ++rpc, method: "tools/list" }) });
+
   assert.equal((await request(ownerToken)).status, 401);
   const token = await firstPartyToken(endpoint);
   const response = await request(token);
@@ -180,12 +182,15 @@ test("an opt-in issuer lets a signed-in member consent to member tools on the sa
   const member = await insertSession(db, SECRET, "person-1");
   const resource = origin + "/mcp", iss = origin + "/api/auth";
   const fetcher = { fetch: (url, init) => role.dispatchFetch(url, init) };
+
   const authorize = (cookie, scope) => nathanUserToken(fetcher, {
     issuer: iss, cookie, clientId: "nathan-mcp", redirectUri: "http://127.0.0.1:41999/callback", scope, resource
   });
+
   const request = (token, method = "tools/list", params = {}) => fetcher.fetch(resource, { method: "POST", headers: {
     "Content-Type": "application/json", Authorization: "Bearer " + token, "MCP-Protocol-Version": "2025-11-25"
   }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+
   const memberToken = await authorize(member.cookie, "openid nathan:member");
   const listed = await (await request(memberToken)).json();
   assert.ok(listed.result.tools.some(tool => tool.name === "nathan_my_groups"));
@@ -340,10 +345,13 @@ test("the T3 client never skips consent, refuses prompt=none and POST, and keeps
 
 if (process.env.T3_SERVER_DIR) test("T3 Code OAuth and client pool initialize with only nathan:admin on the dedicated resource", async () => {
   const { t3Grant } = await import("./fixtures/t3.mjs");
+
   const route = async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     assert.equal(url.origin,ORIGIN);
+
     return fetchIt(url.href, { ...init, body: init.body === undefined ? undefined : String(init.body) });
   };
+
   await t3Grant({ issuer: ISSUER, clientId: t3ClientId, consent: ownerConsents, route });
 });

@@ -25,9 +25,13 @@ interface Connection {
 }
 
 interface Mapping { group: string; groupName: string; refType: string; ref: string }
+
 interface Review { id: string; action: string; email: string; userName?: string; state: string; reason: string; createdAt: number }
+
 interface DirectoryUser { scimId: string; email: string; userName: string; userId: string | null; active: boolean; deleted: boolean }
+
 interface ScimError { resourceType: string; resourceId: string; message: string; createdAt: number }
+
 interface ScimView {
   connection: Connection & { domainVerified: boolean };
   mappings: Mapping[];
@@ -48,6 +52,7 @@ export async function findDirectories() {
 export function DirectorySync() {
   const list = useLoad(loadConnections);
   const [adding, setAdding] = useState(false);
+
   return <Panel title="Directory sync">
     <ResourceList label="SCIM directory connections" rows={list.data?.connections} error={list.error}
       rowKey={c => c.id} rowHref={c => signInHref("scim", c.id)}
@@ -61,7 +66,11 @@ export function DirectorySync() {
         { key: "linking", label: "Lifecycle", render: c => c.linking ? "Linked" : "Directory only" },
         { key: "lastSyncAt", label: "Last sync", render: c => when(c.lastSyncAt) }
       ]} empty={{ title: "No SCIM connections", description: "Connect a directory to synchronize its users and groups." }} />
-    {adding ? <AddDirectory done={id => { setAdding(false); if (id) location.hash = signInHref("scim", id); }} /> : null}
+    {adding ? <AddDirectory done={id => {
+      setAdding(false);
+
+      if (id) location.hash = signInHref("scim", id);
+    }} /> : null}
   </Panel>;
 }
 
@@ -71,6 +80,7 @@ function AddDirectory({ done }: { done: (id?: string) => void }) {
   const f = useFields({ id: "", domain: "", organizationId: "" });
   const { id, domain, organizationId } = f.values;
   const [created, setCreated] = useState<string>();
+
   return <Wizard open title="Add SCIM directory" submitLabel="Create disabled connection" resultTitle="Directory created (disabled)"
     doneLabel="Open directory" onClose={saved => done(saved ? created : undefined)} steps={[
       { id: "identity", title: "Directory details", valid: /^[a-z][a-z0-9-]{1,62}$/.test(id.trim()) && Boolean(domain.trim()),
@@ -81,8 +91,10 @@ function AddDirectory({ done }: { done: (id?: string) => void }) {
         </> }
     ]} onSubmit={async () => {
       const result = await apiPost<CreatedDirectory>("/scim/connections", { id: id.trim(), domain: domain.trim(),
-        ...(organizationId.trim() ? { organizationId: organizationId.trim() } : {}) });
+        ...(organizationId.trim() && { organizationId: organizationId.trim() }) });
+
       setCreated(result.id);
+
       return result;
     }} result={result => <>
       <Prose>Configure the endpoint and token in your directory provider. Store this token securely before continuing.</Prose>
@@ -101,14 +113,17 @@ export function DirectoryRecord({ id, tab }: { id: string; tab: string | null })
   const view = useLoad(() => apiGet<ScimView>("/scim/connection", { id, reviewState: filter, reviewOffset: offset }), [id, filter, offset]);
   const action = useAction();
   const after = () => { void view.reload(); };
+
   const change = (what: "enable" | "disable" | "rotate") => action.run(confirm => what === "rotate"
     ? apiPost("/scim/rotate", { id, confirm })
     : apiPost("/scim/status", { id, enabled: what === "enable", confirm }), {
       confirm: confirmations.scim.manage(id, what), message: what === "rotate" ? "Bearer token rotated" : what === "enable" ? "Connection enabled" : "Connection disabled",
       secret: what === "rotate", after
     });
+
   const data = view.data;
   const connection = data?.connection;
+
   return <RecordPage route={{ area: "sign-in", page: "scim", id }} tab={tab} breadcrumbs={signInCrumbs("scim", "Directory sync")}
     title={id} description={connection?.domain} status={connection ? status(connection.enabled) : undefined}
     actions={connection ? <RowMenu label={`Actions for ${id}`} actions={[
@@ -135,6 +150,7 @@ function Settings({ connection, after }: { connection: ScimView["connection"]; a
   const { id } = connection;
   const f = useFields({ linking: connection.linking, jit: connection.jit });
   const { linking, jit } = f.values;
+
   return <Section title="Lifecycle settings">
     <CopyField label="SCIM endpoint" value={connection.baseUrl} />
     <Prose>{connection.domainVerified ? "Verified" : "Unverified"} domain · Last sync {when(connection.lastSyncAt)} · Last error {when(connection.lastErrorAt)}</Prose>
@@ -154,8 +170,9 @@ function Settings({ connection, after }: { connection: ScimView["connection"]; a
 function GroupMappings({ id, mappings, after }: { id: string; mappings: Mapping[]; after: () => void }) {
   const action = useAction();
   const [picked, setPicked] = useState<PickedGroup | null>(null);
-  const f = useFields({ refType: "externalId" as "externalId" | "id", ref: "" });
+  const f = useFields<{ refType: "externalId" | "id"; ref: string }>({ refType: "externalId", ref: "" });
   const canMap = picked !== null && picked.members === 0 && Boolean(f.values.ref.trim());
+
   const map = () => {
     if (!picked || !canMap) return;
     const group = picked.id;
@@ -163,6 +180,7 @@ function GroupMappings({ id, mappings, after }: { id: string; mappings: Mapping[
     void action.run(confirm => apiPost("/scim/mappings", { op: "map", connection: id, refType: f.values.refType, ref, group, confirm }),
       { confirm: confirmations.scim.map(id, ref, group), message: "Group mapped", after: () => { f.set("ref", ""); setPicked(null); after(); } });
   };
+
   return <Section title="Group mappings">
     <ResourceList label="Group mappings" rows={mappings} rowKey={row => row.group} filter={(row, q) => `${row.groupName} ${row.group} ${row.ref}`.toLowerCase().includes(q)}
       rowMenu={row => [{ label: "Remove mapping and its memberships", destructive: true,
@@ -187,6 +205,7 @@ function GroupMappings({ id, mappings, after }: { id: string; mappings: Mapping[
 function Reviews({ id, view, filter, onFilter, onPage, after }: { id: string; view: ScimView; filter: keyof typeof REVIEW_FILTERS;
   onFilter: (filter: keyof typeof REVIEW_FILTERS) => void; onPage: (offset: number) => void; after: () => void }) {
   const action = useAction();
+
   return <Section title="Administrator reviews">
     <SelectField label="Show reviews" value={filter} onChange={onFilter} options={REVIEW_FILTERS} />
     <p className="nathan-text" role="status">{Object.entries(view.reviewCounts).map(([state, count]) => `${count} ${state}`).join(" · ") || "No reviews"}</p>
@@ -206,6 +225,7 @@ function Reviews({ id, view, filter, onFilter, onPage, after }: { id: string; vi
 
 function DirectoryUsers({ id, users, errors, after }: { id: string; users: DirectoryUser[]; errors: ScimError[]; after: () => void }) {
   const action = useAction();
+
   return <Section title="Directory users">
     <ResourceList label="Directory users" rows={users} rowKey={r => r.scimId} filter={(r, query) => `${r.userName} ${r.email ?? ""}`.toLowerCase().includes(query)}
       rowMenu={r => r.userId && r.email ? [
@@ -234,6 +254,7 @@ function Outbox({ id }: { id: string }) {
   const queue = useLoad(() => apiGet<{ pending: number; head: QueuedChange[] }>("/scim/outbox", { id }));
   const action = useAction();
   const head = queue.data?.head[0];
+
   return <Section title="Reconciliation outbox">
     <Prose>Changes are applied in order. Skip a failed change only if you will handle it manually.</Prose>
     {queue.data ? <Prose>{queue.data.pending} queued changes</Prose> : null}

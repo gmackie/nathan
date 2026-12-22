@@ -14,6 +14,7 @@ import { PeopleEmpty, PersonIdentity, groupHref, organizationHref, personHref, p
 
 export function PersonDetail({ id, tab }: { id: string; tab?: string | null }) {
   const view = useLoad(() => apiGet<PeoplePersonResult>("/directory/person", { id }), [id]);
+
   return <PersonRecord id={id} tab={tab} view={view} reload={() => void view.reload()} />;
 }
 
@@ -25,8 +26,10 @@ export function PersonRecord({ id, tab, view, reload }: {
 }) {
   const person = view.data?.person;
   const status: RecordStatus[] = person ? [personStatus(person.state)] : [];
+
   if (person?.owner) status.push({ label: "Owner", variant: "info" });
   else if (person?.administrator) status.push({ label: "Administrator", variant: "info" });
+
   if (person && !person.emailVerified) status.push({ label: "Email verification pending", variant: "warning" });
 
   return <RecordPage route={{ area: "people", page: "directory", id }} tab={tab}
@@ -48,6 +51,7 @@ export function PersonRecord({ id, tab, view, reload }: {
 
 function ProfileTab({ data, reload }: { data: PeoplePersonResult; reload: () => void }) {
   const [editingAttributes, setEditingAttributes] = useState(false);
+
   return <PersonProfile data={data} onManageAttributes={editingAttributes ? undefined : () => setEditingAttributes(true)}
     attributeControls={editingAttributes ? <DirectoryAttributes userId={data.person.id}
       onClose={() => { setEditingAttributes(false); reload(); }} /> : undefined} />;

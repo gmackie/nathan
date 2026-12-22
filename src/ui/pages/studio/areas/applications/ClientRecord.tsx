@@ -11,7 +11,8 @@ import { AppearanceEditor } from "./AppearanceEditor.tsx";
 import { applicationHref, clientHref, displayName, enabledStatus, uriLines, type Capability, type ClientDetail, type ClientDetails, type ClientImpact } from "./model.ts";
 
 type DestructiveChange = "redirects" | "rotate" | "delete";
-type RunChange = (op: DestructiveChange, payload?: Record<string, unknown>) => Promise<void>;
+
+type RunChange = (op: DestructiveChange, payload?: { redirectUris: string[] }) => Promise<void>;
 
 export function ClientRecord({ id, tab }: { id: string; tab: string | null }) {
   const state = useLoad(() => apiGet<ClientDetail>("/clients/detail", { id }), [id]);
@@ -19,19 +20,28 @@ export function ClientRecord({ id, tab }: { id: string; tab: string | null }) {
   const data = state.data;
   const c = data?.client;
   const after = () => { void state.reload(); };
+
   const deactivate = () => c && action.run(() => apiPost("/clients/status", { clientId: id, disabled: !c.disabled }), {
     confirm: confirmations.status(id, !c.disabled), message: c.disabled ? "Client enabled" : "Client disabled", after
   });
-  const runChange: RunChange = async (op, payload = {}) => {
+
+  const runChange: RunChange = async (op, payload) => {
     let impact: ClientImpact;
+
     try { impact = await apiGet<ClientImpact>("/clients/impact", { id }); }
-    catch (error) { await action.run(async () => { throw error; }); return; }
+    catch (error) {
+      await action.run(async () => { throw error; });
+
+      return;
+    }
+
     await action.run(confirm => apiPost(`/clients/${op}`, { clientId: id, ...payload, confirm }), {
       confirm: confirmations.impact(op, id, impact),
       secret: op === "rotate", message: op === "rotate" ? "Client secret rotated" : op === "delete" ? "Client deleted" : "Redirect URIs updated",
       after: () => { if (op === "delete") location.hash = c?.application ? applicationHref(c.application.id, "sign-in") : clientHref(); else after(); }
     });
   };
+
   const tabs: RecordTab[] = data ? [
     { id: "settings", label: "Settings", render: () => <ClientSettings data={data} after={after} /> },
     { id: "redirects", label: "Redirect URIs", render: () => <RedirectSettings key={data.client.redirectUris.join("\n")}
@@ -41,6 +51,7 @@ export function ClientRecord({ id, tab }: { id: string; tab: string | null }) {
     { id: "branding", label: "Branding", render: () => <AppearanceEditor key={JSON.stringify(data.client.appearance)} client={data.client} capability={data.capabilities.appearance} after={after} /> },
     { id: "activity", label: "Activity", render: () => <RecordActivity id={id} /> }
   ] : [];
+
   return <RecordPage route={{ area: "applications", page: "clients", id }} tab={tab} title={c ? displayName(c) : id}
     description={c ? c.origin.replaceAll("-", " ") : undefined} status={c ? enabledStatus(!c.disabled) : undefined} tabs={tabs}
     breadcrumbs={[{ label: "Applications", href: applicationHref() }, c?.application
@@ -62,13 +73,16 @@ function ClientSettings({ data, after }: { data: ClientDetail; after: () => void
   const [app, setApp] = useState<PickedApplication | null>(null);
   const action = useAction();
   const principalKind = c.principalKind === "agent" ? "auto" : "agent";
+
   const setPrincipalKind = () => action.run(confirm => apiPost("/tokens", { op: "client.kind", clientId: c.id, kind: principalKind, confirm }),
     { confirm: tokenConfirmations.clientKind(c.id, principalKind), message: "Principal kind updated", after });
+
   const link = () => {
     if (!app) return;
     void action.run(() => apiPost("/applications/clients", { op: "link", app: app.id, clientId: c.id }),
       { message: "Client linked", after: () => { setApp(null); after(); } });
   };
+
   return <>
     <Section title="Registration">
       <CopyField label="Client ID" value={c.id} />
@@ -107,6 +121,7 @@ function RedirectSettings({ client, capability, runChange }: { client: ClientDet
   const redirects = uriLines(text);
   const limit = client.gateway ? 1 : 5;
   const valid = redirects.length > 0 && redirects.length <= limit && text !== client.redirectUris.join("\n");
+
   return <Section title="Redirect URIs">
     {capability.allowed ? <Form onSubmit={() => { if (valid) void runChange("redirects", { redirectUris: redirects }); }}>
       <AreaField label="Exact redirect URIs (one per line)" value={text} onChange={setText}
@@ -123,6 +138,7 @@ function LogoutSettings({ client, capability, after }: { client: ClientDetails; 
   const action = useAction();
   const f = useFields({ endSession: client.endSession, uris: client.postLogoutRedirectUris.join("\n") });
   const uris = f.values.endSession ? uriLines(f.values.uris) : [];
+
   return <Section title="Sign-out settings">
     {capability.allowed ? <Form onSubmit={() => {
       if (uris.length > 5) return;

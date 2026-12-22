@@ -1,3 +1,4 @@
+import { planBatch } from "./agents/commit.ts";
 /**
  * Admin MCP tools for putting an app's access on Nathan without Identity Studio: register the
  * application record, sync its permissions and roles as code, grant and revoke roles, register a
@@ -18,6 +19,7 @@
  *   and returns the previous catalog.
  */
 import { z } from "zod";
+import type { JsonObject } from "../shared/json";
 import { validateApplication, audit } from "./admin-service";
 import { applyRbacOperation, rbacOverview } from "./rbac";
 import { applyMcpOperation, mcpOverview } from "./mcp-oauth";
@@ -74,7 +76,7 @@ const catalogInput = z.object({
   app: appId, identifier: z.string().min(1).max(512), tools: mcpToolManifest, review: z.string().max(64).optional()
 });
 
-export async function syncCatalogTools(env: AuthEnv, principal: McpRequestContext, args: unknown, publish: boolean) {
+export async function syncCatalogTools(env: AuthEnv, principal: McpRequestContext, args: JsonObject, publish: boolean) {
   const checked = catalogInput.safeParse(args);
 
   if (!checked.success || (publish && !checked.data.review) ||
@@ -89,10 +91,15 @@ export async function syncCatalogTools(env: AuthEnv, principal: McpRequestContex
 export async function registerApp(env: AuthEnv, args: Record<string, any>, actor: string) {
   const app = validateApplication({ id: args.id, hostname: args.hostname });
   // Create-only in one statement: an application registered meanwhile is never repointed.
-  const created = await env.DB.prepare("INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES (?,?,'[]',0) ON CONFLICT(id) DO NOTHING RETURNING id")
-    .bind(app.id, app.hostname).first();
-  if (created) {
-    await audit(env, actor, "application_upsert", app.id, "succeeded");
+
+  const [created] = await planBatch(env, [
+    env.DB.prepare("INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES (?,?,'[]',0) ON CONFLICT(id) DO NOTHING")
+      .bind(app.id, app.hostname),
+    env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?,?,'application_upsert',?,'succeeded' WHERE changes()=1")
+      .bind(crypto.randomUUID(), actor, app.id)
+  ]);
+
+  if (created.meta.changes) {
     return { id: app.id, hostname: app.hostname, enabled: false, created: true,
       note: "New applications are disabled and admit nobody until a role is granted" };
   }
@@ -121,6 +128,10 @@ export async function revokeRole(env: AuthEnv, args: Record<string, any>, actor:
   return rbac(env, { op: "grant.revoke", app: args.app, id: args.grantId }, actor);
 }
 
+/** The resource.register operation the admin MCP sends to the service (schema-checked by the protocol layer). */
+type RegisterOperation = { op: "resource.register" | "resource.registerDisabled"; identifier: string; app: string; keepOwner: true; expectNew: boolean;
+  name?: string; full?: string | null; aliases?: Record<string, string[]>; scopes?: object; excludedScopes?: string[] };
+
 export async function registerMcpResource(env: AuthEnv, args: Record<string, any>, actor: string) {
   await refuseSlashTwin(env, actor, "mcp_resource_register", args.identifier);
   const before = (await mcpOverview(env)).resources.find(r => r.identifier === args.identifier);
@@ -136,13 +147,23 @@ export async function registerMcpResource(env: AuthEnv, args: Record<string, any
       "This MCP server exists; replacing its catalog also needs confirmUpdate \"CONFIRM UPDATE MCP " + String(args.identifier) + "\"");
 
   // keepOwner: the service refuses a change of application itself, closing the gap after this check.
-  const op = args.enabled === false ? "resource.registerDisabled" : "resource.register";
+  // enabled:false creates a new server with token issuance disabled (a distinct operation, so older Studio servers refuse it).
+  const body: RegisterOperation = { op: args.enabled === false ? "resource.registerDisabled" : "resource.register", identifier: args.identifier, app: args.app, keepOwner: true, expectNew: !before };
 
-  const result = await mcp(env, { op, identifier: args.identifier, app: args.app, keepOwner: true, expectNew: !before,
-    ...(args.name !== undefined ? { name: args.name } : {}), ...(args.full !== undefined ? { full: args.full } : {}),
-    ...(args.aliases !== undefined ? { aliases: args.aliases } : {}), ...(args.scopes !== undefined ? { scopes: args.scopes } : {}) }, actor);
+  // Only the fields the caller gave: an omitted one keeps its stored value.
+  if (args.name !== undefined) body.name = args.name;
 
-  return before ? { ...result, updated: true, previous: { name: before.name, full: before.full, aliases: before.aliases, scopes: before.scopes } } : { ...result, created: true };
+  if (args.full !== undefined) body.full = args.full;
+
+  if (args.aliases !== undefined) body.aliases = args.aliases;
+
+  if (args.scopes !== undefined) body.scopes = args.scopes;
+
+  if (args.excludedScopes !== undefined) body.excludedScopes = args.excludedScopes;
+
+  const result = await mcp(env, body, actor);
+
+  return before ? { ...result, updated: true, previous: { name: before.name, full: before.full, aliases: before.aliases, scopes: before.scopes, excludedScopes: before.excludedScopes } } : { ...result, created: true };
 }
 
 export async function setMcpResourceEnabled(env: AuthEnv, args: Record<string, any>, actor: string) {

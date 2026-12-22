@@ -1,3 +1,4 @@
+import { isText } from "../../../shared/security.mjs";
 /**
  * NATH-39: the Studio SPA's only way to talk to Nathan, the typed JSON API v1 (NATH-24,
  * docs/studio-api.md). Same-origin fetches with the session cookie; writes are JSON POSTs, so the
@@ -38,20 +39,25 @@ function queryString(query?: Query): string {
  * always ask for a write: the administrator just pressed a button.
  */
 export type StepUpHandler = (request: { write: boolean }) => Promise<boolean>;
+
 let stepUpHandler: StepUpHandler | null = null;
 
 /** Installs the handler (Studio's shell does, see kit/step-up.tsx); returns a function that removes it. */
 export function setStepUpHandler(handler: StepUpHandler): () => void {
   stepUpHandler = handler;
+
   return () => { if (stepUpHandler === handler) stepUpHandler = null; };
 }
 
 const steppedUp = new Set<() => void>();
+
 /** Runs `listener` after each successful in-place verification; returns a function that stops it. */
 export function onSteppedUp(listener: () => void): () => void {
   steppedUp.add(listener);
+
   return () => { steppedUp.delete(listener); };
 }
+
 /** Called by the step-up dialog once the administrator has verified. */
 export function notifySteppedUp(): void {
   for (const listener of Array.from(steppedUp)) listener();
@@ -64,10 +70,13 @@ async function call<T>(path: string, init?: RequestInit, repeated = false): Prom
   } catch {
     throw new ApiError("network", "Nathan could not be reached. Check your connection and try again.", 0);
   }
+
   const body = await response.json().catch(() => null) as any;
+
   if (body && body.ok === true && response.ok) return body.data as T;
   const error = body?.error;
-  const code = typeof error?.code === "string" ? error.code : "unexpected";
+  const code = isText(error?.code) ? error.code : "unexpected";
+
   if (code === "step_up_required" && !repeated && stepUpHandler && await stepUpHandler({ write: init?.method === "POST" }))
     return call<T>(path, init, true);
   throw new ApiError(

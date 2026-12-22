@@ -15,12 +15,20 @@ const SECRET = randomKey() + randomKey();
 let mf, db, admin;
 const worker = { fetch: (url, init) => mf.dispatchFetch(url, init) };
 const get = (path, cookie = admin.cookie) => mf.dispatchFetch(ORIGIN + "/studio/api/v1" + path, { headers: { Cookie: cookie } });
-const data = async response => { assert.equal(response.status, 200, await response.clone().text()); return (await response.json()).data; };
+
+const data = async response => {
+  assert.equal(response.status, 200, await response.clone().text());
+
+  return (await response.json()).data;
+};
+
 const all = async (statement, ...params) => (await db.prepare(statement).bind(...params).all()).results;
 let n = 0;
+
 /** Inserts audit rows in one D1 batch; `at` omitted uses the database clock, as the Worker's own rows do. */
 const insert = (count, { actor = "seed", action = "seeded", target = "t", at } = {}) => db.batch(Array.from({ length: count }, () => {
   const id = "row-" + String(++n).padStart(5, "0");
+
   return at === undefined
     ? db.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,'succeeded')").bind(id, actor, action, target + "-" + n)
     : db.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome,created_at) VALUES (?,?,?,?,'succeeded',?)").bind(id, actor, action, target + "-" + n, at);
@@ -31,6 +39,7 @@ before(async () => {
   db = await mf.getD1Database("DB");
   admin = await enrollAdmin(db, SECRET);
 });
+
 after(() => mf?.dispose());
 
 test("migration 0057 created the audit indexes in workerd D1", async () => {
@@ -53,6 +62,7 @@ test("cursor paging is a snapshot while rows are inserted concurrently", async (
   let page = await data(await get("/audit/search?limit=25"));
   const seen = page.events.map(e => e.id);
   let pages = 1;
+
   while (page.nextCursor && pages < 100) {
     // Every later page is read while writers insert: with the database clock (which sorts among the
     // rows still to come), dated ahead, dated back, and a Studio write that audits itself.
@@ -68,6 +78,7 @@ test("cursor paging is a snapshot while rows are inserted concurrently", async (
     assert.equal(page.hasMore, page.nextCursor !== null);
     pages++;
   }
+
   assert.ok(pages >= 8, "several pages: " + pages);
   assert.deepEqual(seen, original, "exactly the rows that existed at the first page, once each and in order");
   assert.ok((await all("SELECT id FROM nathan_security_audit WHERE actor='writer'")).length >= 13 * (pages - 1), "the writers did insert");
@@ -77,11 +88,14 @@ test("cursor paging is a snapshot while rows are inserted concurrently", async (
   // A filtered search pages the same way.
   const mine = (await order("SELECT id FROM nathan_security_audit WHERE actor='paged'")).map(r => r.id), filtered = [];
   let cursor = null;
+
   do {
     const [next] = await Promise.all([get("/audit/search?actor=paged&limit=40" + (cursor ? "&cursor=" + cursor : "")).then(data),
       cursor ? insert(5, { actor: "paged", at: 1_950_000_000 }) : null, cursor ? insert(5, { actor: "paged", at: 5 }) : null]);
+
     filtered.push(...next.events.map(e => e.id)); cursor = next.nextCursor;
   } while (cursor);
+
   assert.deepEqual(filtered, mine);
 });
 
@@ -118,12 +132,15 @@ test("an export is bounded, reports what it left out and writes its own audit ro
 
   // The export is a write: a GET, another origin or a non-administrator gets nothing.
   assert.equal((await get("/audit/export")).status, 405);
+
   const cross = await mf.dispatchFetch(ORIGIN + "/studio/api/v1/audit/export", { method: "POST", body: JSON.stringify({ format: "csv" }),
     headers: { Cookie: admin.cookie, Origin: "https://evil.example", "Content-Type": "application/json" } });
+
   assert.equal((await cross.json()).error.code, "cross_origin");
   const now = new Date().toISOString();
   await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt","role") VALUES (\'u-member\',\'M\',\'member@example.test\',1,?,?,\'user\')').bind(now, now).run();
   const member = await insertSession(db, SECRET, "u-member");
+
   for (const path of ["/audit/search", "/audit/facets", "/audit/record?id=admin-1"]) assert.equal((await get(path, member.cookie)).status, 403, path);
   assert.equal((await studioPost(worker, ORIGIN, "/studio/api/v1/audit/export", { format: "csv" }, member.cookie)).status, 403);
 });

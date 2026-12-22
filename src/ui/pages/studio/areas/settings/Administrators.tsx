@@ -17,15 +17,18 @@ import {
 } from "../../kit.tsx";
 import { routeHref } from "../../routing.ts";
 
-interface AdminRow { id: string; email: string; owner: boolean; enabled: boolean; state: string; grantedBy: string | null; createdAt: unknown }
+interface AdminRow { id: string; email: string; owner: boolean; enabled: boolean; state: string; grantedBy: string | null; createdAt: number | string | null }
 
 /** The installer's first administrator, then every grant. */
 export function adminRows(data: any): AdminRow[] {
   const rows: AdminRow[] = [];
+
   if (data?.owner?.id) rows.push({ id: String(data.owner.id), email: String(data.owner.email ?? ""), owner: true, enabled: true,
     state: String(data.owner.state ?? ""), grantedBy: null, createdAt: null });
+
   for (const g of data?.grants ?? []) rows.push({ id: String(g.id), email: String(g.email ?? ""), owner: false, enabled: Boolean(g.enabled),
     state: g.enabled ? "Enabled" : "Revoked", grantedBy: g.grantedBy ? String(g.grantedBy) : null, createdAt: g.createdAt ?? g.created_at ?? null });
+
   return rows;
 }
 
@@ -34,8 +37,10 @@ export function Administrators({ classCheck = false }: { classCheck?: boolean })
   const action = useAction();
   const [adding, setAdding] = useState(false);
   const reload = () => { void admins.reload(); };
+
   const revoke = (row: AdminRow) => action.run(confirm => apiPost("/admins/revoke", { id: row.id, confirm }),
     { confirm: confirmations.admins.revoke(row.id), message: "Administrator revoked: " + row.email, after: reload });
+
   return (
     <Panel title="Administrators and recovery" description={<Prose>
       The first administrator is bound to the Cloudflare installer's verified email and can never be revoked from this screen. Additional admins
@@ -67,7 +72,11 @@ export function Administrators({ classCheck = false }: { classCheck?: boolean })
             action: <Button variant="primary" onClick={() => setAdding(true)}>Add an administrator</Button> }} />
         {action.view}
       </Section>
-      <AddAdministrator open={adding} classCheck={classCheck} onClose={created => { setAdding(false); if (created) reload(); }} />
+      <AddAdministrator open={adding} classCheck={classCheck} onClose={created => {
+        setAdding(false);
+
+        if (created) reload();
+      }} />
     </Panel>
   );
 }
@@ -78,6 +87,7 @@ function AddAdministrator({ open, classCheck, onClose }: { open: boolean; classC
   // The review step is the human check: it states the consequence, and agreeing sends the exact phrase.
   const confirmation = confirmations.admins.grant(email, classCheck);
   const close = (created: boolean) => { setPerson(null); onClose(created); };
+
   return (
     <Wizard open={open} title="Add an administrator" submitLabel={confirmation.confirmLabel} resultTitle="Administrator granted" onClose={close}
       steps={[
@@ -92,6 +102,7 @@ function AddAdministrator({ open, classCheck, onClose }: { open: boolean; classC
       onSubmit={async () => {
         const result = await apiPost<any>("/admins/grant", { email, confirm: confirmation.phrase });
         toast.success("Administrator granted: " + email);
+
         return result;
       }}
       result={result => carriesSecret(result)

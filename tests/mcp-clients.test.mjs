@@ -9,7 +9,7 @@
 import "./fixtures/ts-modules.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, writeFile, chmod, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile, chmod, stat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { d1, migratedDatabase } from "./fixtures/d1-sqlite.mjs";
@@ -17,7 +17,7 @@ import { WRITE_TOOLS, requiredConfirm, isWriteTool } from "../src/mcp/protocol.m
 import { validateRedirectUris, importSealKey, hashClientSecret, clientAuth, registrationKey } from "../src/mcp/client-registration.mjs";
 import { makeKey, deliver } from "../scripts/lib/client-command.mjs";
 
-const { registerClient, updateRedirects, rotateSecret, deleteClient, pickupHandoff } = await import("../src/auth/mcp-clients.ts");
+const { createMachineClient, createSealedDirectoryClient, registerClient, updateRedirects, rotateSecret, deleteClient, pickupHandoff } = await import("../src/auth/mcp-clients.ts");
 const { setOAuthClientDisabledWithMcp } = await import("../src/auth/admin-service.ts");
 const { clientApprovalStatus } = await import("../src/auth/client-approval.ts");
 
@@ -35,7 +35,7 @@ function setup({ realm = "" } = {}) {
   run('INSERT INTO "session"(id, token, userId, expiresAt, createdAt, updatedAt) VALUES (?,?,?,unixepoch()+3600,unixepoch(),unixepoch())', "s-admin", "session-token-admin", ADMIN);
   // Better Auth seeds the admin MCP resource from src/auth/instance.ts.
   run('INSERT INTO "oauthResource"("id","identifier","name","createdAt") VALUES (?,?,?,?)', "r-mcp", ORIGIN + "/mcp", "mcp", "0");
-  const secrets = [], calls = [];
+  const secrets = [], calls = [], inserted = [];
   let failCreate = false;
   const auth = {
     $context: Promise.resolve({ secret: "better-auth-secret-for-tests-0123456789", authCookies: { sessionToken: { name: "__Secure-nathan.session_token" } } }),
@@ -46,8 +46,10 @@ function setup({ realm = "" } = {}) {
         const n = secrets.length + 1, client_id = "client-" + n;
         const secret = body.token_endpoint_auth_method === "none" ? undefined : "issued-secret-" + n + "-" + crypto.randomUUID();
         secrets.push(secret);
-        run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod","userId","createdAt") VALUES (?,?,?,?,?,0,?,?,?)',
-          client_id, client_id, secret ? await hashClientSecret(secret) : null, body.client_name, JSON.stringify(body.redirect_uris), body.token_endpoint_auth_method, ADMIN, "0");
+        run('INSERT INTO "oauthClient"("id","clientId","clientSecret","name","redirectUris","disabled","tokenEndpointAuthMethod","userId","createdAt","metadata","scopes","grantTypes","clientCredentialsScopes","requirePKCE") VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?)',
+          client_id, client_id, secret ? await hashClientSecret(secret) : null, body.client_name, JSON.stringify(body.redirect_uris ?? []), body.token_endpoint_auth_method, ADMIN, "0",
+          JSON.stringify(body.metadata ?? null), JSON.stringify(body.scope?.split(" ") ?? []), JSON.stringify(body.grant_types), JSON.stringify(body.client_credentials_scopes ?? []), body.require_pkce ? 1 : 0);
+        inserted.push(db.prepare("SELECT disabled FROM oauthClient WHERE clientId=?").get(client_id).disabled);
         for (const resource of body.resources ?? [])
           run('INSERT INTO "oauthClientResource"("id","clientId","resourceId","createdAt") VALUES (?,?,?,?)', crypto.randomUUID(), client_id, resource, "0");
         return { client_id, client_secret: secret, client_name: body.client_name };
@@ -56,7 +58,8 @@ function setup({ realm = "" } = {}) {
   };
   const env = { DB: d1(db), NATHAN_ISSUER: ORIGIN, NATHAN_REALM_APEX: realm };
   const rows = (sql, ...p) => db.prepare(sql).all(...p).map(r => ({ ...r }));
-  return { db, run, env, auth, secrets, calls, rows, fail: v => { failCreate = v; } };
+
+  return { db, run, env, auth, secrets, calls, rows, inserted, fail: v => { failCreate = v; } };
 }
 
 /**
@@ -599,6 +602,7 @@ test("NATH-68: a pending approval is reported without its link, expires, and is 
   assert.equal(status.state, "pending");
   assert.equal(status.enabled, false);
   assert.equal(status.needsPerson, true);
+  assert.equal(status.needsPlan, false);
   assert.equal(status.approval.requestedBy, ADMIN);
   assert.equal(status.approval.expiresAt, requested.expiresAt);
   assert.equal(status.lastDecision.outcome, "requested");
@@ -661,6 +665,7 @@ test("a redirect change over MCP ends tokens and unredeemed codes too, even on a
   t.run('INSERT INTO "verification"("id","identifier","value","expiresAt","createdAt","updatedAt") VALUES (\'v2\',\'v2\',\'not json\',?,0,0)', later);
   const result = await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: [PROD] });
   assert.equal(result.studioEnableRequired, undefined, "a client that is not live is not locked down");
+
   for (const table of ['"oauthConsent"', '"oauthRefreshToken"', '"oauthAccessToken"'])
     assert.equal(t.rows("SELECT COUNT(*) AS n FROM " + table)[0].n, 0, table);
   assert.deepEqual(t.rows('SELECT "id" FROM "verification"'), [{ id: "v2" }], "only this client's authorization code is dropped");
@@ -677,6 +682,7 @@ test("an MCP delete also removes what Identity Studio attached: the application 
   t.run("INSERT INTO nathan_application_clients(client_id,app_id,linked_by) VALUES (?,'levelforge',?)", clientId, ADMIN);
   t.run("INSERT INTO nathan_client_principals(client_id,principal_kind,set_by) VALUES (?,'agent',?)", clientId, ADMIN);
   await deleteClient(t.env, PRINCIPAL, { clientId });
+
   for (const table of ['"oauthClient"', "nathan_application_clients", "nathan_client_principals", "nathan_mcp_client_registrations"])
     assert.equal(t.rows("SELECT COUNT(*) AS n FROM " + table)[0].n, 0, table);
   // An application link alone does not take a client out of MCP's hands; an API resource or principal kind does (above).
@@ -697,3 +703,469 @@ test("over MCP a realm host is refused even when the client already has it", asy
   assert.equal(t.rows('SELECT "redirectUris" FROM "oauthClient"')[0].redirectUris, JSON.stringify(["https://app.example.test/cb"]));
   assert.deepEqual((await updateRedirects(t.env, PRINCIPAL, { clientId, redirectUris: [BETA] })).redirectUris, [BETA]);
 });
+
+test("an explicit sign-in scope set excludes refresh and starts disabled in the provider insert", async () => {
+  const t = setup();
+  const { sealTo } = await sealKey();
+  const scopes = ["openid", "profile", "email"];
+  const args = registerArgs(sealTo, { scopes });
+  const first = await registerClient(t.env, t.auth, PRINCIPAL, args);
+
+  assert.equal(t.calls[0].body.scope, scopes.join(" "));
+  assert.deepEqual(t.calls[0].body.grant_types, ["authorization_code"]);
+  assert.equal(t.calls[0].body.require_pkce, true);
+  assert.deepEqual(t.inserted, [1]);
+  assert.equal((await registerClient(t.env, t.auth, PRINCIPAL, args)).clientId, first.clientId);
+  await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, { ...args, scopes: ["openid"] }), /scopes/);
+
+  for (const invalid of [["profile"], ["openid", "nathan:admin"], ["openid", "openid"], []])
+    await assert.rejects(registerClient(t.env, t.auth, PRINCIPAL, { ...args, stage: "bad", scopes: invalid }), /scopes/);
+  assert.equal(t.calls.length, 1);
+});
+
+const SERVICE_AUDIENCE = "https://api.example.test/v1";
+
+function serviceSetup() {
+  const t = setup();
+  t.env.NATHAN_SECURITY_PROFILE = "standard";
+  t.env.NATHAN_AGENTS_ENABLED = "true";
+  t.env.NATHAN_ADMIN_EMAILS = "admin@example.test";
+  t.env.NATHAN_MCP_WRITE_ENABLED = "true";
+  t.run("INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES ('codes','codes.example.test','[]',1)");
+  t.run("INSERT INTO nathan_token_audiences(identifier,app_id,created_by) VALUES (?,'codes',?)", SERVICE_AUDIENCE, ADMIN);
+
+  for (const resource of [SERVICE_AUDIENCE, ORIGIN + "/directory"])
+    t.run("INSERT INTO oauthResource(id,identifier,name,createdAt) VALUES (?,?,?,0)", crypto.randomUUID(), resource, resource);
+  t.run("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk','key',?,'cred',0,'singleDevice',0)", ADMIN);
+  t.run("INSERT INTO nathan_admin_assurance(session_id,user_id,method) VALUES (?,?,'passkey')", PRINCIPAL.sessionId, ADMIN);
+
+  return t;
+}
+
+async function makeService(t, kind) {
+  const { sealTo } = await sealKey();
+  const name = "Test " + kind;
+  const tool = "nathan_" + kind + "_client_create";
+  const args = { name, sealTo, ...(kind === "machine" && { audience: SERVICE_AUDIENCE }) };
+  const input = { ...args, confirm: requiredConfirm(tool, args) };
+  const create = kind === "machine" ? createMachineClient : createSealedDirectoryClient;
+  const made = await create(t.env, t.auth, PRINCIPAL, input);
+
+  return { made, tool, input };
+}
+
+for (const kind of ["machine", "directory"]) {
+  test("MCP " + kind + " creation and sealed pickup never activate the credential", async () => {
+    const t = serviceSetup();
+    const { made } = await makeService(t, kind);
+    assert.equal(made.disabled, true);
+    assert.equal((await clientApprovalStatus(t.env, made.clientId)).needsPlan, true);
+    assert.deepEqual(t.inserted, [1]);
+    assertNoSecret(t, t.secrets, made);
+
+    const pickup = await fakeIssuer(t)(ORIGIN + "/mcp/handoff", {
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ handoff: made.handoff.id })
+    });
+
+    assert.equal(pickup.status, 200);
+    assert.equal(t.rows("SELECT disabled FROM oauthClient")[0].disabled, 1);
+    await assert.rejects(setOAuthClientDisabledWithMcp(t.env, made.clientId, false, ADMIN), /approved plan/);
+    assert.throws(() => t.run("UPDATE oauthClient SET disabled=NULL WHERE clientId=?", made.clientId), /approved plan/);
+    assert.equal(t.rows("SELECT disabled FROM oauthClient")[0].disabled, 1);
+  });
+
+  test(kind + " provisioning is a high risk plan step and activation binds the client and its resource", async () => {
+    const t = serviceSetup();
+    const { planSteps, stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+    const { checkToolInput } = await import("../src/auth/mcp.ts");
+    const check = (tool, args) => checkToolInput(t.env, tool, args);
+    const { made, tool, input } = await makeService(t, kind);
+    const [creation] = await planSteps(t.env, [{ tool, arguments: input }], check);
+    assert.equal(creation.tier, "high");
+    await assert.rejects(planSteps(t.env, [{ tool, arguments: { ...input, sealTo: { ...input.sealTo, d: "private" } } }], check));
+    const args = { clientId: made.clientId, disabled: false, confirm: "CONFIRM ENABLE " + made.clientId };
+    const [step] = await planSteps(t.env, [{ tool: "nathan_client_set_disabled", arguments: args }], check);
+    assert.equal(step.tier, "high");
+    assert.match(step.description, new RegExp(kind));
+    t.run("DELETE FROM oauthClientResource WHERE clientId=?", made.clientId);
+    assert.notEqual(await stepFingerprint(t.env, step.tool, args), step.fingerprint);
+  });
+}
+
+test("agent retries bind the whole existing client and refuse incompatible registrations", async () => {
+  const t = serviceSetup();
+  const { planSteps, stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+  const { checkToolInput } = await import("../src/auth/mcp.ts");
+  const { sealTo } = await sealKey();
+  const args = registerArgs(sealTo);
+  const makePlan = input => planSteps(t.env, [{ tool: "nathan_client_register", arguments: input }], (name, a) => checkToolInput(t.env, name, a));
+  const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, args);
+  const [step] = await makePlan(args);
+  t.run("UPDATE oauthClient SET disabled=0 WHERE clientId=?", clientId);
+  assert.notEqual(await stepFingerprint(t.env, step.tool, args), step.fingerprint);
+  await assert.rejects(makePlan({ ...args, redirectUris: [PROD] }), /existing|registered/);
+  await assert.rejects(makePlan({ ...args, scopes: ["openid", "profile"] }), /existing|registered/);
+  const publicArgs = { ...args, clientType: "public" };
+  delete publicArgs.sealTo;
+  await assert.rejects(makePlan(publicArgs), /existing|registered/);
+  await assert.rejects(makePlan({ ...args, sealTo: { ...sealTo, d: "private" } }));
+});
+
+test("plans refuse administrator MCP client changes and live token audience registration", async () => {
+  const t = serviceSetup();
+  const { planSteps } = await import("../src/auth/agents/plan-steps.ts");
+  const { checkToolInput } = await import("../src/auth/mcp.ts");
+
+  const call = (tool, args) => planSteps(t.env, [{ tool, arguments: { ...args, confirm: requiredConfirm(tool, args) } }],
+    (name, a) => checkToolInput(t.env, name, a));
+
+  await assert.rejects(call("nathan_client_set_disabled", { clientId: "nathan-mcp", disabled: true }), /[Aa]dmin/);
+  await assert.rejects(call("nathan_client_update_redirects", { clientId: "nathan-mcp", redirectUris: [BETA] }), /[Aa]dmin/);
+  await assert.rejects(call("nathan_token_audience_register", { identifier: SERVICE_AUDIENCE, app: "codes" }), /cannot be used/);
+});
+
+async function runningPlan(t, tool, args) {
+  const { planSteps, planDigest } = await import("../src/auth/agents/plan-steps.ts");
+  const { runPlanStep, checkToolInput } = await import("../src/auth/mcp.ts");
+  const [step] = await planSteps(t.env, [{ tool, arguments: args }], (name, a) => checkToolInput(t.env, name, a));
+  const planId = "pln_" + crypto.randomUUID(), agentId = "agt_" + crypto.randomUUID();
+  const digest = await planDigest(planId, agentId, "Enable", [step]);
+  const principal = { ...PRINCIPAL, clientId: "agent:" + agentId, expiresAt: Math.floor(Date.now() / 1000) + 60 };
+  const context = { planId, index: 0, fingerprint: step.fingerprint };
+  const run = (index = 0, env = t.env) => runPlanStep(step.tool, args, env, t.auth, principal, { ...context, index });
+
+  // Seed the executor state. The real assertion ceremony is exercised in agents.test.mjs.
+  t.run("INSERT INTO nathan_agents(id,owner_user_id,name,host,jkt,public_jwk,state) VALUES (?,?,'codes','device',?,'{}','active')",
+    agentId, ADMIN, "a".repeat(43));
+  t.run("INSERT INTO nathan_agent_plans(id,agent_id,summary,steps,digest,tier,state,created_at,expires_at,decided_by) " +
+    "VALUES (?,?,'Enable',?,?,?,'running',unixepoch(),unixepoch()+60,?)", planId, agentId, JSON.stringify([step]), digest, step.tier, ADMIN);
+
+  const approve = value => t.run("INSERT INTO nathan_agent_decisions(token_digest,request_digest,plan_id,agent_id,user_id,decision,credential_id,challenge,assertion) " +
+    "VALUES (?,?,?,?,?,'approve','cred','challenge','{}')", "a".repeat(64), value, planId, agentId, ADMIN);
+
+  return { context, run, approve, digest, planId, agentId };
+}
+
+for (const kind of ["machine", "directory", "sign-in"]) {
+  test(kind + " handoff rechecks the running plan after the provider inserts the disabled client", async () => {
+    const { forStep } = await import("../src/auth/agents/commit.ts");
+    const { stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+    const { sealTo } = await sealKey();
+    const tool = kind === "sign-in" ? "nathan_client_register" : "nathan_" + kind + "_client_create";
+
+    const args = kind === "sign-in" ? registerArgs(sealTo) :
+      { name: "Bound " + kind, sealTo, ...(kind === "machine" && { audience: SERVICE_AUDIENCE }) };
+
+    const input = { ...args, confirm: requiredConfirm(tool, args) };
+
+    for (const revoke of [true, false]) {
+      const t = serviceSetup();
+      const { context, run, approve, digest } = await runningPlan(t, tool, input);
+      approve(digest);
+      const scoped = forStep(t.env, ADMIN, ADMIN, context);
+      assert.equal(await stepFingerprint(scoped, tool, input), context.fingerprint);
+      const create = t.auth.api.adminCreateOAuthClient;
+
+      t.auth.api.adminCreateOAuthClient = async request => {
+        const made = await create(request);
+
+        if (revoke) t.run("UPDATE nathan_agents SET generation=generation+1");
+
+        return made;
+      };
+
+      if (revoke) {
+        await assert.rejects(run(0, scoped));
+        assert.deepEqual(t.rows("SELECT id FROM nathan_mcp_secret_handoffs"), []);
+        assert.deepEqual(t.rows("SELECT clientId FROM oauthClient WHERE disabled IS NOT 1"), []);
+      } else {
+        const made = await run(0, scoped);
+        assert.equal(made.disabled, true);
+        assert.deepEqual(t.rows("SELECT id FROM nathan_mcp_secret_handoffs"), [{ id: made.handoff.id }]);
+      }
+
+      assert.deepEqual(t.inserted, [1]);
+    }
+  });
+}
+
+test("activation checks the exact running plan and consumes its permission in the same batch", async () => {
+  const t = serviceSetup();
+  const { made: { clientId } } = await makeService(t, "machine");
+  const args = { clientId, disabled: false, confirm: "CONFIRM ENABLE " + clientId };
+  const { run, approve, digest, planId } = await runningPlan(t, "nathan_client_set_disabled", args);
+  await assert.rejects(run(), /approved plan/);
+  approve("b".repeat(64));
+  await assert.rejects(run(), /approved plan/);
+  t.run("UPDATE nathan_agent_decisions SET request_digest=?", digest);
+  await assert.rejects(run(1), /approved plan/);
+  assert.equal(t.rows("SELECT disabled FROM oauthClient")[0].disabled, 1);
+  const activation = await run();
+  assert.equal(activation.disabled, false);
+  assert.equal((await clientApprovalStatus(t.env, clientId)).needsPlan, false);
+  assert.equal(t.rows("SELECT disabled FROM oauthClient")[0].disabled, 0);
+  assert.equal(t.rows("SELECT enable_plan FROM nathan_mcp_service_clients")[0].enable_plan, null);
+  assert.equal(t.rows("SELECT target FROM nathan_security_audit WHERE action='oauth_client_enable'")[0].target, clientId + " plan=" + planId + " step=0");
+  t.run("UPDATE oauthClient SET disabled=1");
+  await assert.rejects(run(), /changed/);
+  assert.equal(t.rows("SELECT disabled FROM oauthClient")[0].disabled, 1);
+});
+
+for (const tool of ["nathan_client_set_disabled", "nathan_client_update_redirects"]) {
+  test(tool + " rechecks the client revision, resource links and approval flags in the write transaction", async () => {
+    const { forStep } = await import("../src/auth/agents/commit.ts");
+    const { stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+    const { sealTo } = await sealKey();
+    const enable = tool === "nathan_client_set_disabled";
+
+    for (const drift of ["credential", "resource", "approval", "none"]) {
+      const t = serviceSetup();
+      const { clientId } = await registerClient(t.env, t.auth, PRINCIPAL, registerArgs(sealTo));
+      const change = enable ? { clientId, disabled: false } : { clientId, redirectUris: [PROD] };
+      const args = { ...change, confirm: requiredConfirm(tool, change) };
+      const { context, run, approve, digest } = await runningPlan(t, tool, args);
+      approve(digest);
+      const scoped = forStep(t.env, ADMIN, ADMIN, context);
+      assert.equal(await stepFingerprint(scoped, tool, args), context.fingerprint);
+      const batch = t.env.DB.batch.bind(t.env.DB);
+      let checked = false;
+
+      t.env.DB.batch = async statements => {
+        const guards = statements.filter(s => s.sql.startsWith("INSERT INTO nathan_group_operation_assertions"));
+
+        if (guards.length) {
+          checked = true;
+          const [client] = t.rows("SELECT clientSecret FROM oauthClient");
+          assert.ok(!JSON.stringify(guards.map(g => g.params)).includes(client.clientSecret));
+
+          if (drift === "credential") t.run("UPDATE oauthClient SET clientSecret='rotated'");
+
+          if (drift === "resource") t.run("INSERT INTO oauthClientResource(id,clientId,resourceId) VALUES ('link',?,?)", clientId, SERVICE_AUDIENCE);
+
+          if (drift === "approval") t.run("UPDATE nathan_mcp_client_registrations SET studio_enable_required=1");
+        }
+
+        return batch(statements);
+      };
+
+      if (drift === "none") await run(0, scoped);
+      else await assert.rejects(run(0, scoped), /CHECK constraint/);
+      assert.equal(checked, true);
+      const [current] = t.rows("SELECT disabled,redirectUris FROM oauthClient");
+      assert.equal(current.disabled, drift === "none" && enable ? 0 : 1);
+      assert.deepEqual(JSON.parse(current.redirectUris), [drift === "none" && !enable ? PROD : BETA]);
+    }
+  });
+}
+
+async function custodyFixture(context, kind = "sign-in") {
+  const { forStep } = await import("../src/auth/agents/commit.ts");
+  const { stepFingerprint } = await import("../src/auth/agents/plan-steps.ts");
+  const { sha256Hex, thumbprint } = await import("../src/auth/agents/proofs.ts");
+  const { handleAgentApi } = await import("../src/auth/agents/api.ts");
+  const { pickupAgentHandoff } = await import("../src/auth/agents/custody.ts");
+  const t = serviceSetup();
+  const keyDir = await mkdtemp(join(tmpdir(), "nathan-custody-"));
+  context.after(() => rm(keyDir, { recursive: true, force: true }));
+  const { sealTo, keyThumbprint } = await makeKey({ keyDir });
+  const tool = kind === "sign-in" ? "nathan_client_register" : "nathan_" + kind + "_client_create";
+  const args = kind === "sign-in" ? registerArgs(sealTo) : { name: "Service", sealTo, ...(kind === "machine" && { audience: SERVICE_AUDIENCE }) };
+  const input = { ...args, confirm: requiredConfirm(tool, args) };
+  const plan = await runningPlan(t, tool, input);
+  const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+  const device = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]);
+  const sender = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]);
+  const jwk = await crypto.subtle.exportKey("jwk", device.privateKey);
+  const { kty, crv, x, y, d } = jwk;
+  const deviceKey = { kty, crv, x, y };
+  const jkt = await thumbprint(deviceKey);
+
+  await writeFile(join(keyDir, "id.example.test.json"), JSON.stringify({
+    origin: ORIGIN, agentId: plan.agentId, privateJwk: { ...deviceKey, d }
+  }), { mode: 0o600 });
+  t.run("UPDATE nathan_agents SET jkt=?,public_jwk=?", jkt, JSON.stringify(deviceKey));
+  plan.approve(plan.digest);
+  const agent = { id: plan.agentId, generation: 0, owner_user_id: ADMIN, jkt };
+  const messages = [], nonces = new Set();
+  const receiptId = "rcp_" + crypto.randomUUID();
+  const encoder = new TextEncoder();
+
+  t.env.NATHAN_LLAVERO_SIGNING_KEY = JSON.stringify(await crypto.subtle.exportKey("jwk", sender.privateKey));
+  t.env.NATHAN_LLAVERO_TENANT = "test-tenant";
+  t.env.LLAVERO_HANDOFFS = { fetch: async request => {
+    const url = new URL(request.url);
+    const body = await request.text();
+    const headers = request.headers;
+    const timestamp = headers.get("X-Llavero-Timestamp"), nonce = headers.get("X-Llavero-Nonce");
+    const signature = Buffer.from(headers.get("X-Llavero-Signature"), "base64url");
+    const bytes = encoder.encode(["llavero-executor/v1", "POST", url.pathname, "nathan", timestamp, nonce, await sha256Hex(body)].join("\n"));
+    assert.equal(url.origin, "https://llavero.internal");
+    assert.equal(request.method, "POST");
+    assert.equal(headers.get("X-Llavero-Executor"), "nathan");
+    assert.match(nonce, /^[A-Za-z0-9_-]{32}$/);
+    assert.ok(Math.abs(Date.now() - Number(timestamp)) < 60000 && !nonces.has(nonce));
+    nonces.add(nonce);
+    assert.ok(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, sender.publicKey, signature, bytes));
+    const message = JSON.parse(body);
+    messages.push(message);
+
+    if (url.pathname.endsWith("/deposit")) {
+      if (messages.length === 1) throw Error("Lost deposit acknowledgement");
+      assert.ok(JSON.stringify(messages[0]) === body);
+
+      return Response.json({ receiptId });
+    }
+
+    assert.equal(url.pathname, "/v1/nathan/handoffs/pickup");
+    const { sealed, ...binding } = messages[0];
+    assert.deepEqual(message, { ...binding, receiptId });
+
+    return Response.json({ sealed, clientId: binding.clientId, keyThumbprint: binding.keyThumbprint });
+  } };
+
+  const create = async (state = "completed") => {
+    const scoped = forStep(t.env, ADMIN, ADMIN, plan.context);
+    assert.equal(await stepFingerprint(scoped, tool, input), plan.context.fingerprint);
+    const result = await plan.run(0, scoped);
+    // The service must have checkpointed the actual receipt with the handoff.
+    assert.deepEqual(JSON.parse(t.rows("SELECT result FROM nathan_agent_plans")[0].result), [{ index: 0, outcome: "succeeded", result }]);
+    t.run("UPDATE nathan_agent_plans SET state=?", state);
+
+    return result;
+  };
+
+  const fetchImpl = (url, init) => url.startsWith(ORIGIN + "/agents/") ?
+    handleAgentApi(new Request(url, init), t.env) : fakeIssuer(t)(url, init);
+
+  const pickup = (handoff, patch = {}) => pickupAgentHandoff(t.env, { ...agent, ...patch }, { handoff });
+
+  return { t, keyDir, keyThumbprint, agent, messages, create, fetchImpl, pickup };
+}
+
+test("Llavero pickup verifies scoped DPoP and delivers a committed step after a later failure exactly once", async context => {
+  const { t, keyDir, keyThumbprint, agent, messages, create, fetchImpl, pickup } = await custodyFixture(context);
+  const made = await create("failed");
+  const { id } = made.handoff;
+  const [deposit] = messages;
+  assert.equal(messages.length, 2);
+  assert.equal(made.handoff.pickup, ORIGIN + "/agents/handoff");
+  assert.equal(deposit.issuer, ISSUER);
+  assert.equal(deposit.agentId, agent.id);
+  assert.equal(deposit.tenant, "test-tenant");
+  assert.equal(deposit.keyThumbprint, keyThumbprint);
+  assert.equal(deposit.handoffId, id);
+  assert.equal(deposit.expiresAt, made.handoff.expiresAt);
+  assert.equal(deposit.clientId, made.clientId);
+  assert.ok(!JSON.stringify(messages).includes(t.secrets[0]));
+  assert.deepEqual(t.rows("SELECT * FROM nathan_mcp_secret_handoffs"), []);
+  assertNoSecret(t, [...t.secrets, deposit.sealed], made, t.rows("SELECT * FROM nathan_agent_handoffs"), t.rows("SELECT result FROM nathan_agent_plans"));
+
+  assert.equal((await pickup(id, { id: "agt_other" })).status, 404);
+  assert.equal((await pickup(id, { generation: 1 })).status, 404);
+  assert.equal((await fetchImpl(ORIGIN + "/agents/handoff", { method: "POST", body: JSON.stringify({ handoff: id }) })).status, 401);
+  assert.equal(messages.length, 2);
+  let installed = false;
+
+  const receipt = await deliver({ handoff: id, issuer: ISSUER, stage: "staging", app: "levelforge", apply: true,
+    "agent-dir": keyDir, "key-dir": keyDir, "client-id": made.clientId, "key-thumbprint": keyThumbprint },
+  { fetchImpl, install: async entries => { installed = entries[2][1] === t.secrets[0]; } });
+
+  assert.ok(installed);
+  assert.equal((await pickup(id)).status, 404);
+  assert.equal(messages.length, 3);
+  assertNoSecret(t, [...t.secrets, deposit.sealed], receipt);
+});
+
+test("Llavero receipts for directory and machine clients preserve disabled-first activation", async context => {
+  for (const kind of ["machine", "directory"]) {
+    const { t, create, pickup } = await custodyFixture(context, kind);
+    const made = await create("stopped");
+    assert.equal(made.disabled, true);
+    assert.equal(t.rows("SELECT sealed FROM nathan_mcp_service_clients")[0].sealed, 1);
+    const response = await pickup(made.handoff.id);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("Cache-Control"), /no-store/);
+    assert.throws(() => t.run("UPDATE oauthClient SET disabled=0"), /approved plan/);
+  }
+});
+
+test("Llavero refuses revoked clients, revoked hosts and partial configuration without local fallback", async context => {
+  for (const change of ["UPDATE oauthClient SET clientSecret='rotated'", "DELETE FROM oauthClient",
+    "UPDATE nathan_agents SET state='suspended'", "UPDATE nathan_agents SET host='other'",
+    "UPDATE nathan_agent_handoffs SET expires_at=0", "UPDATE nathan_agent_plans SET state='voided'"]) {
+    const { t, create, pickup, messages } = await custodyFixture(context);
+    const made = await create();
+    t.run(change);
+    assert.equal((await pickup(made.handoff.id)).status, 404);
+    assert.equal(messages.length, 2);
+  }
+
+  const { t, create } = await custodyFixture(context);
+  delete t.env.LLAVERO_HANDOFFS;
+  await assert.rejects(create(), /deposit unavailable/);
+  assert.deepEqual(t.rows("SELECT * FROM nathan_mcp_secret_handoffs"), []);
+  assert.deepEqual(t.rows("SELECT * FROM nathan_agent_handoffs"), []);
+});
+
+test("Llavero preserves the committed receipt for pickup when the subsequent plan audit fails", async context => {
+  const { t, create, pickup, messages } = await custodyFixture(context);
+  t.run("CREATE TRIGGER block_step_audit BEFORE INSERT ON nathan_security_audit " +
+    "WHEN NEW.action='mcp_write' AND NEW.outcome='succeeded_agent_plan' BEGIN SELECT RAISE(ABORT,'audit failure'); END");
+  await assert.rejects(create(), /audit failure/);
+  const [plan] = t.rows("SELECT id,state,result FROM nathan_agent_plans");
+  assert.equal(plan.state, "running");
+  const [receipt] = JSON.parse(plan.result);
+  assert.equal(receipt.outcome, "succeeded");
+  assert.equal(receipt.result.clientId, messages[0].clientId);
+  assert.equal(receipt.result.handoff.id, messages[0].handoffId);
+  assert.match(receipt.result.deliver, /--agent-dir/);
+  assertNoSecret(t, [...t.secrets, messages[0].sealed], plan);
+  assert.equal((await pickup(receipt.result.handoff.id)).status, 404);
+  t.run("UPDATE nathan_agent_plans SET state='failed' WHERE id=?", plan.id);
+  assert.equal((await pickup(receipt.result.handoff.id)).status, 200);
+  assert.equal((await pickup(receipt.result.handoff.id)).status, 404);
+});
+
+test("Llavero receipt persistence failure rolls back the registration and its local pickup authority", async context => {
+  const { t, create, pickup, messages } = await custodyFixture(context);
+  t.run("CREATE TRIGGER block_receipt BEFORE UPDATE OF result ON nathan_agent_plans BEGIN SELECT RAISE(ABORT,'receipt failure'); END");
+  await assert.rejects(create(), /receipt failure/);
+  assert.deepEqual(t.rows("SELECT * FROM nathan_agent_handoffs"), []);
+  assert.deepEqual(t.rows("SELECT * FROM nathan_mcp_client_registrations"), []);
+  assert.deepEqual(t.rows("SELECT clientId FROM oauthClient"), []);
+  assert.equal((await pickup(messages[0].handoffId)).status, 404);
+});
+
+for (const kind of ["sign-in", "machine", "directory"]) {
+  test("Llavero keeps the " + kind + " client and receipt after a lost D1 acknowledgement", async context => {
+    const { t, create, pickup, messages } = await custodyFixture(context, kind);
+    const batch = t.env.DB.batch.bind(t.env.DB);
+    let committed = 0;
+    t.env.DB.batch = async writes => {
+      const results = await batch(writes);
+
+      if (writes.some(s => s.sql.startsWith("INSERT INTO nathan_agent_handoffs"))) {
+        committed++;
+        throw Error("Lost response after commit");
+      }
+
+      return results;
+    };
+
+    await assert.rejects(create(), /reconcil/i);
+    assert.equal(committed, 1);
+    assert.equal(t.calls.length, 1);
+    const [plan] = t.rows("SELECT id,state,result FROM nathan_agent_plans");
+    const [receipt] = JSON.parse(plan.result);
+    assert.equal(receipt.outcome, "succeeded");
+    assert.equal(receipt.result.clientId, messages[0].clientId);
+    assert.equal(receipt.result.handoff.id, messages[0].handoffId);
+    assert.deepEqual(t.rows("SELECT clientId,disabled FROM oauthClient"), [{ clientId: receipt.result.clientId, disabled: 1 }]);
+    assert.deepEqual(t.rows("SELECT outcome FROM nathan_security_audit WHERE action='mcp_write'"), [{ outcome: "reconciliation_required" }]);
+    assert.deepEqual(t.rows("SELECT outcome FROM nathan_security_audit WHERE outcome IN ('failed','failed_removed')"), []);
+    assertNoSecret(t, [...t.secrets, messages[0].sealed], plan);
+    t.run("UPDATE nathan_agent_plans SET state='failed' WHERE id=?", plan.id);
+    assert.equal((await pickup(receipt.result.handoff.id)).status, 200);
+    assert.equal((await pickup(receipt.result.handoff.id)).status, 404);
+  });
+}

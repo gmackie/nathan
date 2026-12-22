@@ -1,4 +1,5 @@
-import { appAccess, appProfile } from "./app-claims";
+import { planBatch } from "./agents/commit.ts";
+import { appAccess, appProfile, type TenantGrant } from "./app-claims";
 import { allowedCustomerSubject } from "./app-operator";
 /**
  * NATH-13: roles and minimal RBAC in the identity Worker. Reads go through the one evaluator in
@@ -7,6 +8,7 @@ import { allowedCustomerSubject } from "./app-operator";
  */
 import type { AuthEnv } from "./env";
 import { audit } from "./admin-service";
+import { appPermissionChangeStatements } from "../shared/mcp-permission-change.mjs";
 import { ACCESS_MODES, isAppId, isGroupId, isPermissionKey, isRoleKey, isSubjectId } from "../shared/policy.mjs";
 import { accessQueries, decideFromRows, directoryQueries, directoryView, changeQueries, changePage, INACTIVE_PROVISIONS, revokedMembership,
   changeStatement, auditStatement, pruneChangeStatements, parseQualifiedSubject } from "../shared/rbac-store.mjs";
@@ -14,7 +16,15 @@ import { validateManifest, currentStateQueries, currentState, planSync, syncStat
   permissionDelete, roleUpsert, roleDelete, accessModeUpdate, isDescription, MAX_APP_PERMISSIONS, MAX_APP_ROLES } from "../shared/rbac-manifest.mjs";
 
 type Statement = { sql: string; params: unknown[] };
-export type AccessResult = { allowed: boolean; reason: string; roles: string[]; permissions: string[]; email: string | null; observedAt: string };
+
+export type AccessResult = { allowed: boolean; reason: string; roles: string[]; permissions: string[]; email: string | null; observedAt: string;
+  /** The user's groups that hold a grant on this application (empty unless allowed). */
+  groups?: string[];
+  /** Each granted role's permissions, so a gateway can drop roles an agent's scopes do not cover. */
+  roleDefinitions?: GrantedRole[] };
+
+/** A role the user holds on the app, with the permissions it gives. */
+export type GrantedRole = { role: string; permissions: string[] };
 
 const MAX_GROUPS = 500;
 const prepare = (env: AuthEnv, s: Statement) => env.DB.prepare(s.sql).bind(...s.params);
@@ -26,16 +36,52 @@ export function issuerOf(env: AuthEnv) {
   return new URL(env.NATHAN_ISSUER).origin + "/api/auth";
 }
 
+/**
+ * Groups for the gateway principal's `groups` claim. Only groups whose grant on this app
+ * gave the user one of `roles` (the grants query already keeps the user's own groups on this app),
+ * so an upstream never learns memberships unrelated to it.
+ */
+function appGroups(grants: { role: string; principalType: string; principalId: string }[], roles: string[], tenantGrants: TenantGrant[] = []): string[] {
+  const held = new Set(roles);
+  const groups = new Set<string>();
+
+  for (const g of grants) if (g.principalType === "group" && held.has(g.role) && isGroupId(g.principalId)) groups.add(g.principalId);
+
+  // A group with an active tenant grant on one of this app's tenants counts too. The grants come
+  // from nathan_effective_tenant_grants for this app and person: the person is a member, the
+  // tenant is not disabled, and the role is a recognised tenant role (a revoked grant is gone).
+  for (const g of tenantGrants) if (g.principalType === "group" && isGroupId(g.principalId)) groups.add(g.principalId);
+
+  return [...groups].sort().slice(0, 64);
+}
+
+/** The permissions of each role in `roles`, from the role definition rows of {@link accessQueries}. */
+function grantedRoles(rows: { key: string; permission: string | null }[], roles: string[]): GrantedRole[] {
+  return roles.map(role => ({ role, permissions: rows.flatMap(row => row.key === role && row.permission ? [row.permission] : []) }));
+}
+
 /** Effective access of a Nathan user (OIDC `sub` of a public-subject client) to one application. */
 export async function resolveAccess(env: AuthEnv, applicationId: unknown, subject: unknown): Promise<AccessResult> {
   const observedAt = new Date().toISOString();
   if (!isAppId(applicationId) || !isSubjectId(subject))
     return { allowed: false, reason: "invalid_input", roles: [], permissions: [], email: null, observedAt };
+
+  // SAFETY: isAppId and isSubjectId accepted both values just above.
   if (await appProfile(env, applicationId as string)) {
-    const { decision, user, observedAt } = await appAccess(env, applicationId as string, subject as string);
+    // SAFETY: as above, both ids were validated before this branch.
+    const { decision, user, observedAt, input, tenantGrants } = await appAccess(env, applicationId as string, subject as string);
+
     if (user && user.emailVerified !== 1)
       return { ...revokedMembership(), email: null, observedAt };
-    return { ...decision, email: decision.allowed ? user?.email ?? null : null, observedAt };
+
+    // Same groups and role definitions as an app without a claim profile, so the gateway's agent
+    // narrowing and groups claim work for these apps too (a tenant-only person gets its groups).
+    const definitions = new Map(input.roles.map(r => [r.key, r.permissions]));
+
+    return { ...decision, email: decision.allowed ? user?.email ?? null : null,
+      groups: decision.allowed ? appGroups(input.grants, decision.roles, tenantGrants) : [],
+      roleDefinitions: decision.allowed ? decision.roles.map(role => ({ role, permissions: [...(definitions.get(role) ?? [])] })) : [],
+      observedAt };
   }
   if (env.NATHAN_APP_ORIGIN && env.NATHAN_APP_ID === applicationId && !await allowedCustomerSubject(env,subject as string))
     return { allowed: false, reason: "application_denied", roles: [], permissions: [], email: null, observedAt };
@@ -46,7 +92,10 @@ export async function resolveAccess(env: AuthEnv, applicationId: unknown, subjec
   if (rows.pop()?.length)
     return { ...revokedMembership(), email: null, observedAt };
   const decision = decideFromRows(rows as any);
-  return { ...decision, email: decision.allowed ? rows[1][0]?.email ?? null : null, observedAt };
+
+  return { ...decision, email: decision.allowed ? rows[1][0]?.email ?? null : null,
+    groups: decision.allowed ? appGroups(rows[3], decision.roles) : [],
+    roleDefinitions: decision.allowed ? grantedRoles(rows[4], decision.roles) : [], observedAt };
 }
 
 /** Directory view of a principal keyed by `<issuer>#<sub>`; null when the subject is unknown. */
@@ -73,6 +122,7 @@ export async function rbacOverview(env: AuthEnv, appId: unknown) {
   if (!isAppId(appId)) throw Error("Invalid application id");
   const [apps, permissions, roles, links, grants] = await read(env, [
     { sql: "SELECT id, hostname, enabled, access_mode AS accessMode FROM nathan_applications WHERE id=?", params: [appId] },
+    // SAFETY: isAppId accepted appId at the top of this function.
     ...currentStateQueries(appId as string).slice(1, 4),
     { sql: "SELECT g.id, g.role_key AS role, g.principal_type AS principalType, g.principal_id AS principalId, g.created_by AS createdBy, g.created_at AS createdAt, " +
         "CASE g.principal_type WHEN 'user' THEN (SELECT \"email\" FROM \"user\" WHERE \"id\"=g.principal_id) ELSE (SELECT name FROM nathan_groups WHERE id=g.principal_id) END AS label " +
@@ -115,7 +165,7 @@ async function auditFailure(env: AuthEnv, actor: string, action: string, target:
 /** One atomic batch: the change, its change-feed row and the success audit. A failure is audited separately. */
 async function commit(env: AuthEnv, actor: string, action: string, target: string, statements: Statement[], change: Omit<Change, "actor">) {
   try {
-    await env.DB.batch([...statements, changeStatement({ ...change, actor }), auditStatement(actor, action, target, "succeeded")].map(s => prepare(env, s)));
+    await planBatch(env,[...statements, changeStatement({ ...change, actor }), auditStatement(actor, action, target, "succeeded")].map(s => prepare(env, s)));
   } catch (error) {
     await auditFailure(env, actor, action, target, error);
     throw error;
@@ -185,6 +235,19 @@ export async function applyRbacOperation(env: AuthEnv, body: any, actor: string)
     throw error;
   }
 }
+/**
+ * A permission is a scope of every MCP server of the application, so it may not take a name that one
+ * of them uses as its Full access marker or an alias name. (The write's batch refuses it too, in SQL,
+ * for callers such as the CLI that never come through here.)
+ */
+
+async function refuseReservedMcpName(env: AuthEnv, app: string, key: string) {
+  const taken = await env.DB.prepare("SELECT identifier FROM nathan_mcp_resources WHERE app_id=? AND (full_scope IS ? OR " +
+    "(json_valid(aliases) AND EXISTS (SELECT 1 FROM json_each(aliases) WHERE key=?))) LIMIT 1").bind(app, key, key).first<{ identifier: string }>();
+
+  if (taken) throw Error("Invalid permission " + key + ": the MCP server " + taken.identifier + " of this application uses it as its Full access marker or an alias name");
+}
+
 async function applyOperation(env: AuthEnv, body: any, actor: string): Promise<Record<string, unknown>> {
   const op = body?.op;
   if (!RBAC_OPERATIONS.includes(op)) throw Error("Unknown RBAC operation");
@@ -205,14 +268,25 @@ async function applyOperation(env: AuthEnv, body: any, actor: string): Promise<R
     const exists = await count(env, "SELECT count(*) AS n FROM nathan_rbac_permissions WHERE app_id=? AND key=?", app, body.key);
     if (!exists && await count(env, "SELECT count(*) AS n FROM nathan_rbac_permissions WHERE app_id=?", app) >= MAX_APP_PERMISSIONS)
       throw Error("Too many permissions");
-    await commit(env, actor, "rbac_permission_upsert", app + ":" + body.key, [permissionUpsert(app, body.key, description(body.description), "studio")],
+
+    if (!exists) await refuseReservedMcpName(env, app, body.key);
+    // A permission is a scope of every MCP server of the application. Before it is written, whatever
+    // an earlier permission of that name left there (grants, prerequisites, aliases, consent texts,
+    // pending consent pages and codes) is cleared. The statements are guarded in SQL on the
+    // permission not existing as they run, so a description change of an existing one touches nothing.
+    await commit(env, actor, "rbac_permission_upsert", app + ":" + body.key, [
+      ...appPermissionChangeStatements(app, body.key, "created", actor),
+      ...permissionUpsert(app, body.key, description(body.description), "studio")],
       { kind: "permission.upserted", appId: app, detail: { key: body.key } });
     return { app, permission: body.key };
   }
   if (op === "permission.delete") {
     const app = await requireApp(env, body.app);
     if (!isPermissionKey(body.key)) throw Error("Invalid permission key");
-    await commit(env, actor, "rbac_permission_delete", app + ":" + body.key, [permissionDelete(app, body.key)],
+    // As Studio's scope.delete: every MCP server of the application stops holding, requiring or
+    // pending the name, so a permission created later under it is never granted unseen.
+    await commit(env, actor, "rbac_permission_delete", app + ":" + body.key,
+      [permissionDelete(app, body.key), ...appPermissionChangeStatements(app, body.key, "deleted", actor)],
       { kind: "permission.deleted", appId: app, detail: { key: body.key } });
     return { app, deleted: body.key };
   }
@@ -312,13 +386,17 @@ async function applyOperation(env: AuthEnv, body: any, actor: string): Promise<R
   const manifest = validateManifest(body.manifest);
   const prune = body.prune === true;
   const ops = planSync(currentState(await read(env, currentStateQueries(app))), manifest, { prune });
+
+  for (const op of ops) if (op.op === "permission.upsert" && op.created) await refuseReservedMcpName(env, app, op.key);
   if (body.dryRun === true) return { app, dryRun: true, ops };
+
   if (ops.some(o => o.op === "claim.upsert") && body.confirmClaim !== "CONFIRM KANBANGER " + app)
     throw Error("Explicit confirmation required to configure an application claim");
   if (prune && ops.some(o => o.op.endsWith(".delete")) && body.confirmPrune !== "CONFIRM PRUNE " + app)
     throw Error("Explicit confirmation required to prune");
   if (ops.some(o => o.op === "access_mode" && o.key === "any_signed_in") && body.confirm !== "CONFIRM ANY SIGNED IN " + app)
     throw Error("Explicit confirmation required for any-signed-in access");
+  // syncStatements carries the MCP clean-up for pruned and new permissions itself (the CLI runs it too).
   const statements = syncStatements(app, ops, actor);
   if (statements.length) {
     try { await env.DB.batch(statements.map(s => prepare(env, s))); }

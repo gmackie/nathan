@@ -84,3 +84,40 @@ The installer's first administrator is admitted without an invitation, in either
 - that account does not exist yet (`admin_user_id` is still empty).
 
 Legacy manual installations have no installer record (`NATHAN_BOOTSTRAP_REQUIRED` is not `true`). There, a proven address in `NATHAN_ADMIN_EMAILS` is admitted the same way. Admission never grants administrator rights; the bootstrap and grant flows do.
+
+## Application sign-up policies
+
+Migration 0073 lets an administrator add a policy for an individual application.
+Applications without a policy keep their current admission behavior. Adding a
+policy requires a verified email and at least one enrolled passkey on every
+application access check, including for existing accounts. Confirm that current
+members have enrolled before switching an application over.
+
+The issuer still controls account creation. On a dedicated installation, the
+pinned application also checks the address during customer sign-up, including
+directory provisioning. On a shared issuer, a client name or redirect cannot
+select a sign-up policy. The verifier checks the requested application's policy
+when evaluating access. Application admission creates no role or permission.
+An invitation-only issuer still requires its own invitation for a new account.
+
+Use the same administrator session, recent verification and same-origin JSON
+headers as other Identity Studio operations. Read the configured policies,
+invitations and restricted roles in `GET /studio/api/v1/admission` under
+`applications`. Send each change to `POST /studio/api/v1/admission`.
+
+| Operation | Example body |
+| --- | --- |
+| Open to all eligible accounts | `{"op":"app-policy","app":"wiki","mode":"open","domains":[],"confirm":"CONFIRM APP ADMISSION wiki open"}` |
+| Accept exact email domains | `{"op":"app-policy","app":"wiki","mode":"approved-domains","domains":["example.org"],"confirm":"CONFIRM APP ADMISSION wiki approved-domains example.org"}` |
+| Require an application invitation | `{"op":"app-policy","app":"wiki","mode":"invite","domains":[],"confirm":"CONFIRM APP ADMISSION wiki invite"}` |
+| Issue an invitation | `{"op":"app-invite","app":"wiki","email":"reader@example.org","days":7,"confirm":"CONFIRM APP INVITE wiki reader@example.org 7"}` |
+| Withdraw an invitation or accepted membership | `{"op":"app-revoke","app":"wiki","id":"<id>","confirm":"CONFIRM APP REVOKE wiki <id>"}` |
+| Require approval for future provisioning of a role | `{"op":"app-restrict-role","app":"wiki","role":"staff","confirm":"CONFIRM RESTRICT ROLE wiki staff"}` |
+
+Use lower-case, sorted, distinct domains in confirmations. Subdomains need a
+separate entry. Invitations are bound to the application and address for 1–30
+days. Nathan links an invitation to one account when both issuer factors are
+present. The linked account keeps membership until revocation, subject to current
+email, passkey and access checks. Revoke an old invitation before reissuing it.
+Changing a policy to `open` removes the additional address restriction and keeps
+both issuer factors mandatory.

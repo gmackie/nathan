@@ -69,6 +69,7 @@ test("a person's Account and Activity tabs have their own bookmarkable Studio li
 
 test("the audit log renders filters for actor, action, target, outcome and time, and audited export controls", () => {
   const html = ui.renderAudit();
+
   for (const label of ["Actor", "Action", "Target prefix", "Outcome", "From (UTC)", "To (UTC)", "Export CSV", "Export JSON"])
     assert.ok(html.includes(label), label);
   assert.doesNotMatch(html, /\sstyle=/i);

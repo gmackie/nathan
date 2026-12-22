@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 import { createLocalJWKSet, jwtVerify } from "jose";
-import { authWorker, cookiesOf, enrollAdmin, randomKey } from "./helpers.mjs";
+import { authWorker, bundle, cookiesOf, enrollAdmin, randomKey } from "./helpers.mjs";
 import { reviewCodeHash } from "../../src/shared/review-login.mjs";
 
 const HOST = "id.review.test", ORIGIN = "https://" + HOST, ISSUER = ORIGIN + "/api/auth";
@@ -12,7 +12,7 @@ const PARENT = "io.classcheck.parent:/oauth", DRIVER = "io.classcheck.driver:/oa
 const secret = randomKey() + randomKey();
 const messages = [], inbox = new EventEmitter();
 let mf, db, admin, parent, driver, web, sequence = 0;
-/** While set, the mail provider answers only once this promise resolves (publication stays pending). */
+/** Hold the mail provider until verification checks publication or the test releases it. */
 let hold = null;
 const sql = (s, ...p) => db.prepare(s).bind(...p).run();
 const one = (s, ...p) => db.prepare(s).bind(...p).first();
@@ -118,10 +118,19 @@ const audits = (action, outcome) => all("SELECT actor,target,outcome FROM nathan
 before(async () => {
   mf = await authWorker(HOST, { BETTER_AUTH_SECRET: secret, ENABLE_EMAIL_OTP: "true", RESEND_API_KEY: "test-sender", EMAIL_FROM: "nathan@review.test",
     NATHAN_ADMIN_EMAILS: "admin@example.test,listed@review.test" }, {
+    modules: [
+      { type: "ESModule", path: "tests/runtime/fixtures/review-worker.mjs" },
+      { type: "ESModule", path: bundle("auth") }
+    ],
+    serviceBindings: { TEST_PUBLICATION: async () => {
+      hold?.resolve();
+
+      return new Response(null, { status: 204 });
+    } },
     outboundService: async req => {
       assert.equal(req.url, "https://api.resend.com/emails");
       const mail = await req.json();
-      await hold;
+      await hold?.promise;
       messages.push(mail);
       inbox.emit(mail.to[0]);
       return Response.json({ id: crypto.randomUUID() });
@@ -191,15 +200,19 @@ test("a review code submitted before its flow is published still signs in (the c
   // A first request whose reservation has no subject yet, then a second browser whose new flow
   // id does not exist until publication replaces the first row: both refused before the fix.
   for (const round of [1, 2]) {
-    let release;
-    hold = new Promise(resolve => { release = resolve; });
-    const flow = await begin(parent, PARENT, email, { wait: false });
-    assert.equal(await delivered(email), round - 1, "publication is still pending");
-    const pending = submit(flow, code);
-    setTimeout(release, 400);
-    const { id } = await tokensFor(flow, await pending);
-    hold = null;
-    assert.equal(id.sub, subject);
+    hold = Promise.withResolvers();
+
+    try {
+      const flow = await begin(parent, PARENT, email, { wait: false });
+      assert.equal(await delivered(email), round - 1, "publication is still pending");
+      const response = await submit(flow, code);
+      assert.equal(response.headers.get("X-Test-Publication-Query"), "true", "a matching code checks publication");
+      const { id } = await tokensFor(flow, response);
+      assert.equal(id.sub, subject);
+    } finally {
+      hold.resolve();
+      hold = null;
+    }
   }
   assert.equal(await refused(), before);
 });
@@ -210,16 +223,20 @@ test("a nonmatching review code gets the same refusal while eligible email deliv
   await reviewLogin(parent.client_id, eligible, code);
   for (const [email, guess] of [[eligible, newCode()], [unknown, newCode()], [unknown, code]]) {
     const published0 = await delivered(email);
-    const delivery = Promise.withResolvers();
-    hold = delivery.promise;
+    hold = Promise.withResolvers();
+
     try {
-      const flow = await begin(parent, PARENT, email, { wait: false });
-      await refusedLike(await submit(flow, guess));
-      if (email === eligible) assert.equal(await delivered(email), published0, "the refusal preceded email publication");
+      const flow = await begin(parent, PARENT, email, { wait: false, expectMail: email === eligible });
+      const response = await submit(flow, guess);
+      await refusedLike(response);
+      assert.equal(response.headers.get("X-Test-Publication-Query"), "false", "a mismatch must not consult publication");
+
+      if (email === eligible) assert.equal(await delivered(email), published0, "mail is still held");
     } finally {
-      delivery.resolve();
+      hold.resolve();
       hold = null;
     }
+
     await published(email, published0 + 1);
   }
 });
@@ -235,8 +252,8 @@ test("a review code is bound to its exact client: the driver and web flows refus
   for (const [client, redirect] of [[driver, DRIVER], [web, WEB]]) {
     const flow = await begin(client, redirect, email);
     const wrongEmailed = await submit(flow, flow.emailed === "000000" ? "111111" : "000000");
-    const review = await submit(flow, code);
     await refusedLike(wrongEmailed);
+    const review = await submit(flow, code);
     await refusedLike(review);
   }
   assert.equal((await audits("review_code_sign_in", "rejected")).length, before + 2);

@@ -68,3 +68,26 @@ export function redirectWithCookies(location, status = 302, cookies = []) {
   for (const cookie of cookies) headers.append("Set-Cookie", cookie);
   return new Response(null, { status, headers });
 }
+
+/**
+ * Accept primitive strings only. Reject objects before String() so a boxed string,
+ * array or hostile toString cannot impersonate a JSON string.
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+export function isText(value) {
+  return Object(value) !== value && value === String(value);
+}
+
+/** @param {unknown} value @returns {value is boolean} */
+export function isBoolean(value) {
+  return value === true || value === false;
+}
+
+/** JSON object fields exclude null, lists and callable values.
+ * @param {unknown} value
+ * @returns {value is object}
+ */
+export function isRecord(value) {
+  return value !== null && Object(value) === value && !Array.isArray(value) && !(value instanceof Function);
+}

@@ -8,10 +8,14 @@ import { activityArea } from "../../src/ui/pages/studio/areas/activity.tsx";
 import { moveInlineStylesToClasses } from "../../src/ui/csp-styles.ts";
 
 export { personHref, organizationHref, groupHref } from "../../src/ui/pages/studio/people/shared.tsx";
+
 export { rewriteTags } from "../../src/ui/csp-styles.ts";
+
 export const renderProfile = (data: PeoplePersonResult) =>
   renderToStaticMarkup(<PersonRecord id={data.person.id} view={{ data, loading: false }} reload={() => {}} />);
+
 export const renderPersonDetail = (id: string, tab?: string) => renderToStaticMarkup(<PersonDetail {...{ id, tab }} />);
+
 export const renderAudit = () => moveInlineStylesToClasses(renderToStaticMarkup(activityArea.pages[0].render({
   email: "operator@example.test", issuerOrigin: "https://id.example.test", fleet: false, fleetChild: false,
   classCheck: false, notice: null, refreshNotice() {}, openPalette() {}

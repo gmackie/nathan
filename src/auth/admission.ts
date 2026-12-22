@@ -14,6 +14,7 @@
  *   provisional password account that someone else created for the invited address; Studio's
  *   "reissue" removes an unverified account for an address and invites it again.
  */
+import { changeApplicationAdmission, applicationAdmissionOverview } from "./application-admission";
 import { APIError } from "better-auth/api";
 import { managementEmail, type AuthEnv } from "./env";
 import { audit } from "./admin-service";
@@ -37,15 +38,16 @@ function stateOf(row: InvitationRow) {
 
 /** Mode and the most recent invitations (no secrets: an invitation is bound to its email, not to a token). */
 export async function admissionOverview(env: AuthEnv) {
-  const [setting, invitations, upgrade] = await Promise.all([
+  const [setting, invitations, upgrade, applications] = await Promise.all([
     env.DB.prepare("SELECT mode, updated_by AS updatedBy, updated_at AS updatedAt FROM nathan_admission_settings WHERE id='primary' LIMIT 1")
       .first<{ mode: string; updatedBy: string; updatedAt: number }>(),
     env.DB.prepare("SELECT id, email, created_by AS createdBy, created_at AS createdAt, expires_at AS expiresAt, uses, used_at AS usedAt, " +
       "used_method AS usedMethod, used_by_user AS usedByUser, revoked_at AS revokedAt, revoked_by AS revokedBy, unixepoch() AS now " +
       "FROM nathan_invitations ORDER BY created_at DESC, rowid DESC LIMIT 200").all<InvitationRow>(),
-    upgradeNoticeDue(env)
+    upgradeNoticeDue(env), applicationAdmissionOverview(env)
   ]);
   return {
+    applications,
     mode: setting?.mode === "self-service" ? "self-service" : "invitation-only",
     updatedBy: setting?.updatedBy ?? null, updatedAt: setting?.updatedAt ?? null,
     invitations: invitations.results.map(({ now: _now, uses: _uses, ...row }) => ({ ...row, state: stateOf({ ...row, uses: _uses, now: _now }) })),
@@ -109,6 +111,8 @@ function existingAccount(env: AuthEnv, email: string) {
  */
 export async function applyAdmissionOperation(env: AuthEnv, body: any, actor: string) {
   const op = body?.op;
+
+  if (op === "app-policy" || op === "app-invite" || op === "app-revoke" || op === "app-restrict-role") return changeApplicationAdmission(env, body, actor);
   if (op === "mode") {
     const mode = ADMISSION_MODES.includes(body.mode) ? body.mode as string : null;
     if (!mode) { await audit(env, actor, "admission_mode_change", "invalid", "rejected"); throw Error("Invalid admission mode"); }

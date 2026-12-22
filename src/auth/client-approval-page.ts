@@ -9,13 +9,13 @@ import { isAdminPrincipal } from "./admin-service";
 import { adminAssurance } from "./bootstrap";
 import { withoutReviewSession } from "./review-login";
 import { constantTimeEqual } from "../shared/security.mjs";
-import { APPROVAL_PATH, AUDIT_ACTION, REASONS, STEP_UP_SECONDS, auditStatement, b64url, clearStudioEnableSql, clientSnapshot, list, sha256,
-  type Reason } from "./client-approval";
-import { approvalDetailsPage, approvalOutcomePage, approvalStepUpPage, type ClientApprovalView } from "./client-approval-pages.tsx";
+import { APPROVAL_PATH, AUDIT_ACTION, MCP_CLIENT_ID, MCP_ENABLE_ACTION, REASONS, SELF_REGISTERED_GRANTS, SELF_REGISTERED_PENDING, SETTING_ACTION,
+  SETTING_KEY, STEP_UP_SECONDS, approvalTarget, b64url, clearStudioEnableSql, clientSnapshot, list, sha256, type Reason } from "./client-approval";
+import { approvalDetailsPage, approvalOutcomePage, approvalSettingPage, approvalStepUpPage, type ClientApprovalView } from "./client-approval-pages.tsx";
 
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 
-type Approver = { kind: "ok"; userId: string; email: string; sessionId: string; verifiedAt: number } | { kind: "step_up" | "not_admin" | "enrollment" };
+export type Approver = { kind: "ok"; userId: string; email: string; sessionId: string; verifiedAt: number } | { kind: "step_up" | "not_admin" | "enrollment" };
 type ApprovalRow = { client_id: string; fingerprint: string; requested_by: string; created_at: number; expires_at: number;
   requester_client_id: string | null; reasons: string; previous_redirect_uris: string | null };
 
@@ -28,7 +28,7 @@ async function freshPasskey(env: AuthEnv, userId: string, sessionId: string): Pr
   return typeof row?.verified_at === "number" ? row.verified_at : null;
 }
 
-async function approver(request: Request, env: AuthEnv, auth: any): Promise<Approver> {
+export async function approver(request: Request, env: AuthEnv, auth: any): Promise<Approver> {
   const session = await withoutReviewSession(env, await auth.api.getSession({ headers: request.headers }));
   const user = session?.user, sessionId = session?.session?.id;
   if (!user || typeof user.id !== "string" || typeof sessionId !== "string") return { kind: "step_up" };
@@ -94,26 +94,61 @@ export async function handleClientApproval(request: Request, env: AuthEnv, auth:
     "SELECT client_id, fingerprint, requested_by, created_at, expires_at, requester_client_id, reasons, previous_redirect_uris " +
     "FROM nathan_oauth_client_approvals WHERE token_digest=?"
   ).bind(digest).first<ApprovalRow>();
+  // A setting approval (migration 0066) is audited under its own action, naming the server.
+
+  const isSetting = row !== null && SETTING_KEY.test(row.client_id);
+  const decisionAction = isSetting ? SETTING_ACTION + "_approval" : AUDIT_ACTION;
+
+  const audited = async (outcome: string) => row
+    ? env.DB.prepare("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (?,?,?,?,?)")
+      .bind(crypto.randomUUID(), who.userId, decisionAction, await approvalTarget(env, row.client_id), outcome)
+    : null;
+
   if (!row || row.expires_at <= Math.floor(Date.now() / 1000)) {
-    if (row) await env.DB.batch([
-      env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest),
-      auditStatement(env, who.userId, row.client_id, "expired")
-    ]);
+    const expired = await audited("expired");
+
+    if (row && expired) await env.DB.batch([env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest), expired]);
+
     return approvalOutcomePage("Approval unavailable", GONE, false, 410);
   }
   if (!await evidenceFor(env, who, row)) return refusal("step_up", request.method);
   const snapshot = await clientSnapshot(env, row.client_id);
   if (!snapshot || snapshot.fingerprint !== row.fingerprint) {
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest),
-      auditStatement(env, who.userId, row.client_id, "voided_changed")
-    ]);
+    const voided = await audited("voided_changed");
+
+    await env.DB.batch([env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest), ...(voided ? [voided] : [])]);
+
+    if (isSetting) return approvalOutcomePage("The server changed", "This MCP server was changed after the approval was requested, so the request is void. " +
+      "Ask the agent to request a new approval. Nothing was changed.", false, 409);
+
     return approvalOutcomePage("The client changed", "This client was changed after the approval was requested, so the request is void. " +
       "Review the client and ask the agent to request a new approval. Nothing was enabled.", false, 409);
   }
   const csrf = await csrfFor(env, who.sessionId, digest);
 
+  const setting = snapshot.setting;
+
+  // A setting approval whose server already has the requested value decides nothing (two opposite
+  // requests raced): refuse it before any passkey evidence is used.
+  if (setting && setting.current === setting.next) {
+    const voided = await audited("voided_changed");
+
+    await env.DB.batch([env.DB.prepare("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest), ...(voided ? [voided] : [])]);
+
+    return approvalOutcomePage("Nothing to change", "This MCP server already has the requested setting, so the request is void. Nothing was changed.", false, 409);
+  }
+
+  const target = await approvalTarget(env, row.client_id);
+
+  if (request.method === "GET" && setting) {
+    const requester = await env.DB.prepare('SELECT "email" FROM "user" WHERE "id"=?').bind(row.requested_by).first<{ email: string }>();
+
+    return approvalSettingPage({ ...setting, requestedBy: requester?.email ?? row.requested_by, requestedAt: row.created_at, expiresAt: row.expires_at,
+      approverEmail: who.email, requesterClientId: row.requester_client_id }, csrf, url.pathname);
+  }
+
   if (request.method === "GET") {
+    // The asking client is a Better Auth admin MCP client, also for a registered /mcp-oauth client.
     const [requester, agent] = await env.DB.batch([
       env.DB.prepare('SELECT "email" FROM "user" WHERE "id"=?').bind(row.requested_by),
       env.DB.prepare('SELECT "name" FROM "oauthClient" WHERE "clientId"=?').bind(row.requester_client_id ?? "")
@@ -154,12 +189,14 @@ export async function handleClientApproval(request: Request, env: AuthEnv, auth:
     "AND EXISTS(SELECT 1 FROM nathan_oauth_client_approval_evidence_uses WHERE session_id=?4 AND verified_at=?5 AND token_digest=?1)";
   const statement = (sql: string, ...extra: unknown[]) =>
     env.DB.prepare(sql).bind(digest, row.client_id, row.fingerprint, who.sessionId, who.verifiedAt, ...extra);
-  const useEvidence = statement(
-    "INSERT OR IGNORE INTO nathan_oauth_client_approval_evidence_uses(session_id,verified_at,token_digest) " +
+
+  const useEvidenceSql = "INSERT OR IGNORE INTO nathan_oauth_client_approval_evidence_uses(session_id,verified_at,token_digest) " +
     "SELECT a.session_id,a.verified_at,?1 FROM nathan_admin_assurance a JOIN nathan_oauth_client_approvals o ON o.token_digest=?1 " +
     "AND o.client_id=?2 AND o.fingerprint=?3 AND o.expires_at>unixepoch() " +
     "WHERE a.session_id=?4 AND a.verified_at=?5 AND a.user_id=?6 AND a.method='passkey' " +
-    "AND a.verified_at>=o.created_at AND a.verified_at BETWEEN unixepoch()-?7 AND unixepoch()", who.userId, STEP_UP_SECONDS);
+    "AND a.verified_at>=o.created_at AND a.verified_at BETWEEN unixepoch()-?7 AND unixepoch()";
+
+  const useEvidence = statement(useEvidenceSql, who.userId, STEP_UP_SECONDS);
   const settle = statement("DELETE FROM nathan_oauth_client_approvals WHERE token_digest=?1 AND " + guard);
   // Nothing applied: the approval is gone (410), or this verification was used meanwhile (tap again).
   const unapplied = async () => await env.DB.prepare("SELECT 1 AS live FROM nathan_oauth_client_approvals WHERE token_digest=?").bind(digest).first()
@@ -169,12 +206,91 @@ export async function handleClientApproval(request: Request, env: AuthEnv, auth:
     const results = await env.DB.batch([
       useEvidence,
       // N1: audited only when this request decides the approval.
-      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?2,'denied' WHERE " + guard,
-        crypto.randomUUID(), who.userId, AUDIT_ACTION),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?9,'denied' WHERE " + guard,
+        crypto.randomUUID(), who.userId, decisionAction, target),
       settle
     ]);
     if (!results[2].meta?.changes) return unapplied();
+
+    if (setting) return approvalOutcomePage("Request denied", "The setting stays as it was. Nothing was revoked.", true);
+
     return approvalOutcomePage("Request denied", "The client stays disabled. The agent can see this with nathan_client_approval_status.", true);
+  }
+
+  // Migration 0066: switch the server's registered-clients-only setting. Every statement is guarded
+  // by the approval, so the audit rows (with the counts, taken before anything is deleted) and the
+  // revocation happen only if the switch does; the switch comes last because the setting change's
+  // trigger deletes the approval itself.
+  if (setting) {
+    const on = setting.next;
+
+    // Every statement of the switch, the evidence use included, also requires that the stored
+    // request still asks for this value and the server does not have it yet, so an approval that
+    // cannot switch anything writes no audit row, revokes nothing and uses no passkey tap.
+    const switchable = " AND EXISTS(SELECT 1 FROM nathan_mcp_setting_approvals s JOIN nathan_mcp_resources r ON r.identifier=s.identifier " +
+      "WHERE s.approval_key=?2 AND s.next=" + (on ? 1 : 0) + " AND r.registered_clients_only<>" + (on ? 1 : 0) + ")";
+
+    const switchGuard = guard + switchable;
+
+    const revoke = on ? [
+      statement("DELETE FROM nathan_mcp_artifacts WHERE hash IN (" + SELF_REGISTERED_PENDING.replaceAll("?1", "?6") + ") AND " + switchGuard, setting.identifier),
+      statement("DELETE FROM nathan_mcp_grants WHERE id IN (" + SELF_REGISTERED_GRANTS.replaceAll("?1", "?6") + ") AND " + switchGuard, setting.identifier)
+    ] : [];
+
+    const counts = on
+      ? "||' revoked_grants='||(SELECT count(*) FROM (" + SELF_REGISTERED_GRANTS.replaceAll("?1", "?9") + "))" +
+        "||' revoked_pending='||(SELECT count(*) FROM (" + SELF_REGISTERED_PENDING.replaceAll("?1", "?9") + "))"
+      : "";
+
+    const switched = await env.DB.batch([
+      env.DB.prepare(useEvidenceSql + switchable).bind(digest, row.client_id, row.fingerprint, who.sessionId, who.verifiedAt, who.userId, STEP_UP_SECONDS),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?9||' from='||?10||' to='||?11" + counts +
+        ",'succeeded_passkey_approval' WHERE " + switchGuard, crypto.randomUUID(), who.userId, SETTING_ACTION, setting.identifier,
+        setting.current ? "1" : "0", on ? "1" : "0"),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?9,'approved' WHERE " + switchGuard,
+        crypto.randomUUID(), who.userId, decisionAction, target + " requested_by=" + row.requested_by + " requester=" + (row.requester_client_id ?? "-")),
+      ...revoke,
+      statement("UPDATE nathan_mcp_resources SET registered_clients_only=?6, updated_at=unixepoch() WHERE identifier=?7 AND registered_clients_only<>?6 AND " + switchGuard,
+        on ? 1 : 0, setting.identifier)
+    ]);
+
+    if (!switched.at(-1)?.meta?.changes) {
+      // The approval still stands but can no longer switch anything (the request or the setting
+      // changed): say so, rather than asking for another passkey tap that would not help.
+      const stillSwitchable = await env.DB.prepare("SELECT 1 AS ok FROM nathan_mcp_setting_approvals s JOIN nathan_mcp_resources r ON r.identifier=s.identifier " +
+        "WHERE s.approval_key=? AND s.next=? AND r.registered_clients_only<>?").bind(row.client_id, on ? 1 : 0, on ? 1 : 0).first();
+
+      if (!stillSwitchable) return approvalOutcomePage("Nothing to switch",
+        "The server's setting or the request changed after this approval was made, so it cannot switch anything. Nothing was changed and no passkey confirmation was used. Ask for a new approval if one is still needed.", false, 409);
+
+      return unapplied();
+    }
+
+    return approvalOutcomePage(on ? "Registered clients only" : "Self-registration allowed", on
+      ? setting.identifier + " now accepts only clients an administrator registered for it. " + setting.selfRegisteredGrants +
+        " self-registered connection(s) were revoked for good; turning the setting off does not bring them back."
+      : setting.identifier + " accepts self-registered clients again. Connections revoked when it was switched on stay revoked.", true);
+  }
+
+  // Migration 0066: an administrator-registered /mcp-oauth client, enabled for its one bound server.
+  if (MCP_CLIENT_ID.test(row.client_id)) {
+    const bound = snapshot.resources[0] ?? "";
+
+    const enabled = await env.DB.batch([
+      useEvidence,
+      statement("UPDATE nathan_mcp_clients SET disabled=0 WHERE client_id=?2 AND registered=1 AND registered_resource=?6 AND " + guard, bound),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?9,'succeeded_passkey_approval' WHERE " + guard,
+        crypto.randomUUID(), who.userId, MCP_ENABLE_ACTION, row.client_id + " resource=" + bound),
+      statement("INSERT INTO nathan_security_audit(id,actor,action,target,outcome) SELECT ?6,?7,?8,?9,'approved' WHERE " + guard,
+        crypto.randomUUID(), who.userId, AUDIT_ACTION,
+        row.client_id + " resource=" + bound + " requested_by=" + row.requested_by + " requester=" + (row.requester_client_id ?? "-")),
+      settle
+    ]);
+
+    if (!enabled[1].meta?.changes) return unapplied();
+
+    return approvalOutcomePage("Client enabled", "“" + (snapshot.client.name || row.client_id) + "” (" + row.client_id +
+      ") is enabled for " + bound + " only. Each person who connects it still sees the consent screen.", true);
   }
 
   const results = await env.DB.batch([

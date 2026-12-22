@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { betterAuth } from "better-auth";
 import { admin } from "better-auth/plugins";
 import { hashPassword } from "better-auth/crypto";
-import { authWorker, randomKey, insertSession, cookiesOf } from "./helpers.mjs";
+import { BAN_HOUR, authWorker, randomKey, insertSession, cookiesOf, lapseBan } from "./helpers.mjs";
 
 const HOST = "login.example.test", ORIGIN = "https://" + HOST;
 const SECRET = randomKey() + randomKey();
@@ -52,6 +52,13 @@ test("D1 has the complete Nathan trigger inventory", async () => {
   const triggers = (await db.prepare("SELECT name, tbl_name AS tbl FROM sqlite_master WHERE type='trigger' ORDER BY name").all()).results;
   assert.deepEqual(triggers.filter(t => t.name.startsWith("nathan_")).map(t => t.name + " ON " + t.tbl),
     [
+      "nathan_agent_activation_generation ON nathan_agents",
+      "nathan_agent_cutoff ON nathan_agents",
+      "nathan_agent_handoff_revoked ON oauthClient",
+      "nathan_agent_initial_grant_approval ON nathan_agent_approvals",
+      "nathan_agent_initial_grant_decision ON nathan_agent_decisions",
+      "nathan_app_accept_on_passkey ON passkey",
+      "nathan_app_accept_on_verification ON user",
       "nathan_app_grant_scope_insert ON nathan_rbac_grants",
       "nathan_app_grant_scope_update ON nathan_rbac_grants",
       "nathan_app_membership_changes ON nathan_app_provisions",
@@ -64,7 +71,13 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_app_revision_admission_mode_insert ON nathan_admission_settings",
       "nathan_app_revision_admission_mode_update ON nathan_admission_settings",
       "nathan_app_revision_admission_update ON nathan_invitations",
+      "nathan_app_revision_app_admission_delete ON nathan_app_admission",
+      "nathan_app_revision_app_admission_insert ON nathan_app_admission",
+      "nathan_app_revision_app_admission_update ON nathan_app_admission",
       "nathan_app_revision_app_delete ON nathan_applications",
+      "nathan_app_revision_app_invitation_delete ON nathan_app_invitations",
+      "nathan_app_revision_app_invitation_insert ON nathan_app_invitations",
+      "nathan_app_revision_app_invitation_update ON nathan_app_invitations",
       "nathan_app_revision_app_update ON nathan_applications",
       "nathan_app_revision_assurance_delete ON nathan_admin_assurance",
       "nathan_app_revision_assurance_insert ON nathan_admin_assurance",
@@ -76,6 +89,9 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_app_revision_bootstrap_insert ON nathan_bootstrap_status",
       "nathan_app_revision_bootstrap_update ON nathan_bootstrap_status",
       "nathan_app_revision_client_delete ON oauthClient",
+      "nathan_app_revision_client_resource_delete ON oauthClientResource",
+      "nathan_app_revision_client_resource_insert ON oauthClientResource",
+      "nathan_app_revision_client_resource_update ON oauthClientResource",
       "nathan_app_revision_client_update ON oauthClient",
       "nathan_app_revision_grants_delete ON nathan_rbac_grants",
       "nathan_app_revision_grants_insert ON nathan_rbac_grants",
@@ -86,12 +102,17 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_app_revision_invitation_delete ON nathan_app_tenant_invitations",
       "nathan_app_revision_invitation_insert ON nathan_app_tenant_invitations",
       "nathan_app_revision_invitation_update ON nathan_app_tenant_invitations",
+      "nathan_app_revision_passkey_delete ON passkey",
+      "nathan_app_revision_passkey_insert ON passkey",
+      "nathan_app_revision_passkey_update ON passkey",
       "nathan_app_revision_profile_delete ON nathan_app_claim_profiles",
       "nathan_app_revision_profile_insert ON nathan_app_claim_profiles",
       "nathan_app_revision_profile_update ON nathan_app_claim_profiles",
       "nathan_app_revision_provision_delete ON nathan_app_provisions",
       "nathan_app_revision_provision_insert ON nathan_app_provisions",
       "nathan_app_revision_provision_update ON nathan_app_provisions",
+      "nathan_app_revision_resource_delete ON oauthResource",
+      "nathan_app_revision_resource_update ON oauthResource",
       "nathan_app_revision_role_permission_delete ON nathan_rbac_role_permissions",
       "nathan_app_revision_role_permission_insert ON nathan_rbac_role_permissions",
       "nathan_app_revision_role_permission_update ON nathan_rbac_role_permissions",
@@ -113,6 +134,7 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_app_revision_user_delete ON user",
       "nathan_app_revision_user_insert ON user",
       "nathan_app_revision_user_update ON user",
+      "nathan_apply_provision_decision ON nathan_provision_requests",
       "nathan_capture_ending_session ON session",
       "nathan_claim_email_invitation ON user",
       "nathan_claim_owner ON nathan_operator_owner_claim",
@@ -142,6 +164,21 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_invalidate_changed_totp ON twoFactor",
       "nathan_keep_required_admin_passkey ON passkey",
       "nathan_limit_app_tenants ON nathan_app_tenants",
+      "nathan_mcp_client_approval_void_delete ON nathan_mcp_clients",
+      "nathan_mcp_client_approval_void_update ON nathan_mcp_clients",
+      "nathan_mcp_oidc_insert ON oauthClient",
+      "nathan_mcp_resource_app_move_disables_clients ON nathan_mcp_resources",
+      "nathan_mcp_resource_approval_void_delete ON nathan_mcp_resources",
+      "nathan_mcp_resource_approval_void_update ON nathan_mcp_resources",
+      "nathan_mcp_service_guard ON oauthClient",
+      "nathan_mcp_service_insert ON oauthClient",
+      "nathan_mcp_service_link_delete ON oauthClientResource",
+      "nathan_mcp_service_link_insert ON oauthClientResource",
+      "nathan_mcp_service_link_update ON oauthClientResource",
+      "nathan_mcp_service_revision ON oauthClient",
+      "nathan_mcp_service_sealed ON nathan_mcp_secret_handoffs",
+      "nathan_mcp_setting_approval_void_delete ON nathan_mcp_resources",
+      "nathan_mcp_setting_approval_void_update ON nathan_mcp_resources",
       "nathan_mcp_task_changed ON nathan_mcp_tasks",
       "nathan_mcp_task_created ON nathan_mcp_tasks",
       "nathan_mcp_tool_catalog_limit ON nathan_mcp_tools",
@@ -150,6 +187,9 @@ test("D1 has the complete Nathan trigger inventory", async () => {
       "nathan_oauth_client_approval_void_resource_insert ON oauthClientResource",
       "nathan_oauth_client_approval_void_resource_update ON oauthClientResource",
       "nathan_oauth_client_approval_void_update ON oauthClient",
+      "nathan_onboarding_activation ON oauthClient",
+      "nathan_onboarding_application ON nathan_applications",
+      "nathan_onboarding_cutoff ON nathan_agents",
       "nathan_people_blocked ON user",
       "nathan_people_group_deleted ON nathan_groups",
       "nathan_people_insert ON nathan_people_publications",
@@ -204,13 +244,17 @@ test("Better Auth's admin banUser and unbanUser write user.banned and user.unban
 
 test("an expired ban lifted by Better Auth at sign-in writes user.unbanned", async () => {
   const before = (await feed("u-ban")).length;
-  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: 3600 }, headers: asAdmin() });
+  await nodeAuth.api.banUser({ body: { userId: "u-ban", banReason: "Cooling off", banExpiresIn: BAN_HOUR }, headers: asAdmin() });
   assert.ok((await banOf("u-ban")).expires, "the ban has an expiry");
   assert.deepEqual((await feed("u-ban")).slice(before).map(r => r.kind), ["user.banned"]);
   assert.equal((await signIn()).status, 403, "still banned before the expiry");
-  // Advance the fixture past its expiry while leaving the ban for Better Auth to lift.
-  await db.prepare('UPDATE "user" SET "banExpires"=? WHERE "id"=?')
-    .bind(new Date(Date.now() - 60_000).toISOString(), "u-ban").run();
+  await lapseBan(db, "u-ban");
+  const lapsed = await banOf("u-ban");
+
+  assert.equal(lapsed.banned, 1);
+  assert.equal(lapsed.reason, "Cooling off");
+  assert.ok(Date.parse(lapsed.expires) < Date.now());
+  assert.deepEqual((await feed("u-ban")).slice(before).map(r => r.kind), ["user.banned"]);
   const signedIn = await signIn();
   assert.equal(signedIn.status, 200, await signedIn.clone().text());
   assert.ok(cookiesOf(signedIn)["__Secure-nathan.session_token"], "the lapsed ban no longer blocks sign-in");

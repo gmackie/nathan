@@ -6,15 +6,15 @@
 import { loadConfig } from "./config.mjs";
 import { CloudflareClient } from "./cloudflare.mjs";
 import { ask, yesNo } from "./prompts.mjs";
-import { validateManifest, currentStateQueries, currentState, planSync, syncStatements } from "../../src/shared/rbac-manifest.mjs";
+import { validateManifest, currentStateQueries, currentState, planSync, syncBatches } from "../../src/shared/rbac-manifest.mjs";
 import { auditStatement, changeStatement } from "../../src/shared/rbac-store.mjs";
 
 /**
  * Plans (and with apply, applies) one application's manifest through a D1 query API.
- * Statements run one at a time and are idempotent; a failure part-way leaves less access, never
- * more (a role's permissions are cleared before they are re-added), and re-running converges.
+ * Each profile change runs in one batch. Other statements run one at a time.
+ * A partial failure leaves a role with fewer permissions until a retry completes.
  * Audit: "attempted" before the first change, then "succeeded", or "partial"/"failed" on error.
- * @param {{ api: { queryDatabase(id: string, sql: string, params?: unknown[]): Promise<any[]> }, databaseId: string,
+ * @param {{ api: { queryDatabase(id: string, sql: string, params?: unknown[]): Promise<any[]>, batchDatabase(id: string, statements: any[]): Promise<any[]> }, databaseId: string,
  *   app: any, actor: string, apply: boolean, prune?: boolean, confirm?: (message: string, ops: any[]) => Promise<boolean> }} input
  */
 export async function syncApplicationRbac({ api, databaseId, app, actor, apply, prune = false, confirm }) {
@@ -33,24 +33,31 @@ export async function syncApplicationRbac({ api, databaseId, app, actor, apply, 
   if (!apply) return { app: app.id, registered: false, wouldRegister: registered, ops };
   if (!ops.length && !registered) return { app: app.id, registered: false, ops };
   if (!confirm || !await confirm("Apply " + ops.length + " RBAC change(s) to " + app.id + "?", ops)) throw Error("Cancelled");
-  const statements = [
+
+  const batches = [
     ...(registered ? [
       { sql: "INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES (?,?,'[]',0) ON CONFLICT(id) DO NOTHING", params: [app.id, app.hostname] },
       changeStatement({ kind: "app.registered", appId: app.id, actor }),
       auditStatement(actor, "application_upsert", app.id, "succeeded")
-    ] : []),
-    ...syncStatements(app.id, ops, actor)
+    ].map(statement => [statement]) : []),
+    ...syncBatches(app.id, ops, actor)
   ];
-  // The D1 REST query API runs one statement per call, so a sync cannot be a single transaction.
+
+  const total = batches.reduce((count, batch) => count + batch.length, 0);
   // The attempt is audited before the first change, and a failure part-way is audited with how
   // far it got, so the log never shows less than what happened.
   const run = statement => api.queryDatabase(databaseId, statement.sql, statement.params);
   await run(auditStatement(actor, "rbac_manifest_sync", app.id, "attempted"));
   let applied = 0;
   try {
-    for (const statement of statements) { await run(statement); applied++; }
+    for (const batch of batches) {
+      if (batch.length === 1) await run(batch[0]);
+      else await api.batchDatabase(databaseId, batch);
+
+      applied += batch.length;
+    }
   } catch (error) {
-    await run(auditStatement(actor, "rbac_manifest_sync", app.id + " (" + applied + " of " + statements.length + " statements applied)",
+    await run(auditStatement(actor, "rbac_manifest_sync", app.id + " (" + applied + " of " + total + " statements applied)",
       applied ? "partial" : "failed")).catch(() => {});
     throw error;
   }
@@ -79,6 +86,7 @@ export async function rbacCommand(args, file, apply) {
       console.log(JSON.stringify(ops, null, 2));
       if (ops.some(o => o.op === "access_mode" && o.key === "any_signed_in") &&
           await ask("This admits EVERY signed-in user to " + appId + ". Type " + appId + " to confirm") !== appId) return false;
+
       if (ops.some(o => o.op === "claim.upsert") &&
           await ask("Configure the Kanbanger app claim and workspace policy. Type " + appId + " to confirm") !== appId) return false;
       if (ops.some(o => o.op.endsWith(".delete")) &&

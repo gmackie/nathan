@@ -13,7 +13,7 @@ export default {
     if (!user.authenticated || !user.allowed) return user.forbidden();
     return Response.json({
       via: user.via, sub: user.sub, email: user.email, app: user.app,
-      roles: user.roles, permissions: user.permissions,
+      roles: user.roles, permissions: user.permissions, groups: user.groups, agent: user.agent,
       canRead: user.can("invoices:read"), canWrite: user.can("invoices:write"), isEditor: user.hasRole("editor"),
       forwarded: Object.fromEntries([...request.headers].filter(([k]) => k.startsWith("x-nathan-") && k !== "x-nathan-principal")),
       cfAccess: [...request.headers.keys()].filter(k => k.startsWith("cf-access-"))

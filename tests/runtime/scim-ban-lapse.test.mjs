@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { betterAuth } from "better-auth";
 import { admin as adminPlugin } from "better-auth/plugins";
 import { hashPassword } from "better-auth/crypto";
-import { authWorker, randomKey, enrollAdmin, studioPost, cookiesOf } from "./helpers.mjs";
+import { BAN_HOUR, authWorker, randomKey, enrollAdmin, studioPost, cookiesOf, lapseBan } from "./helpers.mjs";
 
 const HOST = "login.example.test", ORIGIN = "https://" + HOST;
 const SECRET = randomKey() + randomKey();
@@ -71,11 +71,11 @@ async function deprovisioned(id) {
 }
 async function lapse(id, banReason) {
   // An administrator replaces Nathan's SCIM ban with an expiring ban (Better Auth admin banUser).
-  await nodeAuth.api.banUser({ body: { userId: id, banReason, banExpiresIn: 1 }, headers: asAdmin() });
+  await nodeAuth.api.banUser({ body: { userId: id, banReason, banExpiresIn: BAN_HOUR }, headers: asAdmin() });
   const link = await linkOf(id);
   assert.equal(link.scimBanned, 0, "the 0016 trigger: the ban is no longer Nathan's");
   assert.equal(link.override, null, "replacing the ban is not an override");
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  await lapseBan(db, id);
 }
 
 test("the exact scenario: an administrator's expiring ban over a SCIM deprovisioning lapses; sign-in is still refused", async () => {
@@ -128,7 +128,7 @@ test("users without a deprovisioned SCIM link are unaffected by the check", asyn
   await db.prepare('INSERT INTO "user"("id","name","email","emailVerified","createdAt","updatedAt") VALUES (\'u-free\',\'f\',\'free@acme.example\',1,?,?)').bind(now, now).run();
   await db.prepare('INSERT INTO "account"("id","accountId","providerId","userId","password","createdAt","updatedAt") VALUES (\'acc-free\',\'u-free\',\'credential\',\'u-free\',?,?,?)')
     .bind(await hashPassword(PASSWORD), now, now).run();
-  await nodeAuth.api.banUser({ body: { userId: "u-free", banReason: "Short", banExpiresIn: 1 }, headers: asAdmin() });
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  await nodeAuth.api.banUser({ body: { userId: "u-free", banReason: "Short", banExpiresIn: BAN_HOUR }, headers: asAdmin() });
+  await lapseBan(db, "u-free");
   assert.equal((await signIn("free@acme.example")).status, 200, "an ordinary lapsed ban ends at sign-in, as Better Auth intends");
 });

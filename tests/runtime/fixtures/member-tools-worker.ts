@@ -15,17 +15,24 @@ export default {
   async fetch(request: Request, env: any): Promise<Response> {
     const { pathname } = new URL(request.url);
     const body: any = request.method === "POST" ? await request.json() : {};
+
     if (pathname === "/tools") return Response.json(MEMBER_TOOLS);
+
     if (pathname === "/call") {
       try { return Response.json({ ok: true, data: await executeMemberTool(env, body.caller, body.name, body.args) }); }
       catch (error) {
         if (error instanceof MemberToolRefusal) return Response.json({ ok: false, code: error.code, message: error.message, status: error.status });
+
         return Response.json({ ok: false, code: "thrown", message: String(error) }, { status: 500 });
       }
     }
+
     if (pathname === "/passkey") return Response.json(await recentPasskeyOnLiveSession(env, body.userId, body.sessionId));
+
     if (pathname === "/seed/group") return Response.json(await applyGroupOperation(env, { userId: body.actor, admin: true }, body.op));
+
     if (pathname === "/seed/evaluate") return Response.json(await evaluateGroup(env, body.group));
+
     return new Response("not found", { status: 404 });
   }
 };

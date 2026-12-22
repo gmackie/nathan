@@ -14,6 +14,7 @@ test("an applicable tenant grant admits the user without granting app-wide roles
     roles: [{ key: "owner", permissions: ["tracker:write"] }],
     tenantGrants: [{ tenant: "acme", role: "owner", principalType: "group", principalId: "team" }]
   };
+
   assert.deepEqual(evaluateAccess(input), { allowed: true, reason: "granted", roles: [], permissions: [] });
   assert.equal(evaluateAccess({ ...input, groups: [] }).allowed, false);
   assert.equal(evaluateAccess({ ...input, user: { ...input.user, banned: true } }).allowed, false);
@@ -23,6 +24,7 @@ test("migration keeps legacy app roles and isolates tenant roles and grant sourc
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const files = readdirSync("migrations").filter(f => /^\d{4}_.*\.sql$/.test(f)).sort();
+
   for (const file of files.filter(f => f < "0063")) db.exec(readFileSync("migrations/" + file, "utf8"));
   db.exec(`
     INSERT INTO nathan_applications(id,hostname,roles,enabled) VALUES ('tracker','tracker.example.test','[]',1);

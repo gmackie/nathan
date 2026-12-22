@@ -61,26 +61,25 @@ Use version-pinned Better Auth packages, plugin versions and lockfile. Before up
 
 D1 records the full filename. Keep both `0063_app_tenants.sql` and
 `0063_fleet_owner_start.sql` unchanged. They are independent. The tenant
-migration must precede `0064_app_admin_upstream_isolation.sql`. Migration
-`0065_disabled_mcp_audiences.sql` adds two insert guards without rewriting
-rows. Apply it before upgrading the auth Worker. Verify both guards in
-sqlite_master and all 66 filenames. On Worker rollback, retain the guards
-and disabled registrations. Never recreate an audience enabled.
+migration must precede `0064_app_admin_upstream_isolation.sql`. After them
+come `0065_disabled_mcp_audiences.sql`, `0066_mcp_registered_clients.sql` and
+`0067_app_authz_resource_fence.sql`; the release validator pins all six names.
+The next available migration number is 0068.
 
 Before upgrading, capture a recovery bookmark and compare the D1 ledger
 and schema with the deployed revision. Use Wrangler's migration list for the
 target database. Check the pending files against the following table.
 
-| Starting history | Expected pending migrations through 0064 |
+| Starting history | Expected pending migrations through 0067 |
 | --- | --- |
-| Through 0062 | Both 0063 files, then 0064 |
-| Through 0062 plus fleet | Tenant 0063, then 0064 |
-| Through 0062 plus tenant | Fleet 0063, then 0064 |
-| Tenant 0063 and isolation 0064 | Fleet 0063 |
+| Through 0062 | Both 0063 files, then 0064 to 0067 |
+| Through 0062 plus fleet | Tenant 0063, then 0064 to 0067 |
+| Through 0062 plus tenant | Fleet 0063, then 0064 to 0067 |
+| Tenant 0063 and isolation 0064 | Fleet 0063, then 0065 to 0067 |
 
 Stop on unknown files, schema drift or a missing dependency. Never mark a
-migration as applied by editing the ledger. After upgrading, verify all 65
-filenames through 0064, compare the schema with a fresh install, check
+migration as applied by editing the ledger. After upgrading, verify all 68
+filenames through 0067, compare the schema with a fresh install, check
 foreign keys and compare client IDs, disabled flags and redirect URIs.
 Application order can differ between installations.
 

@@ -17,6 +17,7 @@ const ORIGIN = "https://" + HOST;
 const ISSUER = ORIGIN + "/api/auth";
 const RESOURCE = ORIGIN + "/mcp";
 const instances = [];
+
 after(() => Promise.all(instances.map(mf => mf.dispose())));
 
 /** A Nathan with the owner enrolled, a /mcp token for them, and helpers to speak MCP and Studio. */
@@ -29,37 +30,50 @@ async function nathan(vars) {
   const fetchIt = (url, init = {}) => mf.dispatchFetch(url, { redirect: "manual", ...init });
   // The owner authorizes nathan-mcp: the consent screen is always shown for the admin MCP resource.
   const verifier = randomKey() + randomKey(), redirectUri = "http://127.0.0.1:41999/callback";
+
   const query = new URLSearchParams({ response_type: "code", client_id: "nathan-mcp", redirect_uri: redirectUri, scope: "openid nathan:admin",
     state: randomKey(), code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource: RESOURCE });
+
   let hop = await fetchIt(ISSUER + "/oauth2/authorize?" + query, { headers: { Cookie: admin.cookie } });
   const next = new URL(hop.headers.get("Location") ?? "", ORIGIN);
+
   if (hop.status === 302 && next.pathname === "/api/auth/oauth2/authorize") hop = await fetchIt(next.href, { headers: { Cookie: admin.cookie } });
   const consent = new URL(hop.headers.get("Location") ?? (await hop.json()).url, ORIGIN);
   await (await fetchIt(consent.href, { headers: { Cookie: admin.cookie } })).text();
+
   const accepted = await fetchIt(ISSUER + "/oauth2/consent", { method: "POST",
     headers: { Cookie: admin.cookie, Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ accept: true, oauth_query: signedOAuthQuery(consent.search) }) });
+
   assert.equal(accepted.status, 200, await accepted.clone().text());
+
   const exchanged = await fetchIt(ISSUER + "/oauth2/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "authorization_code", code: new URL((await accepted.json()).url).searchParams.get("code"), redirect_uri: redirectUri,
       client_id: "nathan-mcp", code_verifier: verifier, resource: RESOURCE }).toString() });
+
   const token = (await exchanged.json()).access_token;
   assert.ok(token, "a /mcp access token for the owner");
   await db.prepare("INSERT INTO nathan_applications(id,hostname,enabled) VALUES ('dashboard','dashboard.example.test',1)").run();
 
   let id = 0;
+
   const mcp = async (method, params) => {
-    const response = await fetchIt(RESOURCE, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, ...(params ? { params } : {}) }),
+    const response = await fetchIt(RESOURCE, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, ...(params && { params }) }),
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer " + token, "MCP-Protocol-Version": "2025-11-25" } });
+
     assert.equal(response.status, 200, method);
+
     return response.json();
   };
+
   const listed = async () => (await mcp("tools/list")).result.tools.map(tool => tool.name);
   const studio = body => studioPost({ fetch: fetchIt }, ORIGIN, "/studio/api/v1/mcp/server/tools", body, admin.cookie);
   const inventory = async () => (await (await fetchIt(ORIGIN + "/studio/api/v1/mcp/server", { headers: { Cookie: admin.cookie } })).json()).data;
   const appEnabled = async () => (await db.prepare("SELECT enabled FROM nathan_applications WHERE id='dashboard'").first()).enabled;
+
   return { db, mcp, listed, studio, inventory, appEnabled };
 }
+
 const off = name => ({ op: "tool.off", name, confirm: "CONFIRM SWITCH OFF MCP TOOL " + name });
 const restore = name => ({ op: "tool.restore", name, confirm: "CONFIRM RESTORE MCP TOOL " + name });
 const WRITE = "nathan_app_set_enabled";

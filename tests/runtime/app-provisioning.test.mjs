@@ -319,3 +319,50 @@ test("failed provisioning transactions produce a bounded failure audit outside t
   assert.equal(await first("SELECT id FROM user WHERE email=?", failed.email), null);
   assert.equal((await first("SELECT grant_revision FROM nathan_app_provisions WHERE user_id=?", sub)).grant_revision, 0);
 });
+
+test("a binding cannot grant platform_admin or a flagged role, even through member admission", async () => {
+  const externalId = "cc-elevated";
+  const { sub } = await provision({ externalId, email: "elevated@example.test" });
+  const input = { externalId, sub, revision: 1, roles: ["member", "platform_admin"] };
+  const approval = await sync(input);
+
+  assert.equal(approval.error, "approval_required");
+  assert.match(approval.approvalUrl, /^https:\/\/id\.example\.test\/approve\/provision\/[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(await sync(input), approval, "a retry preserves the link and any first vote");
+  assert.deepEqual(await first("SELECT grant_revision FROM nathan_app_provisions WHERE user_id=?", sub), { grant_revision: 0 });
+  assert.deepEqual((await call("/access", { subject: sub })).roles, ["member"]);
+  assert.deepEqual(await sync({ ...input, revision: 2, roles: [] }), { sub, revision: 2, applied: true });
+  assert.deepEqual(await sync(input), { error: "stale_revision" });
+  await sql("UPDATE nathan_rbac_roles SET privileged=1 WHERE app_id=? AND key='staff'", app);
+
+  try {
+    const flagged = await sync({ ...input, revision: 3, roles: ["member", "staff"] });
+    assert.equal(flagged.error, "approval_required");
+    assert.equal((await call("/access", { subject: sub })).allowed, false);
+    await sql("UPDATE nathan_rbac_roles SET privileged=1 WHERE app_id=? AND key='member'", app);
+    const denied = await provision({ externalId: "cc-bad-baseline", email: "bad-baseline@example.test" });
+    assert.ok(denied.error);
+    assert.equal(await first("SELECT id FROM user WHERE email='bad-baseline@example.test'"), null);
+  } finally {
+    await sql("UPDATE nathan_rbac_roles SET privileged=0 WHERE app_id=? AND key IN ('member','staff')", app);
+  }
+});
+
+test("a pinned application's admission policy gates reservation and access independently of a membership grant", async () => {
+  await sql("INSERT INTO nathan_app_admission(app_id,mode,domains,updated_by) VALUES (?,'approved-domains','[\"permitted.test\"]','operator')", app);
+
+  try {
+    const denied = await provision({ externalId: "cc-not-in-domain", email: "blocked@sub.permitted.test" });
+    assert.deepEqual(denied, { error: "identity_conflict" });
+    assert.equal(await first("SELECT id FROM user WHERE email='blocked@sub.permitted.test'"), null);
+    const { sub } = await provision({ externalId: "cc-admitted", email: "reader@permitted.test" });
+    assert.ok(sub);
+    assert.equal((await call("/access", { subject: sub })).allowed, false);
+    await sql("UPDATE user SET emailVerified=1 WHERE id=?", sub);
+    assert.equal((await call("/access", { subject: sub })).allowed, false);
+    await sql("INSERT INTO passkey(id,publicKey,userId,credentialID,counter,deviceType,backedUp) VALUES ('pk-reader','x',?,'cred-reader',0,'singleDevice',0)", sub);
+    assert.equal((await call("/access", { subject: sub })).allowed, true);
+  } finally {
+    await sql("DELETE FROM nathan_app_admission WHERE app_id=?", app);
+  }
+});

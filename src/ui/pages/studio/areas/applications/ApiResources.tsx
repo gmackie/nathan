@@ -16,13 +16,16 @@ export function ApiResources({ id, audiences, after }: { id: string; audiences: 
   const [machine, setMachine] = useState<Audience | null>(null);
   const action = useAction();
   const current = audiences.find(row => row.identifier === selected);
+
   const register = () => {
     const identifier = draft?.trim();
+
     if (!identifier) return;
     void action.run(() => apiPost("/tokens", { op: "audience.register", identifier, app: id, keepOwner: true }), {
       message: "Audience registered", after: () => { setDraft(null); select(identifier); after(); }
     });
   };
+
   return <>
     <Section title="API audiences">
       <ResourceList label="API audiences" rows={audiences} rowKey={row => row.identifier} onRowClick={row => select(row.identifier)}
@@ -64,10 +67,12 @@ export function ApiResources({ id, audiences, after }: { id: string; audiences: 
 }
 
 function MachineClient({ audience, close, after }: { audience: string; close: () => void; after: () => void }) {
-  const f = useFields({ name: "", kind: "machine" as keyof typeof KINDS });
+  const f = useFields<{ name: string; kind: keyof typeof KINDS }>({ name: "", kind: "machine" });
   const action = useAction();
+
   const create = () => {
     const name = f.values.name.trim();
+
     if (!name) return;
     const confirmation = confirmations.machine(name, audience);
     void action.run(confirm => apiPost("/tokens", { op: "machine.create", name, audience, kind: f.values.kind, startDisabled: true, confirm }), {
@@ -75,6 +80,7 @@ function MachineClient({ audience, close, after }: { audience: string; close: ()
       secret: true, message: "API client created (disabled)", after
     });
   };
+
   return <Section title="Create machine or agent client">
     <Prose>Audience <Code>{audience}</Code>. The client requests tokens using <Code>client_credentials</Code> and <Code>nathan:api</Code>.</Prose>
     {action.outcome.kind !== "ok" ? <Form onSubmit={create}>

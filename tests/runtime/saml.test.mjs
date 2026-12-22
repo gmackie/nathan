@@ -286,15 +286,18 @@ test("SP-initiated SAML login creates a session in workerd", async () => {
   const account = await db.prepare('SELECT "providerId" AS p FROM "account" WHERE "providerId"=?').bind(PID).first();
   assert.ok(account, "SAML account linked to the connection");
 });
+
 async function samlAuthorization(skipConsent) {
   const client = "saml-" + randomKey().slice(0, 8);
   const redirect = "https://app.example.test/callback";
   await db.prepare('INSERT INTO "oauthClient"("id","clientId","redirectUris","disabled","skipConsent","tokenEndpointAuthMethod","requirePKCE","subjectType","createdAt","updatedAt") VALUES (?,?,?,0,?,\'none\',1,\'public\',?,?)')
     .bind("oc-" + client, client, JSON.stringify([redirect]), Number(skipConsent), Date.now(), Date.now()).run();
   const verifier = randomKey() + randomKey(), state = randomKey(), nonce = randomKey();
+
   const query = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: redirect,
     scope: "openid profile email", state, nonce, code_challenge: createHash("sha256").update(verifier).digest("base64url"),
-    code_challenge_method: "S256", ...(skipConsent ? {} : { prompt: "login consent", max_age: "0" }) });
+    code_challenge_method: "S256", ...(!skipConsent && { prompt: "login consent", max_age: "0" }) });
+
   const login = await browserRedirect(mf, ORIGIN + "/api/auth/oauth2/authorize?" + query);
   assert.equal(login.pathname, "/sign-in");
   const oauth_query = signedOAuthQuery(login.search);
@@ -311,20 +314,24 @@ async function samlAuthorization(skipConsent) {
   assert.equal(next.searchParams.get("code_challenge"), query.get("code_challenge"));
   assert.equal(next.searchParams.has("sig"), false);
   next = await browserRedirect(mf, next, cookie);
+
   if (!skipConsent) {
     assert.equal(next.origin + next.pathname, ORIGIN + "/consent");
     assert.ok(!next.searchParams.has("code"));
     const approved = await ok(await studio("/api/auth/oauth2/consent", { accept: true, oauth_query: signedOAuthQuery(next.search) }, cookie));
     next = new URL(approved.url);
   }
+
   assert.equal(next.origin + next.pathname, redirect);
   assert.equal(next.searchParams.get("state"), state);
   assert.ok(next.searchParams.get("code"));
+
   const issued = await ok(await mf.dispatchFetch(ORIGIN + "/api/auth/oauth2/token", {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: client, grant_type: "authorization_code", redirect_uri: redirect,
       code: next.searchParams.get("code"), code_verifier: verifier }).toString()
   }));
+
   assert.ok(issued.id_token);
   const claims = JSON.parse(Buffer.from(issued.id_token.split(".")[1], "base64url").toString());
   assert.equal(claims.nonce, nonce);
@@ -332,11 +339,13 @@ async function samlAuthorization(skipConsent) {
 }
 
 test("SAML returns the signed application request through the issuer with PKCE", () => samlAuthorization(true));
+
 test("SAML preserves consent while completing a fresh login prompt", () => samlAuthorization(false));
 
 test("a forged OAuth query cannot start SAML or supply a return URL", async () => {
   const response = await studio("/sign-in/sso/start", { email: "jane@" + DOMAIN,
     oauth_query: "redirect_uri=https%3A%2F%2Fevil.example&sig=invalid" }, "");
+
   assert.equal(response.status, 400);
   assert.equal(response.headers.get("location"), null);
 });
@@ -346,11 +355,14 @@ test("the ACS refuses expired authorization even after a valid SAML login", asyn
   // must independently verify the return marker before resuming authorization.
   const expired = new URLSearchParams({ client_id: "expired", exp: "1" });
   expired.set("sig", await makeSignature(expired.toString(), SECRET));
+
   const start = await ok(await studio("/api/auth/sign-in/sso", {
     providerId: PID, providerType: "saml", callbackURL: "/sign-in/sso/return?" + expired
   }, ""));
+
   const response = await post(samlResponse(good({ inResponseTo: authnRequestId(start.url) })),
     new URL(start.url).searchParams.get("RelayState"));
+
   assert.ok(sessionCookie(response));
   assert.equal(response.headers.get("location"), ORIGIN + "/sign-in?error=invalid_authorization");
 });
@@ -684,6 +696,7 @@ test("hosted SSO appears for a verified OIDC connection without exposing its dom
   await db.prepare(`INSERT INTO "ssoProvider"(id,issuer,"userId","providerId",domain,"domainVerified","oidcConfig")
     SELECT 'pilot','https://work.example.test',"userId",'pilot','work.example.test',0,'{}'
     FROM "ssoProvider" WHERE "providerId"=?`).bind(PID).run();
+
   try {
     const html = async () => (await mf.dispatchFetch(ORIGIN + "/sign-in")).text();
     assert.doesNotMatch(await html(), /data-sso=/);

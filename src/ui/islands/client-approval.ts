@@ -4,7 +4,7 @@
  * identity Worker's after-hook records the passkey evidence on the new session. OAuth reloads the signed
  * request. Mounted MCP replaces only the ticket, keeping the exact checkbox choices.
  */
-export {};
+import { isRecord, isText } from "../../shared/security.mjs";
 type Json = Record<string, any>;
 const root = document.querySelector<HTMLElement>("[data-nathan-client-approval]");
 if (root) {
@@ -18,17 +18,22 @@ if (root) {
   const allow = form?.querySelector<HTMLButtonElement>("button[value=allow]");
   const choice = scope && form ? Array.from(form.querySelectorAll<HTMLInputElement>("input[name=scope]")).find(c => c.value === scope) : null;
   let verifiedHere = false;
+
   function updateChoice() {
     if (!choice || !allow || !root) return;
     const needed = choice.checked && !verifiedHere;
     root.hidden = !needed;
     allow.disabled = needed;
   }
+
   choice?.addEventListener("change", updateChoice);
   updateChoice();
+
   function busy(value: boolean) {
     if (button) button.disabled = value;
+
     if (submit) submit.disabled = value;
+
     if (status) status.hidden = true;
   }
   const decode = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
@@ -67,24 +72,31 @@ if (root) {
         },
         clientExtensionResults: cred.getClientExtensionResults()
       };
+
       if (scope && ticket && allow) {
         const result = await fetch("/mcp-oauth/authorize", {
           method: "POST", credentials: "same-origin", redirect: "error",
           body: new URLSearchParams({ ticket: ticket.value, decision: "verify", assertion: JSON.stringify(response) })
         });
-        const next = await result.json().catch(() => null) as { ticket?: unknown } | null;
-        if (!result.ok || typeof next?.ticket !== "string") throw Error("Could not verify this request. Try again with your own passkey.");
+
+        const next = await result.json().catch(() => null);
+
+        if (!result.ok || !isRecord(next) || !("ticket" in next) || !isText(next.ticket)) throw Error("Could not verify this request. Try again with your own passkey.");
         ticket.value = next.ticket;
         verifiedHere = true;
         updateChoice();
         allow.focus();
+
         return;
       }
       const verified = await fetch("/api/auth/passkey/verify-authentication", {
         method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ response })
       });
       if (!verified.ok) throw Error("Your passkey was not accepted");
-      if (root.dataset.consentAccount && (await verified.json() as Json).user?.email !== root.dataset.consentAccount)
+
+      const account: Json | null = root.dataset.consentAccount ? await verified.json() : null;
+
+      if (root.dataset.consentAccount && account?.user?.email !== root.dataset.consentAccount)
         throw Error("This passkey belongs to a different account. No access was granted.");
       location.reload();
     })().catch(fail);
@@ -99,10 +111,12 @@ if (root) {
         method: "POST", credentials: "same-origin", redirect: "error", headers: { "content-type": "application/json" },
         body: JSON.stringify({ code, trustDevice: false })
       });
+
       if (!result.ok) throw Error("Enter a new code from your authenticator app and try again.");
       location.reload();
     })().catch(fail);
   });
+
   // Kumo renders a disabled Button with static disabled-look classes; drop them with the attribute.
   for (const control of [button, submit]) if (control) {
     control.disabled = false;

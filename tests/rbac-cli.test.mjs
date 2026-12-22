@@ -128,20 +128,25 @@ test("Kanbanger membership import previews, applies atomically, and refuses to o
   const { importTenantMemberships } = await import("../scripts/lib/kanbanger-command.mjs");
   const api = fakeApi();
   // Node's SQLite driver binds ?NNN through named bindings. D1's REST interface uses arrays.
+
   const statementArgs = (sql, params) => /\?\d/.test(sql)
     ? [Object.fromEntries(params.map((value, index) => [index + 1, value]))] : params;
+
   api.queryDatabase = async (_id, sql, params = []) => api.db.prepare(sql).all(...statementArgs(sql, params));
   api.batchDatabase = async (_id, statements) => {
     api.db.exec("BEGIN");
+
     try {
       const result = statements.map(({ sql, params }) => api.db.prepare(sql).all(...statementArgs(sql, params)));
       api.db.exec("COMMIT");
+
       return result;
     } catch (error) {
       api.db.exec("ROLLBACK");
       throw error;
     }
   };
+
   try {
     const app = JSON.parse(readFileSync("templates/apps/kanbanger.json", "utf8"));
     assert.deepEqual(validateConfig({ ...example, applications: [app] }), []);
@@ -160,4 +165,48 @@ test("Kanbanger membership import previews, applies atomically, and refuses to o
   } finally {
     api.db.close();
   }
+});
+
+test("the CLI rolls back legacy admission cleanup and its audit if profile repair fails", async t => {
+  const api = fakeApi();
+  const { db } = api;
+  t.after(() => db.close());
+  const app = JSON.parse(readFileSync("templates/apps/kanbanger.json", "utf8"));
+  const apply = () => syncApplicationRbac({ api, databaseId: "db", app, actor: "cli:repair", apply: true, confirm: async () => true });
+
+  api.batchDatabase = async (_id, statements) => {
+    db.exec("BEGIN");
+
+    try {
+      const result = statements.map(({ sql, params }) => db.prepare(sql).all(...params));
+      db.exec("COMMIT");
+
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  };
+
+  await apply();
+  db.exec(`
+    UPDATE nathan_app_claim_profiles SET tenant_creation='any_user',account_invitations=1;
+    INSERT INTO nathan_app_tenants(app_id,key,name,created_by) VALUES ('kanbanger','acme','Acme','test');
+    INSERT INTO nathan_invitations(id,email,created_by,expires_at,tenant_managed)
+      VALUES ('old','old@example.test','test',unixepoch()+600,1);
+    INSERT INTO nathan_app_tenant_invitations(app_id,tenant_key,email,role_key,expires_at,admission_id,created_by)
+      VALUES ('kanbanger','acme','old@example.test','member',unixepoch()+600,'old','test');
+    CREATE TRIGGER stop_repair BEFORE UPDATE ON nathan_app_claim_profiles BEGIN SELECT RAISE(ABORT,'stop repair'); END;
+  `);
+  app.rbac.claim.accountInvitations = true;
+  const audit = () => db.prepare("SELECT count(*) AS n FROM nathan_security_audit WHERE action='tenant_admission_revoked'").get().n;
+  await assert.rejects(apply(), /stop repair/);
+  assert.equal(db.prepare("SELECT revoked_at FROM nathan_invitations WHERE id='old'").get().revoked_at, null);
+  assert.equal(db.prepare("SELECT admission_id FROM nathan_app_tenant_invitations").get().admission_id, "old");
+  assert.equal(audit(), 0);
+  db.exec("DROP TRIGGER stop_repair");
+  await apply();
+  assert.ok(db.prepare("SELECT revoked_at FROM nathan_invitations WHERE id='old'").get().revoked_at);
+  assert.equal(audit(), 1);
+  assert.deepEqual((await apply()).ops, []);
 });

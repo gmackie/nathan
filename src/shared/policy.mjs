@@ -1,3 +1,4 @@
+import { isText } from "./security.mjs";
 /**
  * Nathan's one access evaluator (NATH-13). Pure and runtime independent: the gateway's
  * RPC, the directory API for Gatekeeper and the SDK's service-binding path all call it,
@@ -73,7 +74,8 @@ export function evaluateAccess(input) {
   if (!Array.isArray(groups) || !groups.every(g => typeof g === "string")) return deny("invalid_input");
   if (!Array.isArray(grants) || !grants.every(validGrant)) return deny("invalid_input");
   if (!Array.isArray(roles) || !roles.every(validRole)) return deny("invalid_input");
-  if (!Array.isArray(tenantGrants) || !tenantGrants.every(g => validGrant(g) && typeof g.tenant === "string")) return deny("invalid_input");
+
+  if (!Array.isArray(tenantGrants) || !tenantGrants.every(g => validGrant(g) && isText(g.tenant))) return deny("invalid_input");
   if (!app.enabled) return deny("app_disabled");
   if (user.banned) return deny("user_blocked");
 
@@ -85,8 +87,10 @@ export function evaluateAccess(input) {
     const applies = grant.principalType === "user" ? grant.principalId === user.id : memberOf.has(grant.principalId);
     if (applies) granted.add(grant.role);
   }
+
   const tenantAccess = tenantGrants.some(grant => definitions.has(grant.role) &&
     (grant.principalType === "user" ? grant.principalId === user.id : memberOf.has(grant.principalId)));
+
   if (granted.size === 0 && !tenantAccess)
     return app.accessMode === "any_signed_in" ? { allowed: true, reason: "signed_in", roles: [], permissions: [] } : deny("no_grant");
   const permissions = new Set();

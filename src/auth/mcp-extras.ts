@@ -106,8 +106,10 @@ export function makeMcpServerCard(issuer: string, endpoint = "/mcp") {
 
 export async function mcpServerCardResponse(request: Request, issuer: string, endpoint?: string) {
   const accept = request.headers.get("Accept") || "";
+
   const mimeType = accept.includes("application/json") && !accept.includes("application/mcp-server-card+json")
     ? "application/json" : "application/mcp-server-card+json";
+
   const text = JSON.stringify(makeMcpServerCard(issuer, endpoint));
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), n => n.toString(16).padStart(2, "0")).join("");
   const etag = `"${digest}"`;

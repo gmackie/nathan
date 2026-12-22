@@ -47,6 +47,16 @@ const EMAIL = { type: "string", minLength: 3, maxLength: 254, pattern: "^" + EMA
 const text = max => ({ type: "string", maxLength: max });
 const nullable = max => ({ type: ["string", "null"], maxLength: max });
 const integer = (minimum, maximum) => ({ type: "integer", minimum, maximum });
+
+/**
+ * The Worker SDK publishes these declarations to applications without Zod.
+ * @typedef {"string" | "integer" | "boolean" | "null" | "object" | "array"} MemberFieldType
+ * @typedef {{type?: MemberFieldType | MemberFieldType[], properties?: Record<string, MemberField>,
+ *   items?: MemberField, anyOf?: MemberField[], required?: string[], additionalProperties?: false,
+ *   minimum?: number, maximum?: number, minLength?: number, maxLength?: number, maxItems?: number,
+ *   pattern?: string, description?: string, enum?: (string | null)[]}} MemberField
+ * @returns {{ type: "object", properties: Record<string, MemberField>, required: string[], additionalProperties: false }}
+ */
 const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
 const list = (items, maxItems) => ({ type: "array", items, maxItems });
 const PAGE_OUTPUT = { total: integer(0, 1000000), offset: integer(0, 1000000), limit: integer(1, 100), hasMore: { type: "boolean" } };
@@ -64,6 +74,7 @@ const CARD = object({
 const GROUP_SUMMARY = {
   id: text(80), name: text(100), description: text(200), kind: { type: "string", enum: ["static", "rule", "generated"] }
 };
+
 const OWNER_ROLE = { type: ["string", "null"], enum: ["primary", "secondary", null] };
 
 const WRITE_OUTPUT = object({
@@ -175,6 +186,7 @@ export const MEMBER_TOOLS = Object.freeze([...MEMBER_READ_TOOLS, ...MEMBER_WRITE
 
 /** @param {unknown} name */
 export const memberTool = name => MEMBER_TOOLS.find(tool => tool.name === name) ?? null;
+
 /** @param {unknown} name */
 export const isMemberWriteTool = name => MEMBER_WRITE_TOOLS.some(tool => tool.name === name);
 
@@ -185,7 +197,10 @@ export const isMemberWriteTool = name => MEMBER_WRITE_TOOLS.some(tool => tool.na
  */
 export function memberRequiredConfirm(name, input) {
   const email = String(input?.email ?? "").trim().toLowerCase();
+
   if (name === "nathan_my_group_add_member") return "CONFIRM ADD MEMBER " + String(input?.group) + " " + email;
+
   if (name === "nathan_my_group_remove_member") return "CONFIRM REMOVE MEMBER " + String(input?.group) + " " + email;
+
   return "";
 }
