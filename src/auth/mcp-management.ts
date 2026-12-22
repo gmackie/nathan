@@ -608,12 +608,13 @@ function requireReviewedTools(state: ServerState, expiresAt: number): Statement 
 
 export type McpRequestContext = McpContext & { resource: string };
 
-const PORTAL_TASK_WRITES = new Set([
-  "bob__bob_create_work_item", "bob__bob_update_work_item", "bob__bob_add_comment",
-  "kanbanger__create_task", "kanbanger__update_task", "kanbanger__add_comment"
-]);
+// Gatekeeper names each tool <source>__<tool>, with a source ID of up to 64 of [A-Za-z0-9._-] and
+// no "__", and authorizes every call against that source's reviewed binding and policy. So Nathan
+// keeps no per-tool list of the writes it may publish.
+const GATEWAY_TOOL = /^(?:[A-Za-z0-9.-]|_(?!_)){1,64}__[A-Za-z0-9][\w.-]*$/;
+const WRITE_EFFECTS = new Set(["write", "destructive"]);
 
-/** Admin MCP reviews scoped reads and Gatekeeper task writes separately. Studio retains control of existing tools. */
+/** Admin MCP reviews scoped reads and Gatekeeper Portal writes separately. Studio retains control of existing tools. */
 export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContext, input: {
   app: string; identifier: string; tools: unknown;
 }, approval?: string) {
@@ -628,19 +629,18 @@ export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContex
 
   if (!manifest.length) throw Error("Invalid catalog: provide at least one reviewed tool");
 
-  const writes = manifest.some(tool => tool.effect === "write");
+  const writes = manifest.some(tool => tool.effect !== "read");
 
   if (writes && (app.id !== "gatekeeper" || app.hostname !== "gatekeeper.gmac.io" ||
       identifier !== "https://gatekeeper.gmac.io/mcp" || input.identifier !== identifier))
-    throw Error("Invalid target: task writes require the registered Gatekeeper Portal");
+    throw Error("Invalid target: writes require the registered Gatekeeper Portal");
 
   for (const tool of manifest) {
-    if (tool.effect !== (writes ? "write" : "read") || !tool.scopes.length || tool.enabled !== undefined)
-      throw Error("Invalid catalog: review scoped reads separately from task writes");
+    if ((writes ? !WRITE_EFFECTS.has(tool.effect) : tool.effect !== "read") || !tool.scopes.length || tool.enabled !== undefined)
+      throw Error("Invalid catalog: review scoped reads separately from writes");
 
-    if (PORTAL_TASK_WRITES.has(tool.name) !== writes ||
-        (writes && (tool.scopes.length !== 1 || tool.scopes[0] !== "mcp:call")))
-      throw Error("Invalid catalog: only approved Portal task tools with mcp:call may be published as writes");
+    if (writes && (!GATEWAY_TOOL.test(tool.name) || tool.scopes.length !== 1 || tool.scopes[0] !== "mcp:call"))
+      throw Error("Invalid catalog: writes must be Gatekeeper gateway tools with only mcp:call");
 
     if (tool.scopes.some(scope => !state.scopeSet.has(scope))) throw Error("Unknown scope in tool catalog");
     const existing = tools.find(t => t.name === tool.name);
@@ -663,7 +663,7 @@ export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContex
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(env.BETTER_AUTH_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 
-  const purpose = writes ? "nathan:catalog:task-writes:v1" : "nathan:catalog:reads:v1";
+  const purpose = writes ? "nathan:catalog:writes:v2" : "nathan:catalog:reads:v1";
 
   const snapshot = JSON.stringify([purpose, env.NATHAN_ISSUER, principal.resource, principal.actor,
     principal.clientId, principal.sessionId, expiresAt, identifier, app, server.updated_at, server.aliases, server.full_scope,
@@ -676,7 +676,13 @@ export async function reviewMcpCatalog(env: AuthEnv, principal: McpRequestContex
 
   if (!constantTimeEqual(review, approval)) throw Error("Invalid review. Preview the current catalog again.");
 
-  if (plan.ops.length) await commitToolSync(env, principal.actor, state, plan.ops, [requireScopeCatalog(state), requireReviewedTools(state, expiresAt)]);
+  // Name every published write and its effect, in the same batch as the catalog change.
+  const published: Statement[] = writes && additions.length ? [{
+    sql: "INSERT INTO nathan_security_audit(id,actor,action,target,outcome) VALUES (lower(hex(randomblob(16))),?1,'mcp_catalog_writes',?2,'published')",
+    params: [principal.actor, identifier + " " + additions.map(tool => tool.name + ":" + tool.effect).join(" ")]
+  }] : [];
+
+  if (plan.ops.length) await commitToolSync(env, principal.actor, state, plan.ops, [requireScopeCatalog(state), requireReviewedTools(state, expiresAt), ...published]);
 
   return { identifier, app: app.id, applied: plan.ops.length };
 }

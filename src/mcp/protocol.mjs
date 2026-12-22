@@ -15,9 +15,9 @@ export const LATEST_STANDARD_MCP_VERSION = STANDARD_MCP_VERSIONS[0];
 const CATALOG_FIELDS = {
   app: { type: "string", pattern: "^[a-z][a-z0-9-]{0,62}$" },
   identifier: { type: "string", minLength: 1, maxLength: 512 },
-  tools: { type: "object", description: "Submit scoped reads or a separate batch of approved Gatekeeper task writes with mcp:call.",
+  tools: { type: "object", description: "Submit scoped reads, or a separate batch of Gatekeeper Portal writes that each need only mcp:call.",
     additionalProperties: { type: "object", properties: {
-      effect: { type: "string", enum: ["read", "write"] }, scopes: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", maxLength: 200 } }
+      effect: { type: "string", enum: ["read", "write", "destructive"] }, scopes: { type: "array", minItems: 1, maxItems: 20, items: { type: "string", maxLength: 200 } }
     }, required: ["effect", "scopes"], additionalProperties: false } }
 };
 const PAGE_INPUT = { offset: { type: "integer", minimum: 0, maximum: 999999 }, limit: { type: "integer", minimum: 1, maximum: 100 } };
@@ -81,7 +81,7 @@ export const READ_TOOLS = Object.freeze([
   { name: "nathan_mcp_resources_list", title: "Remote MCP servers", description: "List remote MCP servers (resources) with their application, scope catalog and live connections.",
     inputSchema:{type:"object",properties:{},additionalProperties:false},annotations:{readOnlyHint:true} },
   { name: "nathan_mcp_catalog_preview", title: "Preview additions to an MCP catalog",
-    description: "Preview scoped reads on an enforced remote server or separately review Gatekeeper task writes. Only Bob and Kanbanger task creation, editing and comments qualify as writes. Check the exact resource, names and scopes before publishing.",
+    description: "Preview scoped reads on an enforced remote server, or separately review write or destructive Gatekeeper Portal tools (<source>__<tool>, only mcp:call) already reviewed in Gatekeeper. Check the exact resource, names, effects and scopes before publishing.",
     inputSchema: { type: "object", properties: CATALOG_FIELDS, required: ["app", "identifier", "tools"], additionalProperties: false },
     annotations: { readOnlyHint: true } },
   ...PEOPLE_READ_TOOLS
@@ -179,7 +179,7 @@ export const WRITE_TOOLS = Object.freeze([
       required:["identifier","app","name","confirm"],additionalProperties:false},
     annotations:{destructiveHint:false,idempotentHint:true,readOnlyHint:false} },
   { name: "nathan_mcp_catalog_publish", title: "Publish reviewed MCP tools",
-    description: "Add exactly the reads or task writes reviewed with nathan_mcp_catalog_preview. Resend the same app, identifier and tools with the returned review and exact confirm string. Existing tools and enforcement stay unchanged.",
+    description: "Add exactly the reads or writes reviewed with nathan_mcp_catalog_preview. Resend the same app, identifier and tools with the returned review and exact confirm string. Existing tools and enforcement stay unchanged.",
     inputSchema: { type: "object", properties: { ...CATALOG_FIELDS, review: { type: "string", maxLength: 64 }, confirm: { type: "string", maxLength: 640 } },
       required: ["app", "identifier", "tools", "review", "confirm"], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false } },
@@ -234,7 +234,8 @@ export function requiredConfirm(name, input) {
   if(name==="nathan_directory_client_create")return "CONFIRM DIRECTORY CLIENT "+String(input.name??"").trim();
   if(name==="nathan_machine_client_create")return "CONFIRM MACHINE CLIENT "+String(input.name??"").trim()+" FOR "+String(input.audience);
   if (name === "nathan_mcp_catalog_publish") {
-    const action = Object.values(input.tools ?? {}).some(tool => tool.effect === "write") ? "TASK WRITES" : "READS";
+    const effects = Object.values(input.tools ?? {}).map(tool => tool?.effect);
+    const action = effects.includes("destructive") ? "DESTRUCTIVE WRITES" : effects.includes("write") ? "WRITES" : "READS";
 
     return "CONFIRM PUBLISH MCP " + action + " " + String(input.identifier) + " " + String(input.review);
   }

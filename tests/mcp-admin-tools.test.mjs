@@ -318,7 +318,7 @@ const taskTools = ["bob__bob_create_work_item", "bob__bob_update_work_item", "bo
 const taskWrite = { effect: "write", scopes: ["mcp:call"] };
 const proposalFor = (s, names = taskTools) => ({ ...s.input, tools: Object.fromEntries(names.map(name => [name, taskWrite])) });
 
-test("admin MCP adds only separately confirmed Portal task writes, preserving reads and enforcing live state", async t => {
+test("admin MCP adds only separately confirmed Portal writes, preserving reads and enforcing live state", async t => {
   const s = catalogSetup(t, "gatekeeper", portalHost);
   const reads = await s.review();
   assert.match(reads.confirm, /^CONFIRM PUBLISH MCP READS /);
@@ -326,9 +326,9 @@ test("admin MCP adds only separately confirmed Portal task writes, preserving re
   const before = s.tools();
   const proposal = proposalFor(s);
   const args = await s.review(proposal);
-  assert.equal(args.confirm, "CONFIRM PUBLISH MCP TASK WRITES " + portalIdentifier + " " + args.review);
+  assert.equal(args.confirm, "CONFIRM PUBLISH MCP WRITES " + portalIdentifier + " " + args.review);
   assert.ok((await s.call(publish, args, "nathan:read")).isError);
-  assert.ok((await s.call(publish, { ...args, confirm: args.confirm.replace("TASK WRITES", "READS") })).isError);
+  assert.ok((await s.call(publish, { ...args, confirm: args.confirm.replace("WRITES", "READS") })).isError);
   assert.ok((await s.call(publish, { ...args, tools: proposalFor(s, [taskTools[0]]).tools })).isError);
   s.run("UPDATE nathan_mcp_tools SET title='Changed after preview' WHERE name='bob__list'");
   assert.ok((await s.call(publish, args)).isError);
@@ -352,7 +352,7 @@ test("admin MCP adds only separately confirmed Portal task writes, preserving re
   assert.ok((await s.call(preview, subset)).isError);
 });
 
-test("task publication requires the exact Portal resource, owning app, effect, names and sole scope", async t => {
+test("write publication requires the exact Portal resource, owning app, effect, gateway names and sole scope", async t => {
   for (const [app, host, id] of [["other", portalHost, portalIdentifier], ["gatekeeper", "another.example.test", portalIdentifier],
     ["gatekeeper", portalHost, portalIdentifier + "/"], ["gatekeeper", portalHost, "https://other.example.test/mcp"]]) {
     const other = catalogSetup(t, app, host, id);
@@ -365,16 +365,33 @@ test("task publication requires the exact Portal resource, owning app, effect, n
   const proposal = proposalFor(s, [taskTools[0]]);
   const rejected = async tools => assert.ok((await s.call(preview, { ...proposal, tools })).isError, JSON.stringify(tools));
 
-  for (const name of taskTools) await rejected({ [name]: s.read });
+  for (const name of ["create_task", "__create_task", "kanbanger__", "kanbanger___create_task", "kanbanger.create_task",
+    "a".repeat(65) + "__create_task", "kanbanger__-create_task", "kan bang__create_task"]) await rejected({ ...proposal.tools, [name]: taskWrite });
 
-  for (const name of ["bob__bob_delete_work_item", "kanbanger__delete_task", "source__create_task", "bob__create_task",
-    "kanbanger__create_task_extra", "kanbanger__CREATE_TASK", "kanbanger__move_task"]) await rejected({ ...proposal.tools, [name]: taskWrite });
-
-  for (const change of [{ effect: "destructive" }, { effect: undefined }, { scopes: [] }, { scopes: ["other:write"] },
+  for (const change of [{ effect: undefined }, { scopes: [] }, { scopes: ["other:write"] },
     { scopes: ["mcp:call", "other:write"] }, { scopes: ["mcp:call", "mcp:call"] }, { provider: "app" },
     { provider: "nathan" }, { enabled: true }, { enabled: false }, { prune: true }])
     await rejected({ [taskTools[0]]: { ...taskWrite, ...change } });
   await rejected({ ...proposal.tools, ...s.input.tools });
   assert.deepEqual(s.tools(), []);
   assert.equal((await s.call(publish, await s.review(proposal))).structuredContent.applied, 1);
+});
+
+test("a stepped-up administrator publishes any reviewed Gatekeeper write without a code change", async t => {
+  const s = catalogSetup(t, "gatekeeper", portalHost);
+  const tools = { cloudflare__execute: { effect: "destructive", scopes: ["mcp:call"] }, "google_classroom.v2__post": taskWrite };
+  const proposal = { ...s.input, tools };
+  const args = await s.review(proposal);
+  assert.equal(args.confirm, "CONFIRM PUBLISH MCP DESTRUCTIVE WRITES " + portalIdentifier + " " + args.review);
+  assert.ok((await s.call(publish, { ...args, confirm: args.confirm.replace("DESTRUCTIVE ", "") })).isError);
+  assert.equal((await s.call(publish, args)).structuredContent.applied, 2);
+  assert.deepEqual(s.all("SELECT name,effect,provider,enabled,scopes FROM nathan_mcp_tools WHERE effect<>'read' ORDER BY name"), [
+    { name: "cloudflare__execute", effect: "destructive", provider: "app", enabled: 1, scopes: '["mcp:call"]' },
+    { name: "google_classroom.v2__post", effect: "write", provider: "app", enabled: 1, scopes: '["mcp:call"]' }
+  ]);
+  assert.ok(s.audits().some(row => row.action === "mcp_catalog_writes" && row.outcome === "published" &&
+    row.target === portalIdentifier + " cloudflare__execute:destructive google_classroom.v2__post:write"));
+  // Publishing again never widens an existing tool's effect.
+  assert.ok((await s.call(preview, { ...s.input, tools: { cloudflare__execute: taskWrite } })).isError);
+  assert.equal((await s.call(preview, proposal)).structuredContent.unchanged, 2);
 });
