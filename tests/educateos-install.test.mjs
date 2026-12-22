@@ -31,7 +31,7 @@ test("the generated EducateOS Worker has private ingress and the dedicated D1 an
   const { configuration } = await import("../deploy/educateos-id/cloudflare.config.ts");
   const config = await configuration();
   assert.deepEqual([config.account_id, config.name, config.d1_databases[0].database_id],
-    ["00000000000000000000000000000001", "nathan-educateos-stg-auth", "219478ac-318b-4af7-84d0-c8b83ebd7d70"]);
+    ["c07a7e704db1808e1fff91bed2b1cd49", "nathan-educateos-stg-auth", "219478ac-318b-4af7-84d0-c8b83ebd7d70"]);
   assert.equal(config.d1_databases[0].database_name, config.name);
   assert.equal(config.vars.NATHAN_ACCESS_AUD, "794aa43e2e61b79b8dadef328f13e584717d032bc232dc76dd01a379f5a48685");
   assert.equal(config.vars.NATHAN_ADMIN_STEPUP_REQUIRED, "true");
