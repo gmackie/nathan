@@ -78,7 +78,7 @@ export async function syncCatalogTools(env: AuthEnv, principal: McpRequestContex
   const checked = catalogInput.safeParse(args);
 
   if (!checked.success || (publish && !checked.data.review) ||
-      Object.values(checked.data.tools).some(tool => (tool.effect !== "read" && tool.effect !== "write") || !tool.scopes?.length ||
+      Object.values(checked.data.tools).some(tool => (tool.effect !== "read" && tool.effect !== "write" && tool.effect !== "destructive") || !tool.scopes?.length ||
         tool.enabled !== undefined || tool.provider !== undefined)) throw Error("Invalid tool catalog");
 
   try {

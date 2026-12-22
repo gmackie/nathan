@@ -167,24 +167,20 @@ For example, send this input to `nathan_mcp_catalog_preview` for an example serv
 
 Review reads and writes separately. Each read needs an explicit `read` effect and at least one current scope.
 
-For task writes, use the registered `gatekeeper` application at `https://gatekeeper.gmac.io/mcp`. Include only the names you reviewed with Gatekeeper. Each requires exactly `mcp:call`. The complete set of permitted writes is shown below.
+For writes, use the registered `gatekeeper` application at `https://gatekeeper.gmac.io/mcp`. Include only gateway names (`<source>__<tool>`) that Gatekeeper already binds and allows in its active release. Give each one the `write` or `destructive` effect that matches what it can do, and exactly `mcp:call`. Nathan keeps no list of permitted writes: the stepped-up administrator's review is the approval, and Gatekeeper still authorizes every call. A new write needs no Nathan change. Nathan cannot check a declared effect against what the tool does, and on the Portal reads and writes both need only `mcp:call`. A write published as a read starts enabled when a Portal connection turns on, so take effects from Gatekeeper's review. Each published write and its effect is audited as `mcp_catalog_writes`.
 
 ```json
 {
   "app": "gatekeeper",
   "identifier": "https://gatekeeper.gmac.io/mcp",
   "tools": {
-    "bob__bob_create_work_item": { "effect": "write", "scopes": ["mcp:call"] },
-    "bob__bob_update_work_item": { "effect": "write", "scopes": ["mcp:call"] },
-    "bob__bob_add_comment": { "effect": "write", "scopes": ["mcp:call"] },
     "kanbanger__create_task": { "effect": "write", "scopes": ["mcp:call"] },
-    "kanbanger__update_task": { "effect": "write", "scopes": ["mcp:call"] },
-    "kanbanger__add_comment": { "effect": "write", "scopes": ["mcp:call"] }
+    "cloudflare__execute": { "effect": "destructive", "scopes": ["mcp:call"] }
   }
 }
 ```
 
-Check `additions` and `unchanged`. A task write review must say `CONFIRM PUBLISH MCP TASK WRITES`. Matching tools stay unchanged. Disabled tools and conflicting permissions block the request. To publish, send the same arguments to `nathan_mcp_catalog_publish` with the returned `review` and exact `confirm`. Use the same administrator session, client and MCP endpoint. The review expires after five minutes or at access token expiry, whichever comes first. Preview again after a catalog edit.
+Check `additions` and `unchanged`. A write review must say `CONFIRM PUBLISH MCP WRITES`, or `CONFIRM PUBLISH MCP DESTRUCTIVE WRITES` when any tool is destructive. Matching tools stay unchanged. Disabled tools and conflicting permissions block the request. To publish, send the same arguments to `nathan_mcp_catalog_publish` with the returned `review` and exact `confirm`. Use the same administrator session, client and MCP endpoint. The review expires after five minutes or at access token expiry, whichever comes first. Preview again after a catalog edit.
 
 Publication requires admin MCP writes. It only adds entries in Identity Studio. It leaves upstream connections, write controls, grants and existing tools untouched. Preview the same input again to verify that no additions remain.
 
